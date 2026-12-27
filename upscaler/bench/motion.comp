@@ -1,0 +1,17 @@
+#version 450
+// Arm ASR wants a motion vector for every pixel, so the camera's motion is filled in where the game wrote none.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std140, set = 0, binding = 0) uniform Params { mat4 clip_to_prev_clip; vec2 size; vec2 jitter; };
+layout(set = 0, binding = 1) uniform sampler2D in_depth;
+layout(set = 0, binding = 2) uniform sampler2D in_velocity;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D out_motion;  // previous minus current, in UV
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(pos, ivec2(size)))) return;
+  vec2 ndc = (vec2(pos) + 0.5 - jitter) / size * vec2(2, -2) + vec2(-1, 1);
+  vec2 encoded = texelFetch(in_velocity, pos, 0).xy;
+  vec4 prev = clip_to_prev_clip * vec4(ndc, texelFetch(in_depth, pos, 0).r, 1.0);
+  vec2 motion = encoded.x > 0.0 ? (encoded - 32767.0 / 65535.0) / (0.499 * 0.5) : ndc - prev.xy / prev.w;
+  imageStore(out_motion, pos, vec4(motion * vec2(-0.5, 0.5), 0.0, 0.0));
+}

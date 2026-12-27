@@ -1,0 +1,179 @@
+#version 450
+// Analytic ray-traced test scene. One mode imitates a game: one jittered sample per render pixel,
+// colour + depth + velocity in Unreal Engine 4 encoding. The other averages many samples per
+// display pixel and serves as ground truth.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct Camera {
+  vec4 pos;      // xyz
+  vec4 right;    // w: tan of half the horizontal field of view
+  vec4 up;       // w: tan of half the vertical field of view
+  vec4 forward;  // w: near plane
+};
+layout(std140, set = 0, binding = 0) uniform Scene {
+  Camera cam, prev_cam;
+  vec2 size;
+  vec2 jitter;
+  float time, prev_time;
+  float footprint;  // radians covered by one display pixel, for texture filtering
+  int samples;      // samples per axis
+} s;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D out_color;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D out_depth;
+layout(set = 0, binding = 3, rgba16) uniform writeonly image2D out_velocity;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D out_class;  // r moving, g translucent, b blinking sign
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D out_forward_depth;  // 1 - depth
+
+const vec3 kSun = normalize(vec3(0.5, 0.8, -0.35));
+const float kFar = 1e9;
+
+float hash(vec2 p) {
+  uvec2 q = uvec2(ivec2(p)) * uvec2(1597334673u, 3812015801u);
+  return float((q.x ^ q.y) * 1597334673u) / 4294967296.0;
+}
+float noise(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p, float w) {
+  float sum = 0.0, amp = 0.5;
+  for (int i = 0; i < 5; ++i) {
+    sum += amp * mix(noise(p), 0.5, smoothstep(0.25, 1.0, w));
+    p *= 2.13; w *= 2.13; amp *= 0.5;
+  }
+  return sum;
+}
+// Coverage of lines of width `duty` with period 1, box-filtered over w.
+float lines(float x, float duty, float w) {
+  w = max(w, 1e-4);
+  vec2 e = x + vec2(0.5, -0.5) * w;
+  vec2 i = floor(e) * duty + min(fract(e), vec2(duty));
+  return (i.x - i.y) / w;
+}
+
+struct Hit { float t; vec3 n; int id; vec2 uv; };
+
+vec3 car_pos(float t) { return vec3(-7.0 + 14.0 * fract(t * 0.16), 0.9, 6.0); }
+mat3 car_rot(float t) { float a = t * 0.8; return mat3(cos(a), 0, sin(a), 0, 1, 0, -sin(a), 0, cos(a)); }
+
+void box(vec3 ro, vec3 rd, vec3 c, vec3 h, int id, inout Hit hit) {
+  vec3 inv = 1.0 / rd, o = (ro - c) * inv, k = abs(inv) * h;
+  vec3 a = -o - k, b = -o + k;
+  float n = max(a.x, max(a.y, a.z)), f = min(b.x, min(b.y, b.z));
+  if (n > f || n <= 1e-3 || n >= hit.t) return;
+  hit.t = n;
+  hit.n = -sign(rd) * step(a.yzx, a.xyz) * step(a.zxy, a.xyz);
+  vec3 p = ro + rd * n;
+  hit.uv = abs(hit.n.x) > 0.5 ? p.zy : abs(hit.n.y) > 0.5 ? p.xz : p.xy;
+  hit.id = id;
+}
+
+Hit trace(vec3 ro, vec3 rd, float time) {
+  Hit hit = Hit(kFar, vec3(0), 0, vec2(0));
+  if (rd.y < 0.0) { float t = -ro.y / rd.y; hit = Hit(t, vec3(0, 1, 0), 1, (ro + rd * t).xz); }
+  box(ro, rd, vec3(-5, 2.0, 13), vec3(2.2, 2.0, 1.5), 2, hit);
+  box(ro, rd, vec3(2, 3.0, 16), vec3(2.5, 3.0, 1.5), 2, hit);
+  box(ro, rd, vec3(8, 1.5, 12), vec3(1.5, 1.5, 2.5), 2, hit);
+  box(ro, rd, vec3(-1.6, 0.6, 9), vec3(0.6), 2, hit);
+  box(ro, rd, vec3(4.6, 2.6, 11), vec3(1.0, 0.5, 0.1), 4, hit);  // blinking sign
+  // Fence with bars thinner than a render pixel, and wires.
+  if (abs(rd.z) > 1e-6) {
+    float t = (10.0 - ro.z) / rd.z;
+    vec3 p = ro + rd * t;
+    if (t > 1e-3 && t < hit.t && abs(p.x) < 9.0) {
+      bool bar = p.y > 0.0 && p.y < 1.3 && (fract(p.x * 4.0) < 0.10 || abs(p.y - 1.2) < 0.02 || abs(p.y - 0.3) < 0.02);
+      bool wire = abs(p.y - 3.6 - 0.01 * p.x * p.x) < 0.012 || abs(p.y - 4.0 - 0.01 * p.x * p.x) < 0.012;
+      if (bar || wire) hit = Hit(t, vec3(0, 0, -sign(rd.z)), 5, p.xy);
+    }
+  }
+  mat3 r = car_rot(time);
+  vec3 lo = (ro - car_pos(time)) * r, ld = rd * r;
+  Hit car = hit;
+  car.id = 0;
+  box(lo, ld, vec3(0), vec3(1.4, 0.35, 0.65), 3, car);
+  box(lo, ld, vec3(-0.2, 0.6, 0), vec3(0.7, 0.3, 0.55), 3, car);
+  if (car.id == 3) { hit = car; hit.n = r * car.n; }
+  return hit;
+}
+
+vec3 shade(vec3 ro, vec3 rd, Hit h, float time) {
+  if (h.t >= kFar) return mix(vec3(0.75, 0.85, 1.0), vec3(0.2, 0.42, 0.85), clamp(rd.y * 1.6, 0.0, 1.0)) * 1.3;
+  float w = h.t * s.footprint / max(abs(dot(rd, h.n)), 0.05);
+  vec3 a;
+  if (h.id == 1) {
+    a = mix(vec3(0.16, 0.24, 0.08), vec3(0.42, 0.40, 0.22), fbm(h.uv * 5.0, w * 5.0));
+    float road = smoothstep(2.0 + w, 2.0, abs(h.uv.y - 6.0));
+    float dash = smoothstep(0.08 + w, 0.08, abs(h.uv.y - 6.0)) * lines(h.uv.x * 0.5, 0.5, w * 0.5);
+    a = mix(a, mix(vec3(0.10 + 0.08 * fbm(h.uv * 14.0, w * 14.0)), vec3(0.8), dash), road);
+  } else if (h.id == 2) {
+    float mortar = max(lines(h.uv.y * 4.0, 0.12, w * 4.0), lines(h.uv.x * 2.0, 0.06, w * 2.0));
+    a = mix(vec3(0.50, 0.20, 0.13) * (0.7 + 0.6 * fbm(h.uv * 6.0, w * 6.0)), vec3(0.62), mortar);
+  } else if (h.id == 3) {
+    a = mix(vec3(0.75, 0.55, 0.05), vec3(0.05), lines(h.uv.x * 3.0 + h.uv.y * 3.0, 0.3, w * 4.0));
+  } else if (h.id == 4) {
+    return (fract(time * 1.25) < 0.5 ? vec3(12.0, 1.5, 0.6) : vec3(0.15)) * (0.3 + lines(h.uv.x * 5.0, 0.6, w * 5.0));
+  } else {
+    a = vec3(0.07);
+  }
+  vec3 p = ro + rd * h.t + h.n * 2e-3;
+  float lit = max(dot(h.n, kSun), 0.0);
+  if (lit > 0.0 && trace(p, kSun, time).t < kFar) lit = 0.0;
+  vec3 c = a * (vec3(2.6, 2.4, 2.1) * lit + vec3(0.38, 0.45, 0.6));
+  if (h.id == 3) c += 8.0 * pow(max(dot(reflect(rd, h.n), kSun), 0.0), 60.0) * step(1e-3, lit);
+  return c;
+}
+
+// Smoke: drawn over the picture without depth or velocity, as engines do with translucency.
+float smoke(vec3 ro, vec3 rd, float time, float depth_t) {
+  float sum = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    float age = fract(time * 0.35 + float(i) * 0.25);
+    vec3 c = vec3(-3.2 + 1.6 * age, 0.5 + 2.6 * age, 8.0);
+    float t = dot(c - ro, rd), d = length(ro + rd * t - c);
+    if (t > 0.0 && t < depth_t) sum += 0.55 * (1.0 - age) * smoothstep(0.35 + 0.6 * age, 0.0, d);
+  }
+  return clamp(sum, 0.0, 0.9);
+}
+
+vec2 project(Camera c, vec3 p) {
+  vec3 v = p - c.pos.xyz;
+  return vec2(dot(v, c.right.xyz) / c.right.w, dot(v, c.up.xyz) / c.up.w) / dot(v, c.forward.xyz);
+}
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(pos, ivec2(s.size)))) return;
+  vec3 color = vec3(0.0), cls = vec3(0.0);
+  float depth = 0.0;
+  vec2 velocity = vec2(0.0);
+  int n = s.samples;
+  for (int i = 0; i < n * n; ++i) {
+    vec2 at = n == 1 ? vec2(0.5) - s.jitter : (vec2(i % n, i / n) + 0.5) / float(n);
+    vec2 ndc = (vec2(pos) + at) / s.size * vec2(2, -2) + vec2(-1, 1);
+    vec3 ray = s.cam.forward.xyz + s.cam.right.xyz * ndc.x * s.cam.right.w + s.cam.up.xyz * ndc.y * s.cam.up.w;
+    vec3 rd = normalize(ray), ro = s.cam.pos.xyz;
+    Hit h = trace(ro, rd, s.time);
+    vec3 c = shade(ro, rd, h, s.time);
+    float a = smoke(ro, rd, s.time, h.t);
+    c = mix(c, vec3(0.9), a);
+    color += n == 1 ? c : c / (1.0 + max(c.r, max(c.g, c.b)));  // average what the eye sees
+    cls += vec3(h.id == 3, a > 0.02, h.id == 4);
+    if (n == 1) {
+      depth = h.t >= kFar ? 0.0 : s.cam.forward.w / (h.t * dot(rd, s.cam.forward.xyz));
+      if (h.id == 3) {
+        vec3 p = ro + rd * h.t;
+        vec3 q = car_rot(s.prev_time) * ((p - car_pos(s.time)) * car_rot(s.time)) + car_pos(s.prev_time);
+        velocity = (ndc - project(s.prev_cam, q)) * (0.499 * 0.5) + 32767.0 / 65535.0;
+      }
+    }
+  }
+  float inv = 1.0 / float(n * n);
+  imageStore(out_color, pos, vec4(color * inv, 1.0));
+  imageStore(out_class, pos, vec4(cls * inv, 1.0));
+  if (n == 1) {
+    imageStore(out_depth, pos, vec4(depth));
+    imageStore(out_forward_depth, pos, vec4(1.0 - depth));
+    imageStore(out_velocity, pos, vec4(velocity, 0.0, 0.0));
+  }
+}
