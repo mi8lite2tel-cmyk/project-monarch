@@ -39,6 +39,7 @@ class Gpu {
   void submit_and_wait();
   // Time between two consecutive stamps of the last submission, in milliseconds.
   void stamp(uint32_t index);
+  VkQueryPool queries() const { return queries_; }
   double elapsed_ms(uint32_t first, uint32_t second);
 
   VkInstance instance = VK_NULL_HANDLE;

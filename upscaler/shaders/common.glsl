@@ -26,14 +26,14 @@ vec2 warp_uv(mat4 m, vec2 uv) {
 }
 
 // Reversible tone mapping keeps one bright sample from dominating the average.
-vec3 tonemap(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
-vec3 untonemap(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 1024.0); }
+mediump vec3 tonemap(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+vec3 untonemap(mediump vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 1024.0); }
 
-vec3 rgb_to_ycocg(vec3 c) {
+mediump vec3 rgb_to_ycocg(mediump vec3 c) {
   return vec3(dot(c, vec3(0.25, 0.5, 0.25)), 0.5 * (c.r - c.b), dot(c, vec3(-0.25, 0.5, -0.25)));
 }
-vec3 ycocg_to_rgb(vec3 c) {
-  float t = c.x - c.z;
+mediump vec3 ycocg_to_rgb(mediump vec3 c) {
+  mediump float t = c.x - c.z;
   return vec3(t + c.y, c.x + c.z, t - c.y);
 }
 
@@ -42,6 +42,6 @@ uint pack_ycocg(vec3 c) {
   uvec3 q = uvec3(clamp(c + vec3(0.0, 0.5, 0.5), 0.0, 1.0) * vec3(2047.0, 2046.0, 1022.0) + 0.5);
   return (q.x << 21) | (q.y << 10) | q.z;
 }
-vec3 unpack_ycocg(uint v) {
+mediump vec3 unpack_ycocg(uint v) {
   return vec3(v >> 21, (v >> 10) & 2047u, v & 1023u) / vec3(2047.0, 2046.0, 1022.0) - vec3(0.0, 0.5, 0.5);
 }

@@ -355,7 +355,7 @@ struct Upscaler::Impl {
       return false;
     }
     if (!create_layout({kUniform, kSampled, kSampled, kSampled, kSampled, kStorage, kStorage, kStorage},
-                       {VK_NULL_HANDLE, nearest, nearest, nearest, linear}, VK_SHADER_STAGE_COMPUTE_BIT, &prepare) ||
+                       {VK_NULL_HANDLE, linear, nearest, nearest, linear}, VK_SHADER_STAGE_COMPUTE_BIT, &prepare) ||
         !create_compute(shader(prepare_comp), &prepare)) {
       return false;
     }
@@ -477,6 +477,10 @@ struct Upscaler::Impl {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepare.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepare.layout, 0, 1, &sets[slot][0], 0, nullptr);
     vkCmdDispatch(cmd, (f.render_size.width + 7) / 8, (f.render_size.height + 7) / 8, 1);
+
+    if (f.timestamp_pool) {
+      vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.timestamp_pool, f.timestamp_query);
+    }
 
     barriers = {barrier(color, write, read, kGeneral), barrier(motion, write, read, kGeneral)};
     if (!info.use_fragment) {

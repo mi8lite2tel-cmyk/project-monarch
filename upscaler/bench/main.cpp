@@ -41,6 +41,7 @@ struct Options {
   bool dynamic = false;  // change the render resolution while running
   bool validate = false;
   bool check = false;
+  bool packed_output = false;  // with --speed: write 32-bit R11G11B10 instead of RGBA16F
   bool speed = false;    // only GPU time: no ground truth, no picture comparison
   std::string sgsr2;     // folder with compiled SGSR 2 shaders
   std::string dump;      // folder for pictures
@@ -140,6 +141,7 @@ struct Inputs {
 struct FrameState {
   int index = 0;
   VkExtent2D render{};
+  uint32_t middle_stamp = 0;  // timestamp a method may write between its passes
   float jitter[2]{};
   float clip_to_prev[16]{};
   float shown_to_rendered[9]{};
@@ -150,6 +152,8 @@ class Method {
  public:
   virtual ~Method() = default;
   virtual void record(const Inputs& in, const FrameState& f, const Image& out) = 0;
+  virtual bool writes_middle_stamp() const { return false; }
+  VkFormat output_format = kFloat4;
   std::string name;
 };
 
@@ -180,6 +184,8 @@ class Monarch : public Method {
     ci.device = gpu.device;
     ci.max_render_size = max_render;
     ci.display_size = o.display;
+    if (fragment && o.packed_output) output_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    ci.output_format = output_format;
     ci.use_fragment = fragment;
     upscaler_ = monarch::Upscaler::create(ci);
     if (!upscaler_) fail("cannot create the upscaler");
@@ -191,6 +197,8 @@ class Monarch : public Method {
     u.velocity = in.velocity.view;
     u.color_layout = u.depth_layout = u.velocity_layout = VK_IMAGE_LAYOUT_GENERAL;
     u.output = out.view;
+    u.timestamp_pool = gpu_.queries();
+    u.timestamp_query = f.middle_stamp;
     u.render_size = f.render;
     std::copy(f.jitter, f.jitter + 2, u.jitter);
     std::copy(f.clip_to_prev, f.clip_to_prev + 16, u.clip_to_prev_clip);
@@ -200,6 +208,8 @@ class Monarch : public Method {
     if (fragment_) move_image(gpu_.cmd, out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
     full_barrier(gpu_.cmd);
   }
+
+  bool writes_middle_stamp() const override { return true; }
 
  private:
   Gpu& gpu_;
@@ -471,7 +481,7 @@ struct Score {
   double flicker = 0.0, flicker_weight = 0.0;
   double detail = 0.0;  // sum of differences between neighbouring pixels
   double ms = 0.0;
-  std::vector<double> times;
+  std::vector<double> times, first_pass_times;
   Picture last;
   double psnr(int r) const { return weight[r] > 0 ? -10.0 * std::log10(error[r] / weight[r]) : 0.0; }
   double flicker_level() const { return flicker_weight > 0 ? 255.0 * flicker / flicker_weight : 0.0; }
@@ -507,6 +517,8 @@ Options parse(int argc, char** argv) {
       o.check = true;
     } else if (a == "--speed") {
       o.speed = true;
+    } else if (a == "--packed-output") {
+      o.packed_output = true;
     } else if (a == "--sgsr2") {
       o.sgsr2 = value(i);
     } else if (a == "--dump") {
@@ -521,6 +533,7 @@ Options parse(int argc, char** argv) {
       !(o.fps > 0)) {
     fail("option out of range");
   }
+  if (o.packed_output && !o.speed) fail("--packed-output needs --speed");
   if (o.speed && (o.check || !o.dump.empty())) fail("--speed does not produce pictures");
   return o;
 }
@@ -577,7 +590,7 @@ int main(int argc, char** argv) {
   std::vector<Image> results;
   std::vector<Score> scores(methods.size());
   for (size_t i = 0; i < methods.size(); ++i) {
-    results.push_back(gpu.image(kFloat4, o.display));
+    results.push_back(gpu.image(methods[i]->output_format, o.display));
     result_pixels.push_back(gpu.buffer(pixels * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT));
   }
   if (!o.dump.empty()) std::filesystem::create_directories(o.dump);
@@ -627,6 +640,7 @@ int main(int argc, char** argv) {
     }
     for (size_t i = 0; i < methods.size(); ++i) {
       gpu.stamp(uint32_t(i * 2));
+      f.middle_stamp = uint32_t(methods.size() * 2 + i);
       methods[i]->record(in, f, results[i]);
       gpu.stamp(uint32_t(i * 2 + 1));
     }
@@ -635,6 +649,9 @@ int main(int argc, char** argv) {
       if (frame < 8) continue;  // pipelines and clocks settle
       for (size_t i = 0; i < methods.size(); ++i) {
         scores[i].times.push_back(gpu.elapsed_ms(uint32_t(i * 2), uint32_t(i * 2 + 1)));
+        if (methods[i]->writes_middle_stamp()) {
+          scores[i].first_pass_times.push_back(gpu.elapsed_ms(uint32_t(i * 2), uint32_t(methods.size() * 2 + i)));
+        }
       }
       continue;
     }
@@ -702,12 +719,16 @@ int main(int argc, char** argv) {
   }
 
   if (o.speed) {
-    std::printf("\n%-28s%10s%10s\n", "GPU time, ms", "median", "95%");
+    std::printf("\n%-28s%10s%10s%12s\n", "GPU time, ms", "median", "95%", "first pass");
     for (size_t i = 0; i < methods.size(); ++i) {
       std::vector<double>& t = scores[i].times;
       if (t.empty()) fail("--speed needs more than 8 frames");
       std::sort(t.begin(), t.end());
-      std::printf("%-28s%10.3f%10.3f\n", methods[i]->name.c_str(), t[t.size() / 2], t[t.size() * 95 / 100]);
+      std::printf("%-28s%10.3f%10.3f", methods[i]->name.c_str(), t[t.size() / 2], t[t.size() * 95 / 100]);
+      std::vector<double>& first = scores[i].first_pass_times;
+      std::sort(first.begin(), first.end());
+      if (!first.empty()) std::printf("%12.3f", first[first.size() / 2]);
+      std::puts("");
     }
     if (gpu.validation_messages) fail(std::to_string(gpu.validation_messages) + " validation messages");
     return 0;

@@ -38,6 +38,9 @@ struct UpscalerFrame {
   float shown_to_rendered[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   float exposure = 1.0f;             // multiplies the colour before tone mapping
   bool velocity_always_valid = false;
+  // Optional: a timestamp is written between the two passes. The query must have been reset.
+  VkQueryPool timestamp_pool = VK_NULL_HANDLE;
+  uint32_t timestamp_query = 0;
   bool reset = false;                // camera cut, or the previous frame was not upscaled
 };
 

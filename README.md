@@ -52,7 +52,7 @@ Add `-o DIR` to write ARM64 object files. They are linked with `runtime/*.cpp`; 
 | `runtime/` | Address lookup, imports, x87, misaligned access repair |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | Profile helpers |
-| `upscaler/` | Temporal upscaler for Vulkan with latency correction, not yet run on a phone ([design and measurements, Russian](docs/upscaler.md)) |
+| `upscaler/` | Temporal upscaler for Vulkan with latency correction, tested on Adreno 660 but not in a game ([design and measurements, Russian](docs/upscaler.md)) |
 | `docs/architecture.md` | The design, its measurements and known weak spots |
 | `experiments/` | Small programs behind the first measurements |
 

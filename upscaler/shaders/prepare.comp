@@ -18,34 +18,47 @@ const float kVelocityScale = 0.499 * 0.5;
 const float kVelocityBias = 32767.0 / 65535.0;
 const float kChangeDecay = 0.8;
 
+mediump vec3 input_color(vec3 c) {
+  // Negative or infinite input would poison the history for good.
+  return tonemap(min(max(c * params.exposure, vec3(0.0)), vec3(65000.0)));
+}
+mediump float luma_at(vec2 pos, vec2 size) {
+  return dot(input_color(textureLod(in_color, pos / size, 0.0).rgb), vec3(0.25, 0.5, 0.25));
+}
+
 void main() {
   ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
   ivec2 last = ivec2(params.render_size) - 1;
   if (any(greaterThan(pos, last))) return;
 
-  float nearest = -1.0, farthest = 2.0;
-  ivec2 nearest_pos = pos;
-  float luma_sum = 0.0, luma_min = 1.0, luma_max = 0.0;
-  vec3 center = vec3(0.0);
-  for (int y = -1; y <= 1; ++y) {
-    for (int x = -1; x <= 1; ++x) {
-      ivec2 p = clamp(pos + ivec2(x, y), ivec2(0), last);
-      float d = texelFetch(in_depth, p, 0).r;
-      if (d > nearest) { nearest = d; nearest_pos = p; }
-      farthest = min(farthest, d);
-      // Negative or infinite input would poison the history for good.
-      vec3 rgb = min(max(texelFetch(in_color, p, 0).rgb * params.exposure, vec3(0.0)), vec3(65000.0));
-      vec3 c = rgb_to_ycocg(tonemap(rgb));
-      float w = float((2 - abs(x)) * (2 - abs(y))) / 16.0;
-      luma_sum += c.x * w;
-      luma_min = min(luma_min, c.x);
-      luma_max = max(luma_max, c.x);
-      if (x == 0 && y == 0) center = c;
-    }
-  }
-  imageStore(out_color, pos, uvec4(pack_ycocg(center)));
+  // Two gathers return the centre, its four neighbours and two corners.
+  // At the border the window moves inward, so it never leaves the rendered area.
+  ivec2 base = clamp(pos, ivec2(1), last - 1);
+  vec2 depth_size = vec2(textureSize(in_depth, 0));
+  vec4 a = textureGather(in_depth, vec2(base) / depth_size, 0);      // (-1,0) (0,0) (0,-1) (-1,-1)
+  vec4 b = textureGather(in_depth, vec2(base + 1) / depth_size, 0);  // (0,1) (1,1) (1,0) (0,0)
+  float nearest = a.y;
+  ivec2 nearest_pos = base;
+  if (a.x > nearest) { nearest = a.x; nearest_pos = base + ivec2(-1, 0); }
+  if (a.z > nearest) { nearest = a.z; nearest_pos = base + ivec2(0, -1); }
+  if (a.w > nearest) { nearest = a.w; nearest_pos = base + ivec2(-1, -1); }
+  if (b.x > nearest) { nearest = b.x; nearest_pos = base + ivec2(0, 1); }
+  if (b.y > nearest) { nearest = b.y; nearest_pos = base + ivec2(1, 1); }
+  if (b.z > nearest) { nearest = b.z; nearest_pos = base + ivec2(1, 0); }
+  vec4 low = min(a, b);
+  float farthest = min(min(low.x, low.y), min(low.z, low.w));
 
-  // Motion of the nearest surface in 3x3, so that edges travel with the object in front.
+  imageStore(out_color, pos, uvec4(pack_ycocg(rgb_to_ycocg(input_color(texelFetch(in_color, pos, 0).rgb)))));
+
+  // Four bilinear taps between the pixels add up to a 3x3 tent filter.
+  vec2 color_size = vec2(textureSize(in_color, 0));
+  vec2 middle = vec2(base) + 0.5;
+  mediump vec4 luma = vec4(luma_at(middle + vec2(-0.5, -0.5), color_size), luma_at(middle + vec2(0.5, -0.5), color_size),
+                           luma_at(middle + vec2(-0.5, 0.5), color_size), luma_at(middle + vec2(0.5, 0.5), color_size));
+  mediump float luma_mean = dot(luma, vec4(0.25));
+  mediump float luma_range = max(max(luma.x, luma.y), max(luma.z, luma.w)) - min(min(luma.x, luma.y), min(luma.z, luma.w));
+
+  // Motion of the nearest surface around, so that edges travel with the object in front.
   vec2 uv = (vec2(pos) + 0.5 - params.jitter) / params.render_size;
   vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
   vec4 prev_clip = params.clip_to_prev_clip * vec4(ndc, nearest, 1.0);
@@ -59,7 +72,7 @@ void main() {
   vec2 motion = motion_ndc * vec2(0.5, -0.5);
   vec2 prev_uv = uv - motion;
 
-  float disocclusion = 0.0, change = 0.0, usual = luma_sum, noise = 0.0;
+  float disocclusion = 0.0, change = 0.0, usual = luma_mean, noise = 0.0;
   if (params.reset != 0u || any(lessThan(prev_uv, vec2(0.0))) || any(greaterThan(prev_uv, vec2(1.0)))) {
     disocclusion = 1.0;
   } else {
@@ -81,13 +94,13 @@ void main() {
     // Moving shadows, lights and translucency change colour without any motion vector.
     // Jitter alone also makes thin details blink, so each pixel remembers how much it usually varies
     // and only a larger step counts as a change.
-    float step_size = abs(luma_sum - before.x);
-    float expected_step = 0.012 + 0.15 * (luma_max - luma_min) + 2.5 * before.y;
+    float step_size = abs(luma_mean - before.x);
+    float expected_step = 0.012 + 0.15 * luma_range + 2.5 * before.y;
     change = smoothstep(expected_step, expected_step * 2.0, step_size) * float(disocclusion == 0.0);
     // An edge of a shadow takes a few frames to cross the neighbourhood that is compared here.
     change = max(change, before.z * kChangeDecay * float(disocclusion == 0.0));
     float blend = max(0.12, max(change, disocclusion));
-    usual = mix(before.x, luma_sum, blend);
+    usual = mix(before.x, luma_mean, blend);
     noise = mix(before.y, min(step_size, 2.0 * before.y + 0.02), 0.12);
     // Next to something nearer, the remembered noise may belong to its edge and would let a ghost through.
     float front = max(max(g.x, g.y), max(g.z, g.w));
