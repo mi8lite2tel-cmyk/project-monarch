@@ -9,12 +9,21 @@ std::optional<uint64_t> Insn::target() const {
   return next() + op[0].imm.value.s;
 }
 
-std::string Insn::text() const {
-  ZydisFormatter f;
-  char buf[128];
-  ZydisFormatterInit(&f, ZYDIS_FORMATTER_STYLE_INTEL);
-  ZydisFormatterFormatInstruction(&f, &d, op, d.operand_count_visible, buf, sizeof buf, addr, nullptr);
-  return buf;
+const Operand Insn::Operands::kNone;
+
+Insn::Operands::Operands(const ZydisDecodedOperand* from, unsigned count) : list_(count) {
+  for (unsigned i = 0; i < count; i++) {
+    auto& o = from[i];
+    auto& t = list_[i];
+    t.type = o.type;
+    t.visibility = o.visibility;
+    t.element_type = o.element_type;
+    t.actions = o.actions;
+    t.size = o.size;
+    if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) t.reg.value = o.reg.value;
+    if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) t.mem = {o.mem.base, o.mem.index, o.mem.segment, o.mem.scale, {o.mem.disp.value}};
+    if (o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { t.imm.is_relative = o.imm.is_relative; t.imm.value.u = o.imm.value.u; }
+  }
 }
 
 namespace {
@@ -29,8 +38,13 @@ bool decode(const ElfImage& img, uint64_t a, uint64_t limit, Insn& out) {
   }();
   if (a >= limit) return false;
   uint64_t n = std::min<uint64_t>(15, limit - a);
+  ZydisDecodedInstruction d;
+  ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
+  if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, img.bytes().data() + (a - img.base()), n, &d, op))) return false;
   out.addr = a;
-  return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, img.bytes().data() + (a - img.base()), n, &out.d, out.op));
+  out.d = {d.mnemonic, d.length, d.operand_count, d.operand_count_visible, d.operand_width, d.address_width, {d.meta.category}, d.attributes};
+  out.op = {op, d.operand_count};
+  return true;
 }
 
 int gprIndex(ZydisRegister r) {
@@ -44,7 +58,7 @@ int gprIndex(ZydisRegister r) {
 // The list only has to be complete for speed: a target that is not on it still
 // goes through the runtime lookup.
 std::vector<uint64_t> readJumpTable(const ElfImage& img, const Function& f, const Insn& jmp) {
-  const ZydisDecodedOperandMem* load = nullptr;
+  const Operand::Memory* load = nullptr;
   auto before = f.insns.find(jmp.addr);
   bool relative = false;
   auto it = before;
@@ -92,6 +106,10 @@ std::vector<uint64_t> readJumpTable(const ElfImage& img, const Function& f, cons
   const Range* fr = img.unwindRange(jmp.addr);
   for (uint64_t k = 0; k < (bounded ? count : 1024); k++) {
     uint64_t t = 0;
+    // Compilers drop the range check when every value has a case. Such a table
+    // ends where the next object starts, and entries of a neighbouring table
+    // would look like plausible addresses.
+    if (!bounded && k && img.isReferenced(table + (relative ? 4 : 8) * k)) break;
     if (relative) {
       int32_t v;
       if (!img.read(table + 4 * k, v)) break;
@@ -144,7 +162,7 @@ void analyseStack(Function& f) {
       if (i.addr != a && f.leaders.count(i.addr)) { join(i.addr, s); break; }
       auto mn = i.d.mnemonic;
       bool frameBp = s.bp != kUnknown;
-      auto isFrameReg = [&](const ZydisDecodedOperand& o) {
+      auto isFrameReg = [&](const Operand& o) {
         if (o.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
         auto w = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, o.reg.value);
         return w == ZYDIS_REGISTER_RSP || (w == ZYDIS_REGISTER_RBP && frameBp);
@@ -209,23 +227,22 @@ void analyseStack(Function& f) {
   if (!escapes) f.privateStack = std::move(slots);
 }
 
-}  // namespace
-
-bool isTailJump(const ElfImage& img, const Function& f, uint64_t t) {
-  if (t == f.entry) return false;
-  const Range* own = img.unwindRange(f.entry);
-  if (own && own->contains(t)) return false;
+bool isTailJump(const ElfImage& img, const Function& f, uint64_t t, const std::set<uint64_t>& inlined) {
+  if (t == f.entry || inlined.count(t)) return false;
+  if (img.functionRange(f.entry).contains(t)) return false;
   const Range* r = img.unwindRange(t);
   return !r || r->start == t;
 }
 
-Function buildCfg(const ElfImage& img, uint64_t entry) {
+}  // namespace
+
+Function buildCfg(const ElfImage& img, uint64_t entry, const std::set<uint64_t>& inlined) {
   Function f;
   f.entry = entry;
   std::vector<uint64_t> work{entry};
   f.leaders.insert(entry);
   auto branch = [&](uint64_t t) {
-    if (isTailJump(img, f, t)) { f.callees.insert(t); return; }
+    if (isTailJump(img, f, t, inlined)) { f.callees.insert(t); return; }
     f.leaders.insert(t);
     work.push_back(t);
   };
@@ -248,7 +265,7 @@ Function buildCfg(const ElfImage& img, uint64_t entry) {
         if (auto t = i.target()) branch(*t);
         else {
           auto targets = readJumpTable(img, f, i);
-          std::erase_if(targets, [&](uint64_t t) { return isTailJump(img, f, t); });
+          std::erase_if(targets, [&](uint64_t t) { return isTailJump(img, f, t, inlined); });
           for (auto t : targets) branch(t);
           if (!targets.empty()) f.switches[a] = targets;
         }

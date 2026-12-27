@@ -59,6 +59,8 @@ ElfImage::ElfImage(const std::string& path) {
     if (!(p.p_flags & PF_W) && !(p.p_flags & PF_X)) readonly_.push_back({p.p_vaddr, p.p_vaddr + p.p_memsz});
   }
 
+  if (eh.e_entry) exported.push_back(eh.e_entry);
+
   std::vector<Elf64_Shdr> sh;
   for (int i = 0; i < eh.e_shnum; i++) sh.push_back(f.at<Elf64_Shdr>(eh.e_shoff + uint64_t(i) * eh.e_shentsize));
   auto section = [&](uint32_t i) -> const Elf64_Shdr& {
@@ -66,7 +68,11 @@ ElfImage::ElfImage(const std::string& path) {
     return sh[i];
   };
   for (auto& s : sh)
-    if (s.sh_flags & SHF_EXECINSTR) code_.push_back({s.sh_addr, s.sh_addr + s.sh_size});
+    if (s.sh_flags & SHF_EXECINSTR) {
+      // Everything that reads code relies on these ranges, so they must lie inside the image.
+      if (s.sh_addr < lo || s.sh_addr > hi || s.sh_size > hi - s.sh_addr) throw std::runtime_error("ELF: code section outside the segments");
+      code_.push_back({s.sh_addr, s.sh_addr + s.sh_size});
+    }
 
   for (auto& s : sh) {
     if (s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM) {
@@ -74,7 +80,10 @@ ElfImage::ElfImage(const std::string& path) {
       for (uint64_t o = 0; o + sizeof(Elf64_Sym) <= s.sh_size; o += sizeof(Elf64_Sym)) {
         auto y = f.at<Elf64_Sym>(s.sh_offset + o);
         if (ELF64_ST_TYPE(y.st_info) == STT_FUNC && y.st_shndx != SHN_UNDEF && isCode(y.st_value))
+{
           symbols[f.str(strs.sh_offset + y.st_name)] = y.st_value;
+          if (s.sh_type == SHT_DYNSYM) exported.push_back(y.st_value);
+        }
       }
     } else if (s.sh_type == SHT_RELA && (s.sh_flags & SHF_ALLOC)) {
       auto& syms = section(s.sh_link);
@@ -87,7 +96,7 @@ ElfImage::ElfImage(const std::string& path) {
           relocations.push_back({r.r_offset, uint64_t(r.r_addend)});
           continue;
         }
-        if (type == R_X86_64_DTPMOD64 || type == R_X86_64_DTPOFF64 || type == R_X86_64_TPOFF64 || type == R_X86_64_IRELATIVE) {
+        if (type == R_X86_64_DTPMOD64 || type == R_X86_64_DTPOFF64 || type == R_X86_64_TPOFF64 || type == R_X86_64_IRELATIVE || type == R_X86_64_COPY) {
           skippedRelocations++;
           continue;
         }
@@ -102,6 +111,10 @@ ElfImage::ElfImage(const std::string& path) {
     if (s.sh_type != SHT_NOBITS && f.str(section(eh.e_shstrndx).sh_offset + s.sh_name) == ".eh_frame")
       parseUnwind(s.sh_addr, s.sh_size);
   }
+  findReferences();
+  for (auto& [n, a] : symbols) starts_.push_back(a);
+  for (auto& [a, r] : fde_) starts_.push_back(a);
+  std::sort(starts_.begin(), starts_.end());
 }
 
 // Reads function bounds from .eh_frame. Only the pc-relative 4-byte encoding
@@ -133,11 +146,25 @@ void ElfImage::parseUnwind(uint64_t addr, uint64_t size) {
       int32_t rel; uint32_t sz;
       if (enc == 0x1b && read(p + 8, rel) && read(p + 12, sz) && sz) {
         uint64_t start = p + 8 + int64_t(rel);
-        if (isCode(start)) fde_[start] = {start, start + sz};
+        if (isCode(start)) fde_[start] = {start, std::min(start + sz, codeRange(start).end)};
       }
     }
     p = next;
   }
+}
+
+// Matches the bytes at every offset: a false match needs a random displacement
+// that hits read-only data exactly at an address somebody asks about.
+void ElfImage::findReferences() {
+  for (auto& r : code_)
+    for (uint64_t a = r.start; a + 7 <= r.end; a++) {
+      const uint8_t* p = image_.data() + (a - base_);
+      if ((p[0] != 0x48 && p[0] != 0x4c) || p[1] != 0x8d || (p[2] & 0xc7) != 0x05) continue;
+      int32_t d;
+      __builtin_memcpy(&d, p + 3, 4);
+      if (uint64_t t = a + 7 + int64_t(d); isReadOnly(t)) references_.push_back(t);
+    }
+  std::sort(references_.begin(), references_.end());
 }
 
 const Range* ElfImage::unwindRange(uint64_t a) const {
@@ -145,6 +172,13 @@ const Range* ElfImage::unwindRange(uint64_t a) const {
   if (it == fde_.begin()) return nullptr;
   --it;
   return it->second.contains(a) ? &it->second : nullptr;
+}
+
+Range ElfImage::functionRange(uint64_t entry) const {
+  if (auto* r = unwindRange(entry)) return *r;
+  auto next = std::upper_bound(starts_.begin(), starts_.end(), entry);
+  uint64_t end = codeRange(entry).end;
+  return {entry, next == starts_.end() ? end : std::min(end, *next)};
 }
 
 Range ElfImage::codeRange(uint64_t a) const {

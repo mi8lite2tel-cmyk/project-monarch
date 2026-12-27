@@ -4,7 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
+
+#include <sys/mman.h>
 
 #if defined(__aarch64__) && defined(__linux__)
 #include <elf.h>
@@ -23,7 +26,7 @@ std::atomic<uint64_t> g_unaligned{0};        // accesses repaired by the signal 
 std::vector<int32_t> g_table;                // one cell per 16 bytes of image: function index, or -1
 constexpr uint64_t kReturnToHost = 0x4d4f4e4152434800;
 
-uint64_t imageBase() { return reinterpret_cast<uint64_t>(__monarch_image); }
+uint64_t imageBase() { return __monarch_image_base ? __monarch_image_base : reinterpret_cast<uint64_t>(__monarch_image); }
 
 GuestFunction findUnaligned(uint64_t offset) {
   uint64_t lo = 0, hi = __monarch_function_count;
@@ -94,12 +97,20 @@ extern "C" {
 
 uint64_t monarch_unaligned_count(void) { return g_unaligned.load(std::memory_order_relaxed); }
 
+uint64_t monarch_image(void) { return imageBase(); }
+
 void monarch_init(const MonarchNative* natives, size_t count) {
   installUnalignedHandler();
+  if (__monarch_image_base) {
+    void* want = reinterpret_cast<void*>(__monarch_image_base);
+    void* at = mmap(want, __monarch_image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at != want) fail("cannot map the program", __monarch_image_base);
+    memcpy(at, __monarch_image, __monarch_image_size);
+  }
   g_table.assign(__monarch_image_size / 16 + 1, -1);
   for (uint64_t i = 0; i < __monarch_function_count; i++)
     if (__monarch_functions[i].offset % 16 == 0) g_table[__monarch_functions[i].offset / 16] = int32_t(i);
-  auto put = [](uint64_t off, uint64_t v) { memcpy(__monarch_image + off, &v, 8); };
+  auto put = [](uint64_t off, uint64_t v) { memcpy(reinterpret_cast<void*>(imageBase() + off), &v, 8); };
   for (uint64_t i = 0; i < __monarch_relocation_count; i++) put(__monarch_relocations[i].offset, imageBase() + __monarch_relocations[i].addend);
   g_imports.clear();
   g_imports.reserve(__monarch_import_count);
@@ -187,12 +198,58 @@ void monarch_rep_stos(uint64_t dst, uint64_t value, uint64_t count, uint32_t wid
   std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-// Reports a plain x86-64 processor with SSE2, which is all monarchc translates.
+uint64_t monarch_rep_cmps(uint64_t dst, uint64_t src, uint64_t count, uint32_t width, uint32_t untilEqual) {
+  auto *d = reinterpret_cast<const uint8_t*>(dst), *s = reinterpret_cast<const uint8_t*>(src);
+  uint64_t i = 0;
+  while (i < count) {
+    bool equal = !memcmp(d + i * width, s + i * width, width);
+    i++;
+    if (equal == bool(untilEqual)) break;
+  }
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return i;
+}
+
+uint64_t monarch_rep_scas(uint64_t dst, uint64_t value, uint64_t count, uint32_t width, uint32_t untilEqual) {
+  auto* d = reinterpret_cast<const uint8_t*>(dst);
+  uint64_t i = 0;
+  while (i < count) {
+    bool equal = !memcmp(d + i * width, &value, width);
+    i++;
+    if (equal == bool(untilEqual)) break;
+  }
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return i;
+}
+
+// Rounding mode and flush-to-zero have direct counterparts in FPCR. ARM has one
+// switch where x86 has two: denormals are flushed when either is set.
+void monarch_set_mxcsr(GuestState* s, uint32_t v) {
+  s->mxcsr = v ^ MXCSR_RESET;
+#ifdef __aarch64__
+  static const uint64_t rounding[4] = {0, 2, 1, 3};  // nearest, down, up, to zero
+  uint64_t fpcr;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+  fpcr &= ~(uint64_t(7) << 22);
+  fpcr |= rounding[v >> 13 & 3] << 22 | uint64_t((v & 0x8040) != 0) << 24;
+  __asm__ volatile("msr fpcr, %0" ::"r"(fpcr));
+#endif
+}
+
+uint64_t monarch_time(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return uint64_t(t.tv_sec) * 1000000000 + uint64_t(t.tv_nsec);
+}
+
+// Reports an x86-64 processor with SSE4.1 and no AVX: exactly what monarchc
+// translates. Programs with AVX variants then choose their SSE code.
 void monarch_cpuid(GuestState* s) {
   uint32_t a = 0, b = 0, c = 0, d = 0;
   switch (uint32_t(s->gpr[G_RAX])) {
     case 0: a = 1; memcpy(&b, "Mona", 4); memcpy(&d, "rchR", 4); memcpy(&c, "ecom", 4); break;
-    case 1: a = 0x000006f0; d = 1u << 0 | 1u << 8 | 1u << 15 | 1u << 24 | 1u << 25 | 1u << 26; break;  // FPU CX8 CMOV FXSR SSE SSE2
+    case 1: a = 0x000006f0; d = 1u << 0 | 1u << 8 | 1u << 15 | 1u << 24 | 1u << 25 | 1u << 26;  // FPU CX8 CMOV FXSR SSE SSE2
+            c = 1u << 0 | 1u << 9 | 1u << 19 | 1u << 23; break;  // SSE3 SSSE3 SSE4.1 POPCNT
     case 0x80000000: a = 0x80000001; break;
     case 0x80000001: d = 1u << 29; c = 1; break;  // long mode, LAHF
   }

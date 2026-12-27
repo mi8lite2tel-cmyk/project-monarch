@@ -115,6 +115,20 @@ case("lea rdx, [rip+helper_add]\n call rdx\n add rax, 5")
 case("jmp helper_add")
 case("mov rax, qword ptr fs:0x28\n xor eax, eax")
 
+for op in ("cmps", "scas"):
+    for s, reg in (("b", "al"), ("w", "ax"), ("d", "eax"), ("q", "rax")):
+        for pre in ("repe ", "repne ", ""):
+            near = "mov rsi, r15\n lea rdi, [r15+16]\n and ecx, 7\n "
+            case(f"{near}{pre}{op}{s}")
+            case(f"{near}pcmpeqd xmm0, xmm0\n movdqu [r15], xmm0\n movdqu [r15+16], xmm0\n {pre}{op}{s}\n setb dl")
+
+# --- MXCSR: rounding modes and flushing of denormals, back to the reset value afterwards
+for mode in ("0x1f80", "0x3f80", "0x5f80", "0x7f80", "0x9fc0"):
+    for op, kind in (("addps", "f"), ("mulss", "f"), ("divpd", "d"), ("cvtsd2ss", "d"), ("sqrtps", "f")):
+        case(f"mov dword ptr [r15], {mode}\n ldmxcsr [r15]\n {op} xmm0, xmm1\n mov dword ptr [r15], 0x1f80\n ldmxcsr [r15]", ALL, kind)
+case("mov dword ptr [r15], 0x3f80\n ldmxcsr [r15]\n mulps xmm0, xmm1\n stmxcsr [r15+4]\n and dword ptr [r15+4], 0xffc0\n mov dword ptr [r15], 0x1f80\n ldmxcsr [r15]", ALL, "f")
+case("mov ecx, 0x00400001\n movd xmm1, ecx\n mov dword ptr [r15], 0x9fc0\n ldmxcsr [r15]\n addss xmm0, xmm1\n mulss xmm1, xmm1\n mov dword ptr [r15], 0x1f80\n ldmxcsr [r15]", ALL, "f")
+
 # --- SSE
 MV = ("movaps", "movups", "movdqa", "movdqu", "movapd", "movupd")
 for op in MV:
@@ -141,11 +155,41 @@ for op in ("pshufd", "pshuflw", "pshufhw", "shufps", "shufpd"):
     for n in (0x1b, 0xe4, 0x4e, 0x93, 0x02):
         case(f"{op} xmm0, xmm1, {n}")
     case(f"{op} xmm0, [r15+16], 0x39")
+for op in """movshdup movsldup phaddw phaddd pabsb pabsw pabsd psignb psignw psignd pshufb pmaddubsw pmulhrsw pminsb pmaxsb pminuw pmaxuw pminsd pmaxsd pminud pmaxud
+pmulld pmuldq pcmpeqq pcmpgtq packusdw ptest""".split():
+    case(f"{op} xmm0, xmm1"); case(f"{op} xmm2, [r15+32]")
+case("ptest xmm0, xmm0\n sete al"); case("movntdqa xmm0, [r15+32]"); case("movddup xmm0, xmm1"); case("movddup xmm0, qword ptr [r15+24]")
+for sign in "zs":
+    for shape, mem in (("bw", "qword"), ("bd", "dword"), ("bq", "word"), ("wd", "qword"), ("wq", "dword"), ("dq", "qword")):
+        case(f"pmov{sign}x{shape} xmm0, xmm1"); case(f"pmov{sign}x{shape} xmm0, {mem} ptr [r15+9]")
+for op in ("blendps", "blendpd", "pblendw", "palignr", "insertps"):
+    for n in (0, 0x1b, 0xe4, 0x95, 5, 0x0f):
+        case(f"{op} xmm0, xmm1, {n}")
+    case(f"{op} xmm0, {'dword ptr' if op == 'insertps' else ''} [r15+16], 0x6a")
+for op in ("blendvps", "blendvpd", "pblendvb"):
+    case(f"{op} xmm2, xmm1, xmm0"); case(f"{op} xmm2, [r15+16], xmm0")
+for op, reg, mem in (("extractps", "eax", "dword"), ("pextrb", "eax", "byte"), ("pextrd", "eax", "dword"), ("pextrq", "rax", "qword")):
+    for n in (0, 1, 3, 6):
+        case(f"{op} {reg}, xmm1, {n}"); case(f"{op} {mem} ptr [r15+12], xmm1, {n}")
+for op, reg, mem in (("pinsrb", "ecx", "byte"), ("pinsrd", "ecx", "dword"), ("pinsrq", "rcx", "qword")):
+    for n in (0, 1, 3, 6):
+        case(f"{op} xmm0, {reg}, {n}"); case(f"{op} xmm0, {mem} ptr [r15+12], {n}")
+for reg, sources in (("eax", ("cl", "cx", "ecx", "byte ptr [r15+3]", "dword ptr [r15+8]")), ("rax", ("cl", "rcx", "qword ptr [r15+8]"))):
+    for source in sources:
+        case(f"crc32 {reg}, {source}")
 # Kind f/d: registers hold floats/doubles; a NaN result only has to be a NaN,
 # because the sign and payload of a NaN differ between x86 and ARM (docs 7.2).
 for op in ("add", "sub", "mul", "div", "min", "max", "sqrt"):
     for sfx, kind, mem in (("ps", "f", "xmmword"), ("ss", "f", "dword"), ("pd", "d", "xmmword"), ("sd", "d", "qword")):
         case(f"{op}{sfx} xmm0, xmm1", ALL, kind); case(f"{op}{sfx} xmm2, {mem} ptr [r15+32]", ALL, kind)
+for sfx, kind in (("ps", "f"), ("pd", "d")):
+    for op in ("hadd", "hsub", "addsub"):
+        case(f"{op}{sfx} xmm0, xmm1", ALL, kind); case(f"{op}{sfx} xmm2, [r15+32]", ALL, kind)
+    for n in (0x7f, 0x31, 0xff, 0x13, 0xf0):
+        case(f"dp{sfx} xmm0, xmm1, {n}", ALL, kind)
+    for n in range(0, 13, 1):
+        case(f"round{sfx} xmm0, xmm1, {n}", ALL, kind)
+        case(f"round{'ss' if kind == 'f' else 'sd'} xmm0, xmm1, {n}", ALL, kind)
 for pred in range(8):
     for sfx, kind in (("ps", "f"), ("ss", "f"), ("pd", "d"), ("sd", "d")):
         case(f"cmp{sfx} xmm0, xmm1, {pred}", ALL, kind)
@@ -157,6 +201,72 @@ for op, kind in (("cvttss2si eax, xmm1", "f"), ("cvttss2si rax, xmm1", "f"), ("c
                  ("cvtsi2ss xmm0, ecx", "f"), ("cvtsi2ss xmm0, rcx", "f"), ("cvtsi2sd xmm0, ecx", "d"), ("cvtsi2sd xmm0, qword ptr [r15]", "d"), ("cvtdq2ps xmm0, xmm1", "f"), ("cvtdq2pd xmm0, xmm1", "d"),
                  ("cvtdq2pd xmm0, qword ptr [r15]", "d"), ("cvtss2sd xmm0, xmm1", "f"), ("cvtss2sd xmm0, dword ptr [r15+32]", "f"), ("cvtsd2ss xmm0, xmm1", "d"), ("cvtps2pd xmm0, xmm1", "f"), ("cvtpd2ps xmm0, xmm1", "d")):
     case(op, ALL, kind)
+
+# The approximations differ between processors: check that the error stays in bounds.
+for op, back in (("rcp", "mulss xmm0, xmm1"), ("rsqrt", "mulss xmm0, xmm0\n mulss xmm0, xmm1")):
+    for sfx in ("ss", "ps"):
+        case(f"""and ecx, 0xffffff
+ inc ecx
+ cvtsi2ss xmm1, ecx
+ {op}{sfx} xmm0, xmm1
+ {back}
+ mov eax, 0x3f7fc000
+ movd xmm1, eax
+ comiss xmm0, xmm1
+ setae al
+ mov edx, 0x3f802000
+ movd xmm1, edx
+ comiss xmm0, xmm1
+ setbe dl
+ {'movss xmm0, xmm2' if sfx == 'ss' else 'movaps xmm0, [r15]'}
+ movaps xmm1, xmm0""")
+
+# --- x87. Every case starts from a reset unit and leaves it empty, results go to memory.
+def x87(asm, flags=ALL, kind="i"):
+    case("fninit\n " + asm + "\n fninit", flags, kind)
+
+
+A, B = "tbyte ptr [r15+32]", "tbyte ptr [r15+48]"
+OUT = "tbyte ptr [r15+64]"
+REAL = {"dword": "f", "qword": "d", "tbyte": "x"}
+for control in ("", "0x7f", "0x27f", "0x77f", "0xb7f", "0xf7f", "0xe7f"):
+    set_control = f"mov word ptr [r15], {control}\n fldcw word ptr [r15]\n " if control else ""
+    for kind in "xy":
+        for op in ("fadd", "fsub", "fsubr", "fmul", "fdiv", "fdivr"):
+            x87(f"{set_control}fld {A}\n fld {B}\n {op} st, st(1)\n fstp {OUT}", ALL, kind)
+        x87(f"{set_control}fld {A}\n fsqrt\n fstp {OUT}", ALL, kind)
+        x87(f"{set_control}fld {A}\n frndint\n fstp {OUT}", ALL, kind)
+        for p in ("dword", "qword"):
+            x87(f"{set_control}fld {A}\n fstp {p} ptr [r15+64]", ALL, kind)
+        for p in ("word", "dword", "qword"):
+            x87(f"{set_control}fld {A}\n fistp {p} ptr [r15+64]", ALL, kind)
+for p, kind in REAL.items():
+    x87(f"fld {p} ptr [r15+32]\n fstp {OUT}", ALL, kind)
+for p, kind in (("dword", "f"), ("qword", "d")):
+    for op in ("fadd", "fsub", "fsubr", "fmul", "fdiv", "fdivr"):
+        x87(f"fld {p} ptr [r15+32]\n {op} {p} ptr [r15+48]\n fstp {OUT}", ALL, kind)
+for p in ("word", "dword", "qword"):
+    x87(f"fild {p} ptr [r15+32]\n fstp {OUT}")
+    x87(f"fld {A}\n fisttp {p} ptr [r15+64]", ALL, "x")
+for p in ("word", "dword"):
+    for op in ("fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr"):
+        x87(f"fld {A}\n {op} {p} ptr [r15+48]\n fstp {OUT}", ALL, "x")
+    x87(f"fld {A}\n ficomp {p} ptr [r15+48]\n fnstsw ax\n and eax, 0x7f00", ALL, "x")
+for op in ("faddp", "fsubp", "fsubrp", "fmulp", "fdivp", "fdivrp"):
+    x87(f"fld {A}\n fld {B}\n fld1\n {op} st(2), st\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, "x")
+for op in ("fcom st(1)", "fucom st(1)", "fcomp st(1)", "fucompp", "fcompp", "ftst", "fxam", "fcom qword ptr [r15+8]"):
+    x87(f"fld {A}\n fld {B}\n {op}\n fnstsw ax\n and eax, 0x7f00", ALL, "x")
+for op in ("fcomi", "fucomi", "fcomip", "fucomip"):
+    x87(f"fld {A}\n fld {B}\n {op} st, st(1)\n seta al\n fstp {OUT}", ALL, "x")
+    x87(f"fld {A}\n fld st(0)\n {op} st, st(1)", ALL, "x")
+for cc in ("b", "nb", "e", "ne", "be", "nbe", "u", "nu"):
+    x87(f"fld1\n fldz\n fcmov{cc} st, st(1)\n fstp {OUT}")
+    x87(f"fld1\n fldz\n cmp rcx, rdx\n fcmov{cc} st, st(1)\n fstp {OUT}")
+for op in ("fxch st(1)", "fxch st(2)", "fchs", "fabs", "fst st(2)", "fstp st(2)", "fstp st(0)", "fld st(1)", "ffreep st(0)", "fprem\n fnstsw ax\n and eax, 0x7f00"):
+    x87(f"fldz\n fld {A}\n fld {B}\n {op}\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, "x")
+    x87(f"fldz\n fld {A}\n fld {B}\n {op}\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, "y")
+x87("mov word ptr [r15], cx\n and word ptr [r15], 0x0f3f\n fldcw word ptr [r15]\n fnstcw word ptr [r15+2]")
+x87("fldz\n fld1\n fnstsw word ptr [r15]\n and word ptr [r15], 0x3800")
 
 with open(sys.argv[1], "w") as s:
     s.write(".intel_syntax noprefix\n.text\n.hidden helper_add\n.p2align 4\n.type helper_add,@function\nhelper_add: .cfi_startproc\n lea rax, [rdi+rsi]\n ret\n .cfi_endproc\n.size helper_add, .-helper_add\n")

@@ -5,7 +5,7 @@
 #include <llvm/IR/IntrinsicsAArch64.h>
 #include <llvm/IR/MDBuilder.h>
 
-#include <functional>
+#include <optional>
 
 #include "../runtime/guest_state.h"
 
@@ -16,6 +16,12 @@ using namespace llvm;
 std::string functionName(uint64_t a) {
   char s[32];
   snprintf(s, sizeof s, "monarch_fn_%llx", (unsigned long long)a);
+  return s;
+}
+
+std::string bodyName(uint64_t a) {
+  char s[32];
+  snprintf(s, sizeof s, "monarch_body_%llx", (unsigned long long)a);
   return s;
 }
 
@@ -61,8 +67,8 @@ int conditionOf(ZydisMnemonic m) {
 
 class Lifter {
  public:
-  Lifter(Module& m, const ElfImage& img, const Function& f, const LiftOptions& o, LiftStats& st)
-      : m(m), c(m.getContext()), b(c), img(img), f(f), opt(o), st(st) {}
+  Lifter(Module& m, const ElfImage& img, const Function& f, const Contracts& all, const LiftOptions& o, LiftStats& st)
+      : m(m), c(m.getContext()), b(c), img(img), f(f), all(all), own(all.proven(f.entry)), opt(o), st(st) {}
 
   llvm::Function* run();
 
@@ -76,8 +82,10 @@ class Lifter {
 
   // ---- guest state
   Value* field(size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), state, off); }
-  void spill();
-  void reload();
+  void spill(RegSet which = ~0u);
+  void reload(RegSet which = ~0u);
+  void forget(RegSet which);  // values nobody may look at
+  Value* missing(Type* t);
   Value* loadFlagsWord();
   void storeFlagsWord();
   Value* gprRead(int i) { return b.CreateLoad(iN(64), gpr[i]); }
@@ -86,9 +94,12 @@ class Lifter {
   void writeReg(ZydisRegister r, Value* v);
 
   // ---- memory
-  Value* imageAddress(uint64_t a) { return b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), imageSymbol(m), a - img.base()), iN(64)); }
-  Value* address(const ZydisDecodedOperand& o, bool withSegment = true);
-  MemClass classOf(const ZydisDecodedOperand& o);
+  Value* imageAddress(uint64_t a) {
+    if (img.fixed()) return b.getInt64(a);
+    return b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), imageSymbol(m), a - img.base()), iN(64));
+  }
+  Value* address(const Operand& o, bool withSegment = true);
+  MemClass classOf(const Operand& o);
   Value* load(Value* addr, Type* t, MemClass cl);
   bool misaligned() const { return opt.misaligned.count(in->addr - img.base()); }
   void store(Value* addr, Value* v, MemClass cl);
@@ -97,14 +108,14 @@ class Lifter {
   Value* pop(Type* t, MemClass cl);
 
   // ---- operands
-  Value* read(const ZydisDecodedOperand& o);
-  void write(const ZydisDecodedOperand& o, Value* v);
-  Value* immediate(const ZydisDecodedOperand& o, int bits) { return k(bits, o.imm.value.u); }
-  Value* readVec(const ZydisDecodedOperand& o, Type* elem);
-  void writeVec(const ZydisDecodedOperand& o, Value* v);
-  Value* readScalar(const ZydisDecodedOperand& o, Type* t);
-  void writeLow(const ZydisDecodedOperand& o, Value* scalar);
-  const ZydisDecodedOperand& op(int i) { return in->op[i]; }
+  Value* read(const Operand& o);
+  void write(const Operand& o, Value* v);
+  Value* immediate(const Operand& o, int bits) { return k(bits, o.imm.value.u); }
+  Value* readVec(const Operand& o, Type* elem);
+  void writeVec(const Operand& o, Value* v);
+  Value* readScalar(const Operand& o, Type* t);
+  void writeLow(const Operand& o, Value* scalar);
+  const Operand& op(int i) { return in->op[i]; }
   bool isMem(int i) { return op(i).type == ZYDIS_OPERAND_TYPE_MEMORY; }
   bool isReg(int i) { return op(i).type == ZYDIS_OPERAND_TYPE_REGISTER; }
 
@@ -123,11 +134,17 @@ class Lifter {
   // ---- control flow
   void trap(uint32_t kind);
   void trapIf(Value* cond, uint32_t kind);
+  FunctionType* bodyType(const Contract& k);
+  FunctionCallee body(uint64_t a, const Contract& k);
+  void callBody(uint64_t target, const Contract& k, bool tail);
+  void callUnknown(Value* target, std::optional<uint64_t> address, Value* back);
+  void leave();
+  void emitEntry(llvm::Function* bodyFn);
   void call(const Insn& i);
   void leaveTo(uint64_t target);
   void leaveIndirect(Value* target);
-  FunctionCallee external(const char* name, ArrayRef<Type*> args) {
-    return m.getOrInsertFunction(name, FunctionType::get(b.getVoidTy(), args, false));
+  FunctionCallee external(const char* name, ArrayRef<Type*> args, Type* result = nullptr) {
+    return m.getOrInsertFunction(name, FunctionType::get(result ? result : b.getVoidTy(), args, false));
   }
 
   void collectRegisters();
@@ -135,7 +152,7 @@ class Lifter {
   void instruction(const Insn& i);
   bool integer();
   bool shifts();
-  bool strings();
+  bool x87(), sse4(), compareStrings(int bytes, bool cmps), strings();
   bool sseMove();
   bool sseFloat();
   bool sseInteger();
@@ -152,6 +169,8 @@ class Lifter {
   IRBuilder<> b;
   const ElfImage& img;
   const Function& f;
+  const Contracts& all;
+  const Contract* own;  // null: the function keeps all registers in GuestState between calls
   const LiftOptions& opt;
   LiftStats& st;
   llvm::Function* fn = nullptr;
@@ -191,18 +210,18 @@ void Lifter::storeFlagsWord() {
   b.CreateStore(w, field(offsetof(GuestState, flags)));
 }
 
-void Lifter::spill() {
+void Lifter::spill(RegSet which) {
   for (int i = 0; i < 16; i++) {
-    if (usesGpr[i]) b.CreateStore(gprRead(i), field(offsetof(GuestState, gpr) + 8 * i));
-    if (usesXmm[i]) b.CreateAlignedStore(b.CreateLoad(vecTy(iN(64)), xmm[i]), field(offsetof(GuestState, xmm) + 16 * i), Align(16));
+    if (usesGpr[i] && which & gprBit(i)) b.CreateStore(gprRead(i), field(offsetof(GuestState, gpr) + 8 * i));
+    if (usesXmm[i] && which & xmmBit(i)) b.CreateAlignedStore(b.CreateLoad(vecTy(iN(64)), xmm[i]), field(offsetof(GuestState, xmm) + 16 * i), Align(16));
   }
   if (opt.keepFlags) storeFlagsWord();
 }
 
-void Lifter::reload() {
+void Lifter::reload(RegSet which) {
   for (int i = 0; i < 16; i++) {
-    if (usesGpr[i]) gprWrite(i, b.CreateLoad(iN(64), field(offsetof(GuestState, gpr) + 8 * i)));
-    if (usesXmm[i]) b.CreateStore(b.CreateAlignedLoad(vecTy(iN(64)), field(offsetof(GuestState, xmm) + 16 * i), Align(16)), xmm[i]);
+    if (usesGpr[i] && which & gprBit(i)) gprWrite(i, b.CreateLoad(iN(64), field(offsetof(GuestState, gpr) + 8 * i)));
+    if (usesXmm[i] && which & xmmBit(i)) b.CreateStore(b.CreateAlignedLoad(vecTy(iN(64)), field(offsetof(GuestState, xmm) + 16 * i), Align(16)), xmm[i]);
   }
   if (opt.keepFlags) {
     Value* w = loadFlagsWord();
@@ -233,7 +252,7 @@ void Lifter::writeReg(ZydisRegister r, Value* v) {
 
 // ===== memory =====
 
-Value* Lifter::address(const ZydisDecodedOperand& o, bool withSegment) {
+Value* Lifter::address(const Operand& o, bool withSegment) {
   auto& mem = o.mem;
   int64_t disp = mem.disp.value;
   if (in->d.address_width != 64) unsupported();
@@ -254,7 +273,7 @@ Value* Lifter::address(const ZydisDecodedOperand& o, bool withSegment) {
   return a;
 }
 
-MemClass Lifter::classOf(const ZydisDecodedOperand& o) {
+MemClass Lifter::classOf(const Operand& o) {
   if (o.mem.segment == ZYDIS_REGISTER_FS) return MemClass::Stack;  // thread-local
   if (f.privateStack.count(in->addr)) return MemClass::Stack;
   if (o.mem.base == ZYDIS_REGISTER_RIP && img.isReadOnly(in->next() + o.mem.disp.value)) return MemClass::Const;
@@ -305,7 +324,7 @@ Value* Lifter::pop(Type* t, MemClass cl) {
 
 // ===== operands =====
 
-Value* Lifter::read(const ZydisDecodedOperand& o) {
+Value* Lifter::read(const Operand& o) {
   switch (o.type) {
     case ZYDIS_OPERAND_TYPE_REGISTER: return readReg(o.reg.value);
     case ZYDIS_OPERAND_TYPE_IMMEDIATE: return immediate(o, op(0).size);
@@ -314,12 +333,12 @@ Value* Lifter::read(const ZydisDecodedOperand& o) {
   }
 }
 
-void Lifter::write(const ZydisDecodedOperand& o, Value* v) {
+void Lifter::write(const Operand& o, Value* v) {
   if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) writeReg(o.reg.value, v);
   else store(address(o), v, classOf(o));
 }
 
-Value* Lifter::readVec(const ZydisDecodedOperand& o, Type* elem) {
+Value* Lifter::readVec(const Operand& o, Type* elem) {
   if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) {
     int x = xmmOf(o.reg.value);
     if (x < 0) unsupported();
@@ -329,7 +348,7 @@ Value* Lifter::readVec(const ZydisDecodedOperand& o, Type* elem) {
   return b.CreateBitCast(load(address(o), vecTy(iN(64)), classOf(o)), vecTy(elem));
 }
 
-void Lifter::writeVec(const ZydisDecodedOperand& o, Value* v) {
+void Lifter::writeVec(const Operand& o, Value* v) {
   v = b.CreateBitCast(v, vecTy(iN(64)));
   if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) {
     int x = xmmOf(o.reg.value);
@@ -340,13 +359,13 @@ void Lifter::writeVec(const ZydisDecodedOperand& o, Value* v) {
   }
 }
 
-Value* Lifter::readScalar(const ZydisDecodedOperand& o, Type* t) {
+Value* Lifter::readScalar(const Operand& o, Type* t) {
   if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) return b.CreateExtractElement(readVec(o, t), uint64_t(0));
   if (o.size != t->getPrimitiveSizeInBits()) unsupported();
   return b.CreateBitCast(load(address(o), iN(o.size), classOf(o)), t);
 }
 
-void Lifter::writeLow(const ZydisDecodedOperand& o, Value* s) {
+void Lifter::writeLow(const Operand& o, Value* s) {
   writeVec(o, b.CreateInsertElement(readVec(o, s->getType()), s, uint64_t(0)));
 }
 
@@ -423,7 +442,7 @@ Value* Lifter::condition(int cc) {
 // ===== control flow =====
 
 void Lifter::trap(uint32_t kind) {
-  spill();
+  if (!own) spill();
   auto* ci = b.CreateCall(external("monarch_trap", {b.getPtrTy(), iN(64), iN(32)}), {state, b.getInt64(in ? in->addr : f.entry), b.getInt32(kind)});
   ci->setDoesNotReturn();
   b.CreateUnreachable();
@@ -438,9 +457,101 @@ void Lifter::trapIf(Value* cond, uint32_t kind) {
   b.SetInsertPoint(ok);
 }
 
+Value* Lifter::missing(Type* t) {
+  if (!opt.junk) return UndefValue::get(t);
+  return t->isVectorTy() ? (Value*)ConstantInt::get(t, 0xbad0bad1bad2bad3) : b.getInt64(0xdead10ccdead10cc);
+}
+
+void Lifter::forget(RegSet which) {
+  for (int i = 0; i < 16; i++) {
+    if (usesGpr[i] && i != G_RSP && which & gprBit(i)) gprWrite(i, missing(iN(64)));
+    if (usesXmm[i] && which & xmmBit(i)) b.CreateStore(missing(vecTy(iN(64))), xmm[i]);
+  }
+}
+
+// Arguments keep the System V order, so forwarded ones tend to stay in place.
+constexpr int kOrder[16] = {G_RDI, G_RSI, G_RDX, G_RCX, 8, 9, G_RSP, G_RAX, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15};
+constexpr int kReturnOrder[16] = {G_RAX, G_RDX, G_RCX, G_RSI, G_RDI, 8, 9, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15, G_RSP};
+
+FunctionType* Lifter::bodyType(const Contract& k) {
+  SmallVector<Type*, 16> args{b.getPtrTy()}, rets;
+  for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(iN(64));
+  for (int r : kReturnOrder) if (r != G_RSP && k.out & gprBit(r)) rets.push_back(iN(64));
+  for (int r = 0; r < 16; r++) {
+    if (k.in & xmmBit(r)) args.push_back(vecTy(iN(64)));
+    if (k.out & xmmBit(r)) rets.push_back(vecTy(iN(64)));
+  }
+  Type* ret = rets.empty() ? b.getVoidTy() : rets.size() == 1 ? rets[0] : (Type*)StructType::get(c, rets);
+  return FunctionType::get(ret, args, false);
+}
+
+FunctionCallee Lifter::body(uint64_t a, const Contract& k) {
+  auto callee = m.getOrInsertFunction(bodyName(a), bodyType(k));
+  auto* g = cast<llvm::Function>(callee.getCallee());
+  if (g->isDeclaration()) {
+    g->setVisibility(GlobalValue::HiddenVisibility);
+    g->setDoesNotThrow();
+    g->addParamAttr(0, Attribute::SwiftSelf);  // keeps GuestState in x20
+  }
+  return callee;
+}
+
+// Calls a function whose contract is known: only the registers it needs go in,
+// only the registers somebody looks at come back.
+void Lifter::callBody(uint64_t target, const Contract& k, bool) {
+  SmallVector<Value*, 16> args{state};
+  for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(gprRead(r));
+  for (int r = 0; r < 16; r++) if (k.in & xmmBit(r)) args.push_back(b.CreateLoad(vecTy(iN(64)), xmm[r]));
+  if (opt.keepFlags) storeFlagsWord();
+  auto* ci = b.CreateCall(body(target, k), args);
+  ci->addParamAttr(0, Attribute::SwiftSelf);
+  forget(k.writes & ~k.out);
+  unsigned n = 0, total = popcount(k.out & ~gprBit(G_RSP));
+  auto next = [&]() -> Value* { return total == 1 ? (Value*)ci : b.CreateExtractValue(ci, n++); };
+  for (int r : kReturnOrder) if (r != G_RSP && k.out & gprBit(r)) gprWrite(r, next());
+  for (int r = 0; r < 16; r++) if (k.out & xmmBit(r)) b.CreateStore(next(), xmm[r]);
+  if (opt.keepFlags) reload(0);
+  cmp = {};
+}
+
+// The callee is only known at run time (or could not be analysed), so the
+// System V convention applies and registers travel through GuestState.
+// rsp must already point at the return address slot.
+void Lifter::callUnknown(Value* target, std::optional<uint64_t> address, Value* back) {
+  if (back && (address || all.returnAddressMatters || opt.keepFlags)) store(gprRead(G_RSP), back, MemClass::Stack);
+  spill(opt.keepFlags ? ~0u : kArgumentRegs | gprBit(G_RSP));
+  if (address) b.CreateCall(external(functionName(*address).c_str(), {b.getPtrTy()}), {state});
+  else b.CreateCall(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
+  if (!opt.keepFlags) forget(~(kReturnRegs | kCalleeSaved));
+  reload((opt.keepFlags ? ~0u : kReturnRegs) & ~gprBit(G_RSP));
+  cmp = {};
+}
+
+void Lifter::leave() {
+  if (opt.keepFlags) storeFlagsWord();
+  SmallVector<Value*, 16> v;
+  for (int r : kReturnOrder) if (r != G_RSP && own->out & gprBit(r)) v.push_back(gprRead(r));
+  for (int r = 0; r < 16; r++) if (own->out & xmmBit(r)) v.push_back(b.CreateLoad(vecTy(iN(64)), xmm[r]));
+  if (v.empty()) b.CreateRetVoid();
+  else if (v.size() == 1) b.CreateRet(v[0]);
+  else b.CreateAggregateRet(v.data(), v.size());
+}
+
 void Lifter::call(const Insn& i) {
   Value* target = i.target() ? nullptr : read(op(0));
   Value* back = imageAddress(i.next());
+  const Contract* k = i.target() ? all.proven(*i.target()) : nullptr;
+  if (own || k) {
+    Value* sp = gprRead(G_RSP);
+    gprWrite(G_RSP, b.CreateSub(sp, b.getInt64(8)));
+    if (k && k->importSlot) callUnknown(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(imageAddress(k->importSlot), b.getPtrTy()), Align(8)), {}, back);
+    else if (k) {
+      if (k->usesReturnAddress || opt.keepFlags) store(gprRead(G_RSP), back, MemClass::Stack);
+      callBody(*i.target(), *k, false);
+    } else callUnknown(target, i.target(), back);
+    gprWrite(G_RSP, sp);
+    return;
+  }
   push(back, MemClass::Stack);  // only this thread reads return addresses
   spill();
   if (auto t = i.target()) b.CreateCall(external(functionName(*t).c_str(), {b.getPtrTy()}), {state});
@@ -457,15 +568,60 @@ void Lifter::call(const Insn& i) {
 }
 
 void Lifter::leaveTo(uint64_t target) {
+  const Contract* k = all.proven(target);
+  if (own) {
+    if (k) callBody(target, *k, true); else callUnknown(nullptr, target, nullptr);
+    leave();
+    return;
+  }
   spill();
+  if (k && !k->addressTaken) {
+    // This function stayed in GuestState form, the target has no such entry.
+    callBody(target, *k, true);
+    spill();
+    Value* sp = gprRead(G_RSP);
+    b.CreateStore(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), field(offsetof(GuestState, rip)));
+    b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), field(offsetof(GuestState, gpr) + 8 * G_RSP));
+    b.CreateRetVoid();
+    return;
+  }
   auto* ci = b.CreateCall(external(functionName(target).c_str(), {b.getPtrTy()}), {state});
   ci->setTailCallKind(CallInst::TCK_MustTail);
   b.CreateRetVoid();
 }
 
 void Lifter::leaveIndirect(Value* target) {
+  if (own) { callUnknown(target, {}, nullptr); leave(); return; }
   spill();
   b.CreateCall(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target})->setTailCall();
+  b.CreateRetVoid();
+}
+
+// Entry for callers that do not know the function: registers are in GuestState
+// and the return address is on the guest stack.
+void Lifter::emitEntry(llvm::Function* bodyFn) {
+  auto callee = m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
+  auto* e = cast<llvm::Function>(callee.getCallee());
+  e->setVisibility(GlobalValue::HiddenVisibility);
+  e->setDoesNotThrow();
+  b.SetInsertPoint(BasicBlock::Create(c, "", e));
+  b.SetCurrentDebugLocation(DebugLoc());
+  Value* s = e->getArg(0);
+  auto at = [&](size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, off); };
+  auto g = [&](int r) { return at(offsetof(GuestState, gpr) + 8 * r); };
+  auto x = [&](int r) { return at(offsetof(GuestState, xmm) + 16 * r); };
+  SmallVector<Value*, 16> args{s};
+  for (int r : kOrder) if (own->in & gprBit(r)) args.push_back(b.CreateLoad(iN(64), g(r)));
+  for (int r = 0; r < 16; r++) if (own->in & xmmBit(r)) args.push_back(b.CreateAlignedLoad(vecTy(iN(64)), x(r), Align(16)));
+  Value* sp = b.CreateLoad(iN(64), g(G_RSP));
+  auto* ci = b.CreateCall(bodyFn, args);
+  ci->addParamAttr(0, Attribute::SwiftSelf);
+  unsigned n = 0, total = popcount(own->out & ~gprBit(G_RSP));
+  auto next = [&]() -> Value* { return total == 1 ? (Value*)ci : b.CreateExtractValue(ci, n++); };
+  for (int r : kReturnOrder) if (r != G_RSP && own->out & gprBit(r)) b.CreateStore(next(), g(r));
+  for (int r = 0; r < 16; r++) if (own->out & xmmBit(r)) b.CreateAlignedStore(next(), x(r), Align(16));
+  b.CreateStore(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), at(offsetof(GuestState, rip)));
+  b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), g(G_RSP));
   b.CreateRetVoid();
 }
 
@@ -514,6 +670,7 @@ bool Lifter::integer() {
     case M(LFENCE): b.CreateIntrinsic(Intrinsic::aarch64_dmb, {}, {b.getInt32(9)}); return true;
     case M(SFENCE): b.CreateIntrinsic(Intrinsic::aarch64_dmb, {}, {b.getInt32(10)}); return true;
     case M(MOV): {
+      if (own && own->elided.count(in->addr)) return true;
       if (isReg(0) && gprOf(op(0).reg.value).index < 0) unsupported();
       if (isReg(1) && gprOf(op(1).reg.value).index < 0) unsupported();
       write(op(0), read(op(1)));
@@ -527,7 +684,8 @@ bool Lifter::integer() {
     case M(CMP): { Value* a = read(op(0)); sub(a, read(op(1)), nullptr); return true; }
     case M(ADC): case M(SBB): {
       if (lock) unsupported();
-      Value *a = read(op(0)), *x = read(op(1)), *cy = getFlag(cf);
+      bool same = mn == M(SBB) && isReg(0) && isReg(1) && op(0).reg.value == op(1).reg.value;  // all bits = carry
+      Value *a = same ? k(w, 0) : read(op(0)), *x = same ? k(w, 0) : read(op(1)), *cy = getFlag(cf);
       write(op(0), mn == M(ADC) ? add(a, x, cy) : sub(a, x, cy));
       return true;
     }
@@ -592,19 +750,22 @@ bool Lifter::integer() {
     case M(PUSH): {
       bool imm = op(0).type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
       if (in->d.operand_width != 64 || (!imm && w != 64)) unsupported();
+      if (own && own->elided.count(in->addr)) { gprWrite(G_RSP, b.CreateSub(gprRead(G_RSP), b.getInt64(8))); return true; }
       Value* v = imm ? immediate(op(0), 64) : read(op(0));
       push(v, pushClass());
       return true;
     }
     case M(POP): {
       if (w != 64) unsupported();
+      if (own && own->elided.count(in->addr)) { gprWrite(G_RSP, b.CreateAdd(gprRead(G_RSP), b.getInt64(8))); return true; }
       Value* v = pop(iN(64), pushClass());
       write(op(0), v);
       return true;
     }
     case M(LEAVE): {
       gprWrite(G_RSP, gprRead(G_RBP));
-      gprWrite(G_RBP, pop(iN(64), pushClass()));
+      if (own && own->elided.count(in->addr)) gprWrite(G_RSP, b.CreateAdd(gprRead(G_RSP), b.getInt64(8)));
+      else gprWrite(G_RBP, pop(iN(64), pushClass()));
       return true;
     }
     case M(IMUL): case M(MUL): {
@@ -704,11 +865,18 @@ bool Lifter::integer() {
       return true;
     }
     case M(CPUID):
-      spill();
+      spill(gprBit(G_RAX) | gprBit(G_RCX));
       b.CreateCall(external("monarch_cpuid", {b.getPtrTy()}), {state});
-      reload();
+      reload(gprBit(G_RAX) | gprBit(G_RBX) | gprBit(G_RCX) | gprBit(G_RDX));
       return true;
-    case M(STMXCSR): write(op(0), b.CreateLoad(iN(32), field(offsetof(GuestState, mxcsr)))); return true;
+    case M(RDTSC): {
+      Value* t = b.CreateCall(external("monarch_time", {}, iN(64)), {});
+      gprWrite(G_RAX, b.CreateAnd(t, 0xffffffffu));
+      gprWrite(G_RDX, b.CreateLShr(t, 32));
+      return true;
+    }
+    case M(STMXCSR): write(op(0), b.CreateXor(b.CreateLoad(iN(32), field(offsetof(GuestState, mxcsr))), uint64_t(MXCSR_RESET))); return true;
+    case M(LDMXCSR): b.CreateCall(external("monarch_set_mxcsr", {b.getPtrTy(), iN(32)}), {state, read(op(0))}); return true;
     default: return false;
   }
 }
@@ -764,11 +932,43 @@ bool Lifter::shifts() {
   return true;
 }
 
+// cmps compares [rsi] with [rdi], scas compares rax with [rdi]. The runtime finds
+// where the loop stops; the last comparison is repeated here for the flags.
+bool Lifter::compareStrings(int bytes, bool cmps) {
+  Type *i64 = iN(64), *i32 = iN(32), *t = iN(8 * bytes);
+  auto attributes = in->d.attributes;
+  bool untilDifferent = attributes & ZYDIS_ATTRIB_HAS_REPE, untilEqual = attributes & ZYDIS_ATTRIB_HAS_REPNE;
+  Value *di = gprRead(G_RDI), *left = cmps ? gprRead(G_RSI) : gprRead(G_RAX), *n = b.getInt64(1);
+  if (untilDifferent || untilEqual) {
+    Value* count = gprRead(G_RCX);
+    n = b.CreateCall(external(cmps ? "monarch_rep_cmps" : "monarch_rep_scas", {i64, i64, i64, i32, i32}, i64),
+                     {di, left, count, b.getInt32(bytes), b.getInt32(untilEqual)});
+    gprWrite(G_RCX, b.CreateSub(count, n));
+  }
+  Value* moved = b.CreateMul(n, b.getInt64(bytes));
+  gprWrite(G_RDI, b.CreateAdd(di, moved));
+  if (cmps) gprWrite(G_RSI, b.CreateAdd(left, moved));
+  auto *some = BasicBlock::Create(c, "", fn), *next = BasicBlock::Create(c, "", fn);
+  b.CreateCondBr(b.CreateIsNull(n), next, some);  // no iteration leaves the flags alone
+  b.SetInsertPoint(some);
+  Value* last = b.CreateSub(moved, b.getInt64(bytes));
+  Value* a = cmps ? load(b.CreateAdd(left, last), t, MemClass::Heap) : b.CreateTrunc(left, t);
+  sub(a, load(b.CreateAdd(di, last), t, MemClass::Heap), nullptr);
+  b.CreateBr(next);
+  b.SetInsertPoint(next);
+  cmp = {};
+  return true;
+}
+
 bool Lifter::strings() {
   if (in->d.meta.category != ZYDIS_CATEGORY_STRINGOP) return false;
   int bytes;
   bool movs = false;
   switch (in->d.mnemonic) {
+    case M(CMPSB): return compareStrings(1, true); case M(CMPSW): return compareStrings(2, true);
+    case M(CMPSD): return compareStrings(4, true); case M(CMPSQ): return compareStrings(8, true);
+    case M(SCASB): return compareStrings(1, false); case M(SCASW): return compareStrings(2, false);
+    case M(SCASD): return compareStrings(4, false); case M(SCASQ): return compareStrings(8, false);
     case M(MOVSB): movs = true; [[fallthrough]]; case M(STOSB): bytes = 1; break;
     case M(MOVSW): movs = true; [[fallthrough]]; case M(STOSW): bytes = 2; break;
     case M(MOVSD): movs = true; [[fallthrough]]; case M(STOSD): bytes = 4; break;
@@ -784,6 +984,105 @@ bool Lifter::strings() {
   if (movs) gprWrite(G_RSI, b.CreateAdd(src, len));
   if (rep) gprWrite(G_RCX, b.getInt64(0));
   return true;
+}
+
+// ===== x87 =====
+
+// Only the runtime knows the register stack: x87 code is rare, see runtime/x87.cpp.
+bool Lifter::x87() {
+  auto mn = in->d.mnemonic;
+  Type *p = b.getPtrTy(), *i32 = iN(32), *i64 = iN(64);
+  const Operand* mem = nullptr;
+  int st[2] = {0, 0}, n = 0;  // visible stack registers
+  for (int k = 0; k < in->d.operand_count; k++) {
+    auto& o = op(k);
+    if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) mem = &o;
+    else if (o.type == ZYDIS_OPERAND_TYPE_REGISTER && o.visibility != ZYDIS_OPERAND_VISIBILITY_HIDDEN && o.reg.value >= ZYDIS_REGISTER_ST0 && o.reg.value <= ZYDIS_REGISTER_ST7) st[n++] = o.reg.value - ZYDIS_REGISTER_ST0;
+  }
+  auto num = [&](int v) { return b.getInt32(v); };
+  auto kind = [&]() -> Value* {
+    bool real = mem->element_type != ZYDIS_ELEMENT_TYPE_INT;
+    switch (mem->size) {
+      case 16: return num(X87_I16);
+      case 32: return num(real ? X87_F32 : X87_I32);
+      case 64: return num(real ? X87_F64 : X87_I64);
+      case 80: return num(X87_F80);
+      default: unsupported();
+    }
+  };
+  auto call = [&](const char* name, ArrayRef<Type*> types, ArrayRef<Value*> args) { return b.CreateCall(external(name, types), args); };
+  auto arithmetic = [&](int code, bool pop) {
+    if (mem) call("monarch_x87_arithmetic_memory", {p, i32, i64, i32}, {state, num(code), address(*mem), kind()});
+    else call("monarch_x87_arithmetic", {p, i32, i32, i32, i32}, {state, num(code), num(st[0]), num(st[1]), num(pop)});
+    return true;
+  };
+  auto reg = [&](int code, int i) { call("monarch_x87_register", {p, i32, i32}, {state, num(code), num(i)}); return true; };
+  auto store = [&](int pops, int extra) {
+    call("monarch_x87_store", {p, i64, i32, i32}, {state, address(*mem), b.CreateOr(kind(), extra), num(pops)});
+    return true;
+  };
+  auto compare = [&](int pops) {
+    if (mem) call("monarch_x87_compare_memory", {p, i64, i32, i32}, {state, address(*mem), kind(), num(pops)});
+    else b.CreateCall(external("monarch_x87_compare", {p, i32, i32, i32}, i32), {state, num(n ? st[n - 1] : 1), num(pops), num(1)});
+    return true;
+  };
+  auto compareFlags = [&](int pops) {
+    b.CreateStore(b.getFalse(), of); b.CreateStore(b.getFalse(), sf); b.CreateStore(b.getFalse(), af);
+    Value* f = b.CreateZExt(b.CreateCall(external("monarch_x87_compare", {p, i32, i32, i32}, i32), {state, num(st[1]), num(pops), num(0)}), i64);
+    for (auto [fl, bit] : {std::pair{cf, FLAG_CF}, {pf, FLAG_PF}, {zf, FLAG_ZF}}) setFlag(fl, b.CreateIsNotNull(b.CreateAnd(f, bit)));
+    return true;
+  };
+  auto moveIf = [&](int cc) {
+    auto *then = BasicBlock::Create(c, "", fn), *next = BasicBlock::Create(c, "", fn);
+    b.CreateCondBr(condition(cc), then, next);
+    b.SetInsertPoint(then);
+    reg(X87_MOVE, st[1]);
+    b.CreateBr(next);
+    b.SetInsertPoint(next);
+    return true;
+  };
+  switch (mn) {
+    case M(FLD): if (!mem) return reg(X87_PUSH, st[0]); [[fallthrough]];
+    case M(FILD): call("monarch_x87_load", {p, i64, i32}, {state, address(*mem), kind()}); return true;
+    case M(FST): return mem ? store(0, 0) : reg(X87_COPY, st[0]);
+    case M(FSTP): return mem ? store(1, 0) : reg(X87_COPY_POP, st[0]);
+    case M(FIST): return store(0, 0);
+    case M(FISTP): return store(1, 0);
+    case M(FISTTP): return store(1, X87_TRUNCATE);
+    case M(FADD): case M(FIADD): return arithmetic(X87_ADD, false); case M(FADDP): return arithmetic(X87_ADD, true);
+    case M(FSUB): case M(FISUB): return arithmetic(X87_SUB, false); case M(FSUBP): return arithmetic(X87_SUB, true);
+    case M(FSUBR): case M(FISUBR): return arithmetic(X87_SUBR, false); case M(FSUBRP): return arithmetic(X87_SUBR, true);
+    case M(FMUL): case M(FIMUL): return arithmetic(X87_MUL, false); case M(FMULP): return arithmetic(X87_MUL, true);
+    case M(FDIV): case M(FIDIV): return arithmetic(X87_DIV, false); case M(FDIVP): return arithmetic(X87_DIV, true);
+    case M(FDIVR): case M(FIDIVR): return arithmetic(X87_DIVR, false); case M(FDIVRP): return arithmetic(X87_DIVR, true);
+    case M(FCOM): case M(FUCOM): case M(FICOM): return compare(0);
+    case M(FCOMP): case M(FUCOMP): case M(FICOMP): return compare(1);
+    case M(FCOMPP): case M(FUCOMPP): return compare(2);
+    case M(FCOMI): case M(FUCOMI): return compareFlags(0);
+    case M(FCOMIP): case M(FUCOMIP): return compareFlags(1);
+    case M(FCMOVB): return moveIf(2); case M(FCMOVNB): return moveIf(3);
+    case M(FCMOVE): return moveIf(4); case M(FCMOVNE): return moveIf(5);
+    case M(FCMOVBE): return moveIf(6); case M(FCMOVNBE): return moveIf(7);
+    case M(FCMOVU): return moveIf(10); case M(FCMOVNU): return moveIf(11);
+    case M(FXCH): return reg(X87_EXCHANGE, st[0]);
+    case M(FFREEP): return reg(X87_POP, 0);
+    case M(FFREE): case M(FNCLEX): case M(FWAIT): case M(FNOP): return true;
+    case M(FLD1): return reg(X87_ONE, 0);
+    case M(FLDZ): return reg(X87_ZERO, 0);
+    case M(FCHS): return reg(X87_NEGATE, 0);
+    case M(FABS): return reg(X87_ABS, 0);
+    case M(FSQRT): return reg(X87_SQRT, 0);
+    case M(FRNDINT): return reg(X87_ROUND, 0);
+    case M(FPREM): return reg(X87_REMAINDER, 0);
+    case M(FXAM): return reg(X87_EXAMINE, 0);
+    case M(FTST): return reg(X87_TEST, 0);
+    case M(FNINIT): return reg(X87_RESET, 0);
+    case M(FNSTSW): case M(FNSTCW):
+      write(op(0), b.CreateTrunc(b.CreateCall(external(mn == M(FNSTSW) ? "monarch_x87_status" : "monarch_x87_control", {p}, i32), {state}), iN(16)));
+      return true;
+    case M(FLDCW): call("monarch_x87_set_control", {p, i32}, {state, b.CreateZExt(read(op(0)), i32)}); return true;
+    default: return false;
+  }
 }
 
 // ===== SSE =====
@@ -863,6 +1162,10 @@ bool Lifter::sseFloat() {
     if (isMem(1)) return b.CreateBitCast(load(address(op(1)), iN(64), classOf(op(1))), FixedVectorType::get(e, 2));
     return lowHalf(readVec(op(1), e));
   };
+  auto reciprocal = [&](Value* v) {
+    if (mn == M(RSQRTSS) || mn == M(RSQRTPS)) v = b.CreateUnaryIntrinsic(Intrinsic::sqrt, v);
+    return b.CreateFDiv(ConstantFP::get(v->getType(), 1.0), v);
+  };
   switch (mn) {
     ARITH(ADD, fadd) ARITH(SUB, fsub) ARITH(MUL, fmul) ARITH(DIV, fdiv) ARITH(SQRT, sqrt)
     ARITH(MIN, minmax(CmpInst::FCMP_OLT)) ARITH(MAX, minmax(CmpInst::FCMP_OGT))
@@ -873,6 +1176,9 @@ bool Lifter::sseFloat() {
       setFlag(of, b.getFalse()); setFlag(sf, b.getFalse()); setFlag(af, b.getFalse());
       return true;
     }
+    // x86 only promises 12 bits here and processors differ; these are the exact values.
+    case M(RCPSS): case M(RSQRTSS): writeLow(op(0), reciprocal(readScalar(op(1), f32))); return true;
+    case M(RCPPS): case M(RSQRTPS): writeVec(op(0), reciprocal(readVec(op(1), f32))); return true;
     case M(CVTSI2SS): writeLow(op(0), b.CreateSIToFP(read(op(1)), f32)); return true;
     case M(CVTSI2SD): writeLow(op(0), b.CreateSIToFP(read(op(1)), f64)); return true;
     case M(CVTTSS2SI): write(op(0), toInt(readScalar(op(1), f32), op(0).size)); return true;
@@ -900,6 +1206,170 @@ bool Lifter::sseFloat() {
     }
     case M(SHUFPS): { int s = op(2).imm.value.u; binary(i32, [&](Value* a, Value* x) { return shuffle(a, x, {s & 3, s >> 2 & 3, 4 + (s >> 4 & 3), 4 + (s >> 6 & 3)}); }); return true; }
     case M(SHUFPD): { int s = op(2).imm.value.u; binary(iN(64), [&](Value* a, Value* x) { return shuffle(a, x, {s & 1, 2 + (s >> 1 & 1)}); }); return true; }
+    default: return false;
+  }
+}
+
+// SSE3, SSSE3, SSE4.1 and the parts of SSE4.2 that compilers use on their own.
+bool Lifter::sse4() {
+  auto mn = in->d.mnemonic;
+  Type *i8 = iN(8), *i16 = iN(16), *i32 = iN(32), *i64 = iN(64), *f32 = b.getFloatTy(), *f64 = b.getDoubleTy();
+  auto count = [&](Type* e) { return int(128 / e->getScalarSizeInBits()); };
+  auto splat = [&](Type* e, int64_t v) { return ConstantInt::getSigned(vecTy(e), v); };
+  auto done = [&](Value* v) { writeVec(op(0), v); return true; };
+  auto pick = [&](Type* e, Intrinsic::ID id) { binary(e, [&](Value* a, Value* x) { return b.CreateBinaryIntrinsic(id, a, x); }); return true; };
+  auto duplicate = [&](Type* e, ArrayRef<int> lanes) { Value* v = readVec(op(1), e); return done(shuffle(v, v, lanes)); };
+  // Immediate or sign-bit selection: lane i comes from the source where the mask is set.
+  auto blend = [&](Type* e) {
+    SmallVector<int, 16> lanes;
+    int n = count(e), imm = int(op(2).imm.value.u);
+    for (int i = 0; i < n; i++) lanes.push_back(imm >> i & 1 ? n + i : i);
+    return done(shuffle(readVec(op(0), e), readVec(op(1), e), lanes));
+  };
+  auto blendBySign = [&](Type* e) {
+    Value* mask = b.CreateICmpSLT(readVec(op(2), e), splat(e, 0));
+    return done(b.CreateSelect(mask, readVec(op(1), e), readVec(op(0), e)));
+  };
+  auto extend = [&](Type* from, Type* to, bool sign) {
+    int n = count(to), bits = n * from->getScalarSizeInBits();
+    auto* t = FixedVectorType::get(from, n);
+    Value* v = isMem(1) ? load(address(op(1)), iN(bits), classOf(op(1))) : b.CreateTrunc(b.CreateBitCast(readVec(op(1), i64), iN(128)), iN(bits));
+    v = b.CreateBitCast(v, t);
+    return done(sign ? b.CreateSExt(v, vecTy(to)) : b.CreateZExt(v, vecTy(to)));
+  };
+  auto extract = [&](Type* e) {
+    Value* v = b.CreateExtractElement(readVec(op(1), e), uint64_t(op(2).imm.value.u & (count(e) - 1)));
+    if (isReg(0)) writeReg(op(0).reg.value, b.CreateZExtOrTrunc(v, iN(op(0).size)));
+    else store(address(op(0)), v, classOf(op(0)));
+    return true;
+  };
+  auto insert = [&](Type* e) {
+    Value* v = isMem(1) ? load(address(op(1)), e, classOf(op(1))) : b.CreateTrunc(readReg(op(1).reg.value), e);
+    return done(b.CreateInsertElement(readVec(op(0), e), v, uint64_t(op(2).imm.value.u & (count(e) - 1))));
+  };
+  auto rounded = [&](Value* v) {
+    static const Intrinsic::ID modes[] = {Intrinsic::roundeven, Intrinsic::floor, Intrinsic::ceil, Intrinsic::trunc};
+    int imm = int(op(2).imm.value.u);
+    return b.CreateUnaryIntrinsic(imm & 4 ? Intrinsic::roundeven : modes[imm & 3], v);
+  };
+  // Joins neighbours: {a0 op a1, a2 op a3, x0 op x1, ...}
+  auto horizontal = [&](Type* e, auto&& fn) {
+    int n = count(e);
+    SmallVector<int, 16> even, odd;
+    for (int i = 0; i < n; i++) { even.push_back(2 * i); odd.push_back(2 * i + 1); }
+    binary(e, [&](Value* a, Value* x) { return fn(shuffle(a, x, even), shuffle(a, x, odd)); });
+    return true;
+  };
+  auto alternate = [&](Type* e) {
+    SmallVector<int, 4> lanes;
+    for (int i = 0; i < count(e); i++) lanes.push_back(i & 1 ? count(e) + i : i);
+    binary(e, [&](Value* a, Value* x) { return shuffle(b.CreateFSub(a, x), b.CreateFAdd(a, x), lanes); });
+    return true;
+  };
+  auto absolute = [&](Type* e) { return done(b.CreateBinaryIntrinsic(Intrinsic::abs, readVec(op(1), e), b.getFalse())); };
+  auto sign = [&](Type* e) {
+    binary(e, [&](Value* a, Value* x) {
+      Value* v = b.CreateSelect(b.CreateICmpSLT(x, splat(e, 0)), b.CreateNeg(a), a);
+      return b.CreateSelect(b.CreateICmpEQ(x, splat(e, 0)), splat(e, 0), v);
+    });
+    return true;
+  };
+  auto fadd = [&](Value* a, Value* x) { return b.CreateFAdd(a, x); };
+  auto fsub = [&](Value* a, Value* x) { return b.CreateFSub(a, x); };
+  auto add = [&](Value* a, Value* x) { return b.CreateAdd(a, x); };
+  auto dot = [&](Type* e) {
+    int n = count(e), imm = int(op(2).imm.value.u);
+    Value* p = b.CreateFMul(readVec(op(0), e), readVec(op(1), e));
+    auto term = [&](int i) { return imm >> (4 + i) & 1 ? b.CreateExtractElement(p, uint64_t(i)) : ConstantFP::get(e, 0.0); };
+    Value* sum = b.CreateFAdd(term(0), term(1));
+    if (n == 4) sum = b.CreateFAdd(sum, b.CreateFAdd(term(2), term(3)));
+    Value* r = Constant::getNullValue(vecTy(e));
+    for (int i = 0; i < n; i++) if (imm >> i & 1) r = b.CreateInsertElement(r, sum, uint64_t(i));
+    return done(r);
+  };
+  switch (mn) {
+    case M(MOVSHDUP): return duplicate(i32, {1, 1, 3, 3});
+    case M(MOVSLDUP): return duplicate(i32, {0, 0, 2, 2});
+    case M(MOVDDUP): return done(b.CreateVectorSplat(2, readScalar(op(1), i64)));
+    case M(HADDPS): return horizontal(f32, fadd); case M(HADDPD): return horizontal(f64, fadd);
+    case M(HSUBPS): return horizontal(f32, fsub); case M(HSUBPD): return horizontal(f64, fsub);
+    case M(PHADDW): return horizontal(i16, add); case M(PHADDD): return horizontal(i32, add);
+    case M(ADDSUBPS): return alternate(f32); case M(ADDSUBPD): return alternate(f64);
+    case M(PABSB): return absolute(i8); case M(PABSW): return absolute(i16); case M(PABSD): return absolute(i32);
+    case M(PSIGNB): return sign(i8); case M(PSIGNW): return sign(i16); case M(PSIGND): return sign(i32);
+    case M(PSHUFB):  // TBL gives zero for every index above 15, so only bit 7 and the low bits may stay
+      binary(i8, [&](Value* a, Value* x) { return b.CreateIntrinsic(Intrinsic::aarch64_neon_tbl1, {vecTy(i8)}, {a, b.CreateAnd(x, splat(i8, int8_t(0x8f)))}); });
+      return true;
+    case M(PALIGNR): {
+      int n = int(op(2).imm.value.u);
+      Value *hi = readVec(op(0), i8), *lo = readVec(op(1), i8), *zero = splat(i8, 0);
+      if (n >= 32) return done(zero);
+      if (n >= 16) { lo = hi; hi = zero; n -= 16; }
+      SmallVector<int, 16> lanes;
+      for (int i = 0; i < 16; i++) lanes.push_back(n + i);
+      return done(shuffle(lo, hi, lanes));
+    }
+    case M(PMADDUBSW): {
+      auto* w = FixedVectorType::get(i32, 16);
+      Value* p = b.CreateMul(b.CreateZExt(readVec(op(0), i8), w), b.CreateSExt(readVec(op(1), i8), w));
+      p = b.CreateAdd(shuffle(p, p, {0, 2, 4, 6, 8, 10, 12, 14}), shuffle(p, p, {1, 3, 5, 7, 9, 11, 13, 15}));
+      p = b.CreateBinaryIntrinsic(Intrinsic::smin, b.CreateBinaryIntrinsic(Intrinsic::smax, p, ConstantInt::getSigned(p->getType(), -32768)), ConstantInt::get(p->getType(), 32767));
+      return done(b.CreateTrunc(p, vecTy(i16)));
+    }
+    case M(PMULHRSW): {
+      auto* w = FixedVectorType::get(i32, 8);
+      Value* p = b.CreateMul(b.CreateSExt(readVec(op(0), i16), w), b.CreateSExt(readVec(op(1), i16), w));
+      return done(b.CreateTrunc(b.CreateLShr(b.CreateAdd(b.CreateLShr(p, 14), ConstantInt::get(w, 1)), 1), vecTy(i16)));
+    }
+    case M(BLENDPS): return blend(i32); case M(BLENDPD): return blend(i64); case M(PBLENDW): return blend(i16);
+    case M(BLENDVPS): return blendBySign(i32); case M(BLENDVPD): return blendBySign(i64); case M(PBLENDVB): return blendBySign(i8);
+    case M(EXTRACTPS): case M(PEXTRD): return extract(i32); case M(PEXTRB): return extract(i8); case M(PEXTRQ): return extract(i64);
+    case M(PINSRB): return insert(i8); case M(PINSRD): return insert(i32); case M(PINSRQ): return insert(i64);
+    case M(INSERTPS): {
+      int imm = int(op(2).imm.value.u);
+      Value* v = isMem(1) ? load(address(op(1)), i32, classOf(op(1))) : b.CreateExtractElement(readVec(op(1), i32), uint64_t(imm >> 6 & 3));
+      v = b.CreateInsertElement(readVec(op(0), i32), v, uint64_t(imm >> 4 & 3));
+      for (int i = 0; i < 4; i++) if (imm >> i & 1) v = b.CreateInsertElement(v, b.getInt32(0), uint64_t(i));
+      return done(v);
+    }
+    case M(PMOVZXBW): return extend(i8, i16, false); case M(PMOVZXBD): return extend(i8, i32, false); case M(PMOVZXBQ): return extend(i8, i64, false);
+    case M(PMOVZXWD): return extend(i16, i32, false); case M(PMOVZXWQ): return extend(i16, i64, false); case M(PMOVZXDQ): return extend(i32, i64, false);
+    case M(PMOVSXBW): return extend(i8, i16, true); case M(PMOVSXBD): return extend(i8, i32, true); case M(PMOVSXBQ): return extend(i8, i64, true);
+    case M(PMOVSXWD): return extend(i16, i32, true); case M(PMOVSXWQ): return extend(i16, i64, true); case M(PMOVSXDQ): return extend(i32, i64, true);
+    case M(PMINSB): return pick(i8, Intrinsic::smin); case M(PMAXSB): return pick(i8, Intrinsic::smax);
+    case M(PMINUW): return pick(i16, Intrinsic::umin); case M(PMAXUW): return pick(i16, Intrinsic::umax);
+    case M(PMINSD): return pick(i32, Intrinsic::smin); case M(PMAXSD): return pick(i32, Intrinsic::smax);
+    case M(PMINUD): return pick(i32, Intrinsic::umin); case M(PMAXUD): return pick(i32, Intrinsic::umax);
+    case M(PMULLD): binary(i32, [&](Value* a, Value* x) { return b.CreateMul(a, x); }); return true;
+    case M(PMULDQ): {
+      auto low = [&](int k) { Value* v = readVec(op(k), i32); return b.CreateSExt(shuffle(v, v, {0, 2}), vecTy(i64)); };
+      return done(b.CreateMul(low(0), low(1)));
+    }
+    case M(PCMPEQQ): binary(i64, [&](Value* a, Value* x) { return b.CreateSExt(b.CreateICmpEQ(a, x), vecTy(i64)); }); return true;
+    case M(PCMPGTQ): binary(i64, [&](Value* a, Value* x) { return b.CreateSExt(b.CreateICmpSGT(a, x), vecTy(i64)); }); return true;
+    case M(PACKUSDW): {
+      auto clamp = [&](Value* v) { return b.CreateTrunc(b.CreateBinaryIntrinsic(Intrinsic::smin, b.CreateBinaryIntrinsic(Intrinsic::smax, v, splat(i32, 0)), splat(i32, 65535)), FixedVectorType::get(i16, 4)); };
+      return done(shuffle(clamp(readVec(op(0), i32)), clamp(readVec(op(1), i32)), {0, 1, 2, 3, 4, 5, 6, 7}));
+    }
+    case M(PTEST): {
+      Value *a = b.CreateBitCast(readVec(op(0), i64), iN(128)), *x = b.CreateBitCast(readVec(op(1), i64), iN(128)), *zero = ConstantInt::get(iN(128), 0);
+      setFlag(zf, b.CreateICmpEQ(b.CreateAnd(a, x), zero));
+      setFlag(cf, b.CreateICmpEQ(b.CreateAnd(b.CreateNot(a), x), zero));
+      for (auto* fl : {of, sf, af, pf}) setFlag(fl, b.getFalse());
+      return true;
+    }
+    case M(ROUNDPS): return done(rounded(readVec(op(1), f32))); case M(ROUNDPD): return done(rounded(readVec(op(1), f64)));
+    case M(ROUNDSS): writeLow(op(0), rounded(readScalar(op(1), f32))); return true;
+    case M(ROUNDSD): writeLow(op(0), rounded(readScalar(op(1), f64))); return true;
+    case M(DPPS): return dot(f32); case M(DPPD): return dot(f64);
+    case M(MOVNTDQA): return done(readVec(op(1), i64));
+    case M(CRC32): {
+      int w = op(1).size;
+      auto id = w == 8 ? Intrinsic::aarch64_crc32cb : w == 16 ? Intrinsic::aarch64_crc32ch : w == 32 ? Intrinsic::aarch64_crc32cw : Intrinsic::aarch64_crc32cx;
+      Value *seed = b.CreateTrunc(read(op(0)), i32), *v = b.CreateZExt(read(op(1)), w == 64 ? i64 : i32);
+      write(op(0), b.CreateZExt(b.CreateIntrinsic(id, {}, {seed, v}), iN(op(0).size)));
+      return true;
+    }
     default: return false;
   }
 }
@@ -953,6 +1423,10 @@ bool Lifter::sseInteger() {
     binary(e, [&](Value* a, Value* x) { return b.CreateTrunc(b.CreateLShr(b.CreateAdd(b.CreateAdd(b.CreateZExt(a, wt), b.CreateZExt(x, wt)), ConstantInt::get(wt, 1)), 1), vecTy(e)); });
     return true;
   };
+  if ((mn == M(PCMPEQB) || mn == M(PCMPEQW) || mn == M(PCMPEQD)) && isReg(1) && op(0).reg.value == op(1).reg.value) {
+    writeVec(op(0), Constant::getAllOnesValue(vecTy(i64)));
+    return true;
+  }
   switch (mn) {
     case M(ANDPS): case M(ANDPD): case M(PAND): return bin(i64, Instruction::And);
     case M(ORPS): case M(ORPD): case M(POR): return bin(i64, Instruction::Or);
@@ -1033,13 +1507,13 @@ void Lifter::instruction(const Insn& i) {
         if (cl == MemClass::Heap && misaligned()) st.misaligned++;
         (cl == MemClass::Heap ? st.heap : cl == MemClass::Stack ? st.stack : st.constant)++;
       }
-  if (strings() || sseMove() || sseFloat() || sseInteger() || integer() || shifts()) return;
+  if (strings() || sseMove() || sseFloat() || sseInteger() || integer() || shifts() || sse4() || x87()) return;
   unsupported();
 }
 
 llvm::Function* Lifter::run() {
   if (!f.error.empty()) throw LiftError(f.error);
-  auto callee = m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
+  auto callee = own ? body(f.entry, *own) : m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
   fn = cast<llvm::Function>(callee.getCallee());
   fn->setVisibility(GlobalValue::HiddenVisibility);
   fn->setDoesNotThrow();
@@ -1048,6 +1522,7 @@ llvm::Function* Lifter::run() {
   fn->addParamAttr(0, Attribute::getWithDereferenceableBytes(c, sizeof(GuestState)));
   state = fn->getArg(0);
   collectRegisters();
+  if (!all.functions.empty()) for (int r = 0; r < 16; r++) usesGpr[r] = usesXmm[r] = true;
 
   // The "line number" of every ARM instruction is the image offset of the x86
   // instruction it came from. Profiles, crash reports and debuggers rely on it.
@@ -1072,7 +1547,16 @@ llvm::Function* Lifter::run() {
     *fl = b.CreateAlloca(b.getInt1Ty());
     b.CreateStore(b.getFalse(), *fl);
   }
-  reload();
+  if (own) {
+    forget(~own->in);
+    unsigned n = 1;
+    for (int r : kOrder) if (own->in & gprBit(r)) gprWrite(r, fn->getArg(n++));
+    for (int r = 0; r < 16; r++) if (own->in & xmmBit(r)) b.CreateStore(fn->getArg(n++), xmm[r]);
+    if (!(own->in & gprBit(G_RSP))) gprWrite(G_RSP, missing(iN(64)));
+    if (opt.keepFlags) reload(0);
+  } else {
+    reload();
+  }
   for (uint64_t a : f.leaders) if (f.insns.count(a)) blocks[a] = BasicBlock::Create(c, "", fn);
   if (!blocks.count(f.entry)) throw LiftError("no code");
   b.CreateBr(blocks[f.entry]);
@@ -1090,6 +1574,7 @@ llvm::Function* Lifter::run() {
       at(i);
       if (cat == ZYDIS_CATEGORY_RET) {
         st.instructions++;
+        if (own) { leave(); break; }
         Value* back = pop(iN(64), MemClass::Stack);
         if (i.d.operand_count_visible) gprWrite(G_RSP, b.CreateAdd(gprRead(G_RSP), b.getInt64(i.op[0].imm.value.u)));
         b.CreateStore(back, field(offsetof(GuestState, rip)));
@@ -1117,6 +1602,7 @@ llvm::Function* Lifter::run() {
           auto* s = b.CreateSwitch(b.CreateSub(target, imageAddress(img.base())), other, sw->second.size());
           for (uint64_t t : sw->second) if (auto* n = go(t)) s->addCase(b.getInt64(t - img.base()), n);
           b.SetInsertPoint(other);
+          if (own) { trap(TRAP_UNREACHABLE); break; }
         }
         leaveIndirect(target);
         break;
@@ -1138,17 +1624,27 @@ llvm::Function* Lifter::run() {
         b.CreateCondBr(v, yes, no);
         break;
       }
-      instruction(i);
+      try {
+        instruction(i);
+      } catch (LiftError&) {
+        if (!opt.holes) throw;
+        trap(TRAP_UNSUPPORTED);
+        break;
+      }
       a = i.next();
     }
+  }
+  if (own) {
+    if (own->addressTaken) emitEntry(fn);
+    if (!own->called) fn->setLinkage(GlobalValue::InternalLinkage);
   }
   return fn;
 }
 
 }  // namespace
 
-llvm::Function* liftFunction(Module& m, const ElfImage& img, const Function& f, const LiftOptions& o, LiftStats& st) {
-  Lifter l(m, img, f, o, st);
+llvm::Function* liftFunction(Module& m, const ElfImage& img, const Function& f, const Contracts& all, const LiftOptions& o, LiftStats& st) {
+  Lifter l(m, img, f, all, o, st);
   try {
     return l.run();
   } catch (LiftError&) {

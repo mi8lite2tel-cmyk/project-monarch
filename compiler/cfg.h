@@ -14,14 +14,54 @@ namespace monarch {
 
 enum class MemClass : uint8_t { Heap, Stack, Const };
 
+// What the compiler needs of a decoded instruction. The names follow Zydis, but
+// its own structures take over a kilobyte per instruction, and a large game has
+// fifteen million of them in memory at once.
+struct Operand {
+  struct Memory {
+    ZydisRegister base : 16, index : 16, segment : 16;
+    unsigned scale : 8;
+    struct { int64_t value; } disp;
+  };
+  struct Immediate {
+    bool is_relative;
+    union { uint64_t u; int64_t s; } value;
+  };
+  ZydisOperandType type : 8 = ZYDIS_OPERAND_TYPE_UNUSED;
+  ZydisOperandVisibility visibility : 8 = ZYDIS_OPERAND_VISIBILITY_INVALID;
+  ZydisElementType element_type : 8 = ZYDIS_ELEMENT_TYPE_INVALID;
+  uint8_t actions = 0;
+  uint16_t size = 0;
+  struct { ZydisRegister value : 16; } reg = {ZYDIS_REGISTER_NONE};
+  union {
+    Memory mem;
+    Immediate imm = {};
+  };
+};
+
 struct Insn {
+  struct Details {
+    ZydisMnemonic mnemonic : 16;
+    unsigned length : 8, operand_count : 8, operand_count_visible : 8, operand_width : 8, address_width : 8;
+    struct { ZydisInstructionCategory category; } meta;
+    uint64_t attributes;
+  };
+  // Indexing past the last operand gives an unused one.
+  class Operands {
+   public:
+    Operands() = default;
+    Operands(const ZydisDecodedOperand* from, unsigned count);
+    const Operand& operator[](unsigned i) const { return i < list_.size() ? list_[i] : kNone; }
+   private:
+    static const Operand kNone;
+    std::vector<Operand> list_;
+  };
   uint64_t addr = 0;
-  ZydisDecodedInstruction d;
-  ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
+  Details d{};
+  Operands op;
   uint64_t next() const { return addr + d.length; }
   // Target of a direct branch or call.
   std::optional<uint64_t> target() const;
-  std::string text() const;
 };
 
 struct Function {
@@ -36,8 +76,8 @@ struct Function {
 };
 
 // Follows control flow from `entry`, including compiler-split cold parts.
-Function buildCfg(const ElfImage&, uint64_t entry);
-
-bool isTailJump(const ElfImage&, const Function&, uint64_t target);
+// `inlined` lists jump targets that belong to this function although they have
+// an unwind entry of their own.
+Function buildCfg(const ElfImage&, uint64_t entry, const std::set<uint64_t>& inlined = {});
 
 }  // namespace monarch

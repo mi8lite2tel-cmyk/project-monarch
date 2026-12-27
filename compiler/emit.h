@@ -18,6 +18,8 @@ struct BuildOptions {
 
 struct BuildReport {
   size_t functions = 0, lifted = 0, objects = 0;
+  size_t proven = 0, dropped = 0, entries = 0;  // see contracts.h
+  double averageIn = 0, averageOut = 0;
   LiftStats stats;
   std::map<std::string, size_t> failures;  // reason -> number of functions
   double seconds = 0;

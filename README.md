@@ -6,20 +6,21 @@ Monarch recompiles Linux x86-64 games into native ARM64 code before they run, so
 
 [Описание на русском](README.ru.md) | [Architecture (Russian)](docs/architecture.md)
 
-**Status: early research.** The compiler translates real x86-64 binaries, but no game runs yet and nothing has been measured on a phone. The first target is Euro Truck Simulator 2 on a Snapdragon 888.
+**Status: early research.** The compiler translates real x86-64 binaries, but no game runs yet and nothing has been measured on a phone. The test bench is OpenTTD, the first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
 
 What works today, tested under QEMU:
 
-- An unmodified x86-64 `libz.so.1` is recompiled as a whole and produces byte-identical output.
-- 1,099 instruction tests match a real x86 processor.
-- 99.8% of the functions in SuperTuxKart, OpenTTD and 0 A.D. translate. The games themselves have not been run.
+- Unmodified x86-64 builds of zlib and SQLite are recompiled as a whole and produce byte-identical output.
+- 1,716 instruction tests match a real x86 processor: SSE up to 4.1, and x87 down to the last bit.
+- 100% of the functions in SuperTuxKart, 99.97% in OpenTTD and 99.8% in Brick Rigs translate. The games themselves have not been run.
 
 ## How it works
 
 1. Find every function in the game's executable from its unwind tables.
 2. Lift each function from x86-64 to LLVM IR, keeping track of which memory accesses need x86 ordering and which do not.
-3. Let LLVM optimise it and produce one ARM64 library.
-4. Load that library on the phone. Code that could not be recompiled falls back to [FEXCore](https://github.com/FEX-Emu/FEX).
+3. Analyse the whole program to find out which registers each function really takes, returns and preserves. Every function gets its own calling convention instead of passing a full x86 register file through memory. This cut the ARM64 code by about a third.
+4. Let LLVM optimise it and produce one ARM64 library.
+5. Load that library on the phone. Code that could not be recompiled falls back to [FEXCore](https://github.com/FEX-Emu/FEX).
 
 You bring your own copy of the game. This repository contains no game files.
 
@@ -33,20 +34,22 @@ cmake -S . -B build -G Ninja && ninja -C build
 ctest --test-dir build -j2 --output-on-failure
 ```
 
+Add `-DMONARCH_SANITIZE=ON` to the first `cmake` line to stop on memory errors and leaks.
+
 Print a coverage report for any Linux x86-64 program or library:
 
 ```sh
 build/monarchc /path/to/program
 ```
 
-Add `-o DIR` to write ARM64 object files. They are linked with `runtime/runtime.cpp`; `tests/zlib/run.sh` shows every step.
+Add `-o DIR` to write ARM64 object files. They are linked with `runtime/*.cpp`; `tests/common/check-library.sh` shows every step.
 
 ## What is in here
 
 | Path | Contents |
 |---|---|
-| `compiler/` | `monarchc`: ELF reader, control flow, lifter, LLVM back end |
-| `runtime/` | Address lookup, imports, misaligned access repair |
+| `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end |
+| `runtime/` | Address lookup, imports, x87, misaligned access repair |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | Profile helpers |
 | `docs/architecture.md` | The design, its measurements and known weak spots |

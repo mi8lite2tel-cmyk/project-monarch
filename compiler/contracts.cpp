@@ -1,0 +1,552 @@
+#include "contracts.h"
+
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <optional>
+#include <stdexcept>
+
+namespace monarch {
+namespace {
+
+#define M(x) ZYDIS_MNEMONIC_##x
+constexpr int RSP = 4, RBP = 5;
+
+int gprIndex(ZydisRegister r) {
+  ZydisRegister w = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r);
+  return w >= ZYDIS_REGISTER_RAX && w <= ZYDIS_REGISTER_R15 ? w - ZYDIS_REGISTER_RAX : -1;
+}
+
+RegSet bitOf(ZydisRegister r) {
+  if (r >= ZYDIS_REGISTER_XMM0 && r <= ZYDIS_REGISTER_XMM15) return xmmBit(r - ZYDIS_REGISTER_XMM0);
+  int g = gprIndex(r);
+  return g < 0 ? 0 : gprBit(g);
+}
+
+// What a register or stack slot holds, relative to the moment of the call.
+struct Value {
+  enum Kind : uint8_t { Unknown, Entry, Stack } kind = Unknown;  // Entry: value register `n` had; Stack: entry rsp + n
+  int64_t n = 0;
+  bool operator==(const Value&) const = default;
+};
+
+struct State {
+  std::array<Value, 16> reg;
+  std::map<int64_t, int> slot;  // stack offset -> register whose entry value is stored there
+  bool returnAddress = true;    // slot 0 still holds the return address
+  bool operator==(const State&) const = default;
+};
+
+enum class Exit { None, Return, Jump };
+
+struct Unit {
+  Function* f = nullptr;
+  Contract c;
+  RegSet preserved = kCalleeSaved;         // see run()
+  RegSet inStrong = 0, inWeak = 0;         // grow until stable
+  RegSet demand = 0;                       // registers callers look at after the call
+  std::set<uint64_t> callers;
+  std::map<uint64_t, int> saves, restores; // instruction -> register
+  RegSet saved = 0, slotRead = 0;          // registers saved; registers whose saved copy is also read as data
+};
+
+class Analysis {
+ public:
+  Analysis(const ElfImage& img, std::map<uint64_t, Function>& fns, const std::set<uint64_t>& unsupported, const ContractOptions& o)
+      : img(img), fns(fns), unsupported(unsupported), opt(o) {}
+  Contracts run();
+
+ private:
+  const Unit* known(uint64_t a) const {
+    auto it = units.find(a);
+    return it != units.end() && it->second.c.proven ? &it->second : nullptr;
+  }
+  void findAddressTaken();
+  bool forward(Unit& u, bool record, RegSet& preserved);
+  bool step(Unit& u, State& s, const Insn& i, bool record);
+  void leave(Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok);
+  void liveness(Unit& u, std::set<uint64_t>& changedCallees, bool& selfChanged);
+
+  const ElfImage& img;
+  std::map<uint64_t, Function>& fns;
+  const std::set<uint64_t>& unsupported;
+  const ContractOptions& opt;
+  std::map<uint64_t, Unit> units;
+  std::set<uint64_t> taken;
+  std::set<uint64_t> toInline;  // jump targets reached with a live frame: split-off parts of the function
+};
+
+// ---- who can be called from code we do not see
+
+void Analysis::findAddressTaken() {
+  auto mark = [&](uint64_t a) { if (units.count(a)) taken.insert(a); };
+  for (auto& r : img.relocations) mark(r.addend);
+  for (uint64_t a : img.exported) mark(a);
+  for (auto& [a, f] : fns)
+    for (auto& [at, i] : f.insns) {
+      if (i.d.meta.category == ZYDIS_CATEGORY_CALL || i.d.meta.category == ZYDIS_CATEGORY_COND_BR) continue;
+      for (int k = 0; k < i.d.operand_count_visible; k++) {
+        auto& o = i.op[k];
+        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP) mark(i.next() + o.mem.disp.value);
+        if (img.fixed() && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !o.imm.is_relative) mark(o.imm.value.u);
+      }
+    }
+  if (img.fixed())  // fixed-address program: pointers in data carry no relocation
+    for (uint64_t a = img.base(), v; img.read(a, v); a += 8) if (!img.isCode(a)) mark(v);
+}
+
+// ---- forward: which registers come back unchanged
+
+bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
+  auto mn = i.d.mnemonic;
+  auto stackAddress = [&](const Operand& o) -> std::optional<int64_t> {
+    if (o.mem.segment == ZYDIS_REGISTER_FS || o.mem.segment == ZYDIS_REGISTER_GS || o.mem.index != ZYDIS_REGISTER_NONE) return {};
+    int g = gprIndex(o.mem.base);
+    if (g < 0 || s.reg[g].kind != Value::Stack) return {};
+    return s.reg[g].n + o.mem.disp.value;
+  };
+  auto overwrite = [&](int64_t at, int64_t size) {
+    for (auto it = s.slot.lower_bound(at - 7); it != s.slot.end() && it->first < at + size;) it = s.slot.erase(it);
+    if (at < 8 && at + size > 0) s.returnAddress = false;
+  };
+  auto readAsData = [&](int64_t at, int64_t size) {
+    if (!record) return;
+    for (auto it = s.slot.lower_bound(at - 7); it != s.slot.end() && it->first < at + size; ++it) u.slotRead |= gprBit(it->second);
+    if (at < 8 && at + size > 0) u.c.usesReturnAddress = true;
+  };
+  auto save = [&](int64_t at, int r) {
+    overwrite(at, 8);
+    // Only callee-saved registers. Argument registers are also stored on entry,
+    // by variadic functions, and those copies are read through a pointer.
+    if ((kCalleeSaved & gprBit(r)) && s.reg[r] == Value{Value::Entry, r}) {
+      s.slot[at] = r;
+      if (record) { u.saves[i.addr] = r; u.saved |= gprBit(r); }
+    }
+  };
+  // Loads a slot into r; true when that puts back the value r had on entry.
+  auto restore = [&](int64_t at, int r) {
+    auto it = s.slot.find(at);
+    if (it != s.slot.end() && it->second == r) {
+      s.reg[r] = {Value::Entry, r};
+      if (record) u.restores[i.addr] = r;
+      return;
+    }
+    readAsData(at, 8);
+    s.reg[r] = {};
+  };
+  auto reg64 = [](const Operand& o) { return o.type == ZYDIS_OPERAND_TYPE_REGISTER && o.size == 64 ? gprIndex(o.reg.value) : -1; };
+  Value& sp = s.reg[RSP];
+
+  if (mn == M(CALL)) {
+    if (sp.kind == Value::Stack) s.slot.erase(s.slot.begin(), s.slot.lower_bound(sp.n));
+    const Unit* g = i.target() ? known(*i.target()) : nullptr;
+    RegSet keep = g ? g->preserved : opt.observeAll ? 0 : kCalleeSaved;
+    for (int r = 0; r < 16; r++) if (r != RSP && !(keep & gprBit(r))) s.reg[r] = {};
+    return true;
+  }
+  if (mn == M(PUSH)) {
+    if (i.d.operand_width != 64) return false;
+    if (i.op[0].type == ZYDIS_OPERAND_TYPE_MEMORY) if (auto a = stackAddress(i.op[0])) readAsData(*a, 8);
+    if (sp.kind != Value::Stack) return true;  // after realigning the stack
+    sp.n -= 8;
+    int r = reg64(i.op[0]);
+    if (r >= 0 && r != RSP) save(sp.n, r); else overwrite(sp.n, 8);
+    return true;
+  }
+  if (mn == M(POP)) {
+    int r = reg64(i.op[0]);
+    if (i.op[0].size != 64 || r == RSP) return false;
+    if (sp.kind != Value::Stack) { if (r >= 0) s.reg[r] = {}; return true; }
+    if (r >= 0) restore(sp.n, r);
+    else { readAsData(sp.n, 8); if (auto a = stackAddress(i.op[0])) overwrite(*a, 8); }
+    sp.n += 8;
+    return true;
+  }
+  if (mn == M(LEAVE)) {
+    if (s.reg[RBP].kind != Value::Stack) return false;
+    sp = s.reg[RBP];
+    restore(sp.n, RBP);
+    sp.n += 8;
+    return true;
+  }
+  if (mn == M(MOV)) {
+    int d = reg64(i.op[0]), x = reg64(i.op[1]);
+    if (d >= 0 && x >= 0) {
+      s.reg[d] = s.reg[x].kind == Value::Stack ? s.reg[x] : Value{};
+      return true;
+    }
+    if (d >= 0 && d != RSP && i.op[1].type == ZYDIS_OPERAND_TYPE_MEMORY)
+      if (auto a = stackAddress(i.op[1])) { restore(*a, d); return true; }
+    if (x >= 0 && x != RSP && i.op[0].type == ZYDIS_OPERAND_TYPE_MEMORY)
+      if (auto a = stackAddress(i.op[0])) { save(*a, x); return true; }
+  }
+  if (mn != M(LEA) && mn != M(NOP))
+    for (int k = 0; k < i.d.operand_count_visible; k++) {
+      auto& o = i.op[k];
+      if (o.type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+      auto a = stackAddress(o);
+      if (!a) continue;
+      if (o.actions & ZYDIS_OPERAND_ACTION_MASK_READ) readAsData(*a, o.size / 8);
+      if (o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) overwrite(*a, o.size / 8);
+    }
+  for (int k = 0; k < i.d.operand_count; k++) {
+    auto& o = i.op[k];
+    if (o.type != ZYDIS_OPERAND_TYPE_REGISTER || !(o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+    int g = gprIndex(o.reg.value);
+    if (g < 0) continue;
+    Value v;
+    if (o.size == 64) {
+      bool imm = i.op[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+      if (s.reg[g].kind == Value::Stack && imm && (mn == M(ADD) || mn == M(SUB)))
+        v = {Value::Stack, s.reg[g].n + (mn == M(ADD) ? i.op[1].imm.value.s : -i.op[1].imm.value.s)};
+      else if (mn == M(LEA)) { if (auto a = stackAddress(i.op[1])) v = {Value::Stack, *a}; }
+    }
+    s.reg[g] = v;
+  }
+  return true;
+}
+
+void Analysis::leave(Unit& u, const State& s, std::optional<uint64_t> tail, RegSet& preserved, bool& ok) {
+  if (s.reg[RSP] != Value{Value::Stack, 0}) {
+    ok = false;
+    if (tail && s.reg[RSP].kind == Value::Stack && *tail != u.f->entry) toInline.insert(*tail);
+    return;
+  }
+  if (!s.returnAddress) { ok = false; return; }
+  for (int r = 0; r < 16; r++) if (r != RSP && s.reg[r] != Value{Value::Entry, r}) preserved &= ~gprBit(r);
+}
+
+// Returns false when the stack cannot be followed on some path.
+bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
+  Function& f = *u.f;
+  std::map<uint64_t, State> in;
+  State first;
+  for (int r = 0; r < 16; r++) first.reg[r] = {Value::Entry, r};
+  first.reg[RSP] = {Value::Stack, 0};
+  in[f.entry] = first;
+  std::set<uint64_t> work{f.entry};
+  preserved = ~0u;
+  bool ok = true, final = false;
+  auto join = [&](uint64_t a, const State& s) {
+    auto [it, fresh] = in.try_emplace(a, s);
+    if (fresh) { work.insert(a); return; }
+    State m = it->second;
+    for (int r = 0; r < 16; r++) if (m.reg[r] != s.reg[r]) m.reg[r] = {};
+    std::erase_if(m.slot, [&](auto& e) { auto o = s.slot.find(e.first); return o == s.slot.end() || o->second != e.second; });
+    m.returnAddress &= s.returnAddress;
+    if (m == it->second) return;
+    it->second = std::move(m);
+    work.insert(a);
+  };
+  auto block = [&](uint64_t start) {
+    State s = in[start];
+    for (auto it = f.insns.find(start); it != f.insns.end();) {
+      const Insn& i = it->second;
+      if (i.addr != start && f.leaders.count(i.addr)) { if (!final) join(i.addr, s); return; }
+      auto cat = i.d.meta.category;
+      auto mn = i.d.mnemonic;
+      if (cat == ZYDIS_CATEGORY_RET) {
+        if (i.d.operand_count_visible) ok = false;
+        leave(u, s, {}, preserved, ok);
+        return;
+      }
+      if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
+        auto to = [&](uint64_t t) {
+          if (f.insns.count(t)) { if (!final) join(t, s); return; }
+          leave(u, s, t, preserved, ok);
+          const Unit* g = known(t);
+          preserved &= g ? g->preserved : opt.observeAll ? 0 : kCalleeSaved;
+        };
+        if (auto t = i.target()) to(*t);
+        else {
+          if (auto sw = f.switches.find(i.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
+          // An indirect jump that leaves the function is a tail call. With a
+          // recognised switch that path is never taken.
+          else { leave(u, s, {}, preserved, ok); preserved &= opt.observeAll ? 0 : kCalleeSaved; }
+        }
+        if (cat == ZYDIS_CATEGORY_COND_BR && f.insns.count(i.next()) && !final) join(i.next(), s);
+        return;
+      }
+      if (mn == M(UD2) || mn == M(HLT) || mn == M(INT3)) return;
+      if (!step(u, s, i, final && record)) { ok = false; return; }
+      it = f.insns.find(i.next());
+    }
+  };
+  while (!work.empty() && ok) {
+    uint64_t a = *work.begin();
+    work.erase(work.begin());
+    block(a);
+  }
+  if (!ok) return false;
+  // One more pass over the stable result, so nothing from an intermediate state is kept.
+  final = true;
+  preserved = ~0u;
+  if (record) { u.saves.clear(); u.restores.clear(); u.saved = u.slotRead = 0; }
+  for (auto& [a, s] : in) block(a);
+  RegSet touched = 0;
+  for (auto& [a, i] : f.insns) {
+    if (i.d.mnemonic == M(CALL)) { const Unit* g = i.target() ? known(*i.target()) : nullptr; touched |= g ? ~g->preserved : ~kCalleeSaved; }
+    else touched |= effectOf(i).def;
+  }
+  preserved &= ~(touched & 0xffff0000u);  // vector registers are never saved, only left alone
+  preserved |= gprBit(RSP);
+  return ok;
+}
+
+// ---- backward: which registers are needed
+
+void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged) {
+  Function& f = *u.f;
+  struct Live { RegSet strong = 0, weak = 0; bool operator==(const Live&) const = default; };
+  RegSet out = u.demand & ~u.preserved;
+  RegSet elide = u.saved & ~u.slotRead;
+  std::map<uint64_t, Live> at;
+
+  auto merge = [](Live& a, const Live& b) { a.strong |= b.strong; a.weak |= b.weak; };
+  auto callTo = [&](std::optional<uint64_t> t, Live after, bool tail) {
+    const Unit* g = t ? known(*t) : nullptr;
+    if (!g && opt.observeAll) return Live{~0u, 0};
+    if (!g) {
+      after.strong = (after.strong & kCalleeSaved) | gprBit(RSP);
+      after.weak = (after.weak & kCalleeSaved) | kArgumentRegs;
+      return after;
+    }
+    RegSet want = tail ? out : after.strong | (after.weak & kReturnRegs);
+    auto& callee = units[*t];
+    if (want & ~callee.demand) { callee.demand |= want; changed.insert(*t); }
+    // An argument that nobody set is not an argument: variadic functions store
+    // all of them. So these uses do not oblige an earlier callee to return them.
+    after.strong = (after.strong & g->preserved) | (g->inStrong & ~kArgumentRegs);
+    after.weak = (after.weak & g->preserved) | g->inWeak | (g->inStrong & kArgumentRegs);
+    return after;
+  };
+  auto pass = [&](RegSet& spoiled) {
+    bool again = true;
+    while (again) {
+      again = false;
+      for (auto l = f.leaders.rbegin(); l != f.leaders.rend(); ++l) {
+        auto it = f.insns.find(*l);
+        if (it == f.insns.end()) continue;
+        std::vector<const Insn*> body;
+        while (it != f.insns.end()) {
+          body.push_back(&it->second);
+          auto cat = it->second.d.meta.category;
+          auto mn = it->second.d.mnemonic;
+          if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || mn == M(UD2) || mn == M(HLT) || mn == M(INT3)) break;
+          uint64_t n = it->second.next();
+          if (f.leaders.count(n)) break;
+          it = f.insns.find(n);
+        }
+        Live live;
+        const Insn& last = *body.back();
+        auto cat = last.d.meta.category;
+        bool ends = false;
+        if (cat == ZYDIS_CATEGORY_RET) { live.strong = out; ends = true; }
+        else if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
+          ends = true;
+          auto to = [&](uint64_t t) {
+            if (f.insns.count(t)) merge(live, at[t]);
+            else merge(live, callTo(t, Live{out, 0}, true));
+          };
+          if (auto t = last.target()) to(*t);
+          else {
+            if (auto sw = f.switches.find(last.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
+            else merge(live, callTo({}, Live{out, 0}, true));
+            auto e = effectOf(last);
+            live.strong |= e.strong;
+          }
+          if (cat == ZYDIS_CATEGORY_COND_BR && f.insns.count(last.next())) merge(live, at[last.next()]);
+        } else if (f.insns.count(last.next())) {
+          live = at[last.next()];
+        }
+        for (size_t k = body.size() - (ends ? 1 : 0); k-- > 0;) {
+          const Insn& i = *body[k];
+          auto e = effectOf(i);
+          if (i.d.mnemonic == M(CALL)) {
+            live = callTo(i.target(), live, false);
+            live.strong |= e.strong | gprBit(RSP);
+            continue;
+          }
+          if (auto r = u.restores.find(i.addr); r != u.restores.end() && (elide & gprBit(r->second)) && ((live.strong | live.weak) & gprBit(r->second))) spoiled |= gprBit(r->second);
+          if (auto s = u.saves.find(i.addr); s != u.saves.end() && (elide & gprBit(s->second))) { e.strong &= ~gprBit(s->second); e.weak &= ~gprBit(s->second); }
+          live.strong = (live.strong & ~e.def) | e.strong;
+          live.weak = (live.weak & ~e.def) | e.weak;
+        }
+        Live old = at[*l];
+        merge(live, old);
+        if (!(live == old)) { at[*l] = live; again = true; }
+      }
+    }
+  };
+  // A saved register can only be dropped from the frame if its restored value
+  // is not used inside this function either.
+  for (;;) {
+    RegSet spoiled = 0;
+    pass(spoiled);
+    if (!spoiled) break;
+    elide &= ~spoiled;
+    at.clear();
+  }
+  // Every save must have been dropped or kept as a whole; a save through rbp or
+  // rsp arithmetic still needs the frame itself.
+  Live e = at[f.entry];
+  if ((e.strong & ~u.inStrong) || (e.weak & ~u.inWeak)) {
+    u.inStrong |= e.strong;
+    u.inWeak |= e.weak;
+    selfChanged = true;
+  }
+  u.c.elided.clear();
+  for (auto& [a, r] : u.saves) if (elide & gprBit(r)) u.c.elided.insert(a);
+  for (auto& [a, r] : u.restores) if (elide & gprBit(r)) u.c.elided.insert(a);
+  u.c.out = out;
+}
+
+Contracts Analysis::run() {
+  auto link = [&](uint64_t a) { for (uint64_t t : fns[a].callees) if (units.count(t)) { units[t].callers.insert(a); units[t].c.called = true; } };
+  for (auto& [a, f] : fns) {
+    auto& u = units[a];
+    u.f = &f;
+    u.c.proven = !unsupported.count(a) && f.error.empty();
+  }
+  for (auto& [a, f] : fns) link(a);
+  findAddressTaken();
+
+  std::set<uint64_t> work;
+  for (auto& [a, u] : units) if (u.c.proven) work.insert(a);
+  std::map<uint64_t, std::set<uint64_t>> inlined;
+  // Phase 1 starts from the System V rule that calls keep the callee-saved
+  // registers and withdraws it wherever a function breaks it. This is sound for
+  // recursion too: a return can only rely on calls that finished before it.
+  while (!work.empty()) {
+    uint64_t a = *work.begin();
+    work.erase(work.begin());
+    auto& u = units[a];
+    if (!u.c.proven) continue;
+    toInline.clear();
+    RegSet now;
+    bool ok = forward(u, false, now);
+    if (!ok && !toInline.empty() && inlined[a].size() < 64) {
+      size_t n = inlined[a].size();
+      inlined[a].insert(toInline.begin(), toInline.end());
+      if (inlined[a].size() > n) {
+        *u.f = buildCfg(img, a, inlined[a]);
+        link(a);
+        if (u.f->error.empty()) { work.insert(a); continue; }
+      }
+    }
+    if (!ok) u.c.proven = false;
+    RegSet next = u.preserved & now;
+    if (!ok || next != u.preserved) for (uint64_t c : u.callers) work.insert(c);
+    u.preserved = next;
+  }
+  // Phase 2 adds the other registers a function happens to leave alone. Here
+  // every claim rests only on claims already established.
+  for (auto& [a, u] : units) if (u.c.proven) work.insert(a);
+  while (!work.empty()) {
+    uint64_t a = *work.begin();
+    work.erase(work.begin());
+    auto& u = units[a];
+    RegSet now;
+    if (!u.c.proven || !forward(u, false, now) || (now | u.preserved) == u.preserved) continue;
+    u.preserved |= now;
+    for (uint64_t c : u.callers) work.insert(c);
+  }
+  for (auto& [a, u] : units) {
+    RegSet now;
+    if (u.c.proven && !forward(u, true, now)) throw std::logic_error("contract analysis is not stable");
+  }
+
+  RegSet outside = opt.observeAll ? ~0u : kReturnRegs | kCalleeSaved;
+  for (auto& [a, u] : units) if (taken.count(a)) { u.c.addressTaken = true; u.demand = outside; }
+  std::deque<uint64_t> queue;
+  std::set<uint64_t> queued;
+  auto push = [&](uint64_t a) { if (units[a].c.proven && queued.insert(a).second) queue.push_back(a); };
+  for (auto it = units.rbegin(); it != units.rend(); ++it) push(it->first);
+  while (!queue.empty()) {
+    uint64_t a = queue.front();
+    queue.pop_front();
+    queued.erase(a);
+    std::set<uint64_t> callees;
+    bool self = false;
+    liveness(units[a], callees, self);
+    if (self) for (uint64_t c : units[a].callers) push(c);
+    for (uint64_t c : callees) push(c);
+  }
+  Contracts out;
+  for (auto& [a, u] : units) {
+    auto& ins = u.f->insns;
+    const Insn* first = ins.empty() ? nullptr : &ins.begin()->second;
+    if (first && first->d.mnemonic == M(ENDBR64) && ins.size() == 2) first = &std::next(ins.begin())->second;
+    if (first && first->d.mnemonic == M(JMP) && first->op[0].type == ZYDIS_OPERAND_TYPE_MEMORY && first->op[0].mem.base == ZYDIS_REGISTER_RIP)
+      u.c.importSlot = first->next() + first->op[0].mem.disp.value;
+    if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
+  }
+  // A return address is only written for functions that look at it, directly or
+  // through a tail jump.
+  for (bool again = true; again;) {
+    again = false;
+    for (auto& [a, u] : units) {
+      if (!u.c.proven || u.c.usesReturnAddress) continue;
+      for (auto& [at, i] : u.f->insns) {
+        auto cat = i.d.meta.category;
+        if (cat != ZYDIS_CATEGORY_UNCOND_BR && cat != ZYDIS_CATEGORY_COND_BR) continue;
+        auto t = i.target();
+        if (t && u.f->insns.count(*t)) continue;
+        const Unit* g = t ? known(*t) : nullptr;
+        if (g ? !g->c.usesReturnAddress : !out.returnAddressMatters || u.f->switches.count(at)) continue;
+        u.c.usesReturnAddress = again = true;
+        if (u.c.addressTaken) out.returnAddressMatters = true;
+        break;
+      }
+    }
+  }
+  for (auto& [a, u] : units) {
+    u.c.in = u.inStrong | u.inWeak;
+    u.c.writes = ~u.preserved;
+    out.functions[a] = std::move(u.c);
+  }
+  return out;
+}
+
+}  // namespace
+
+RegEffect effectOf(const Insn& i) {
+  RegEffect e;
+  auto mn = i.d.mnemonic;
+  auto cat = i.d.meta.category;
+  bool same = i.d.operand_count_visible >= 2 && i.op[0].type == ZYDIS_OPERAND_TYPE_REGISTER && i.op[1].type == ZYDIS_OPERAND_TYPE_REGISTER && i.op[0].reg.value == i.op[1].reg.value;
+  bool constant = same && (mn == M(XOR) || mn == M(PXOR) || mn == M(XORPS) || mn == M(XORPD) || mn == M(PCMPEQB) || mn == M(PCMPEQW) || mn == M(PCMPEQD) || mn == M(SBB));
+  bool keeps = cat == ZYDIS_CATEGORY_CMOV || mn == M(BSF) || mn == M(BSR) || mn == M(CMPXCHG);
+  bool upper = false;  // writes only part of the vector register
+  switch (mn) {
+    case M(CVTSI2SS): case M(CVTSI2SD): case M(CVTSS2SD): case M(CVTSD2SS): case M(SQRTSS): case M(SQRTSD): case M(MOVLPS): case M(MOVLPD):
+    case M(MOVHPS): case M(MOVHPD): case M(MOVHLPS): case M(MOVLHPS): case M(PINSRW):
+    case M(ROUNDSS): case M(ROUNDSD): case M(RCPSS): case M(RSQRTSS): upper = true; break;
+    case M(MOVSS): case M(MOVSD): upper = cat != ZYDIS_CATEGORY_STRINGOP && i.op[1].type == ZYDIS_OPERAND_TYPE_REGISTER; break;
+    default: break;
+  }
+  for (int k = 0; k < i.d.operand_count; k++) {
+    auto& o = i.op[k];
+    if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+      if (mn != M(NOP)) e.strong |= bitOf(o.mem.base) | (o.mem.index == ZYDIS_REGISTER_NONE ? 0 : bitOf(o.mem.index));
+      continue;
+    }
+    if (o.type != ZYDIS_OPERAND_TYPE_REGISTER) continue;
+    RegSet r = bitOf(o.reg.value);
+    if (!r) continue;
+    // Compilers also push arbitrary registers just to align the stack.
+    if ((o.actions & ZYDIS_OPERAND_ACTION_MASK_READ) && !constant) (mn == M(PUSH) && k == 0 ? e.weak : e.strong) |= r;
+    if (o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+      e.def |= r;
+      if (keeps) e.strong |= r;
+      else if (o.size < 32 || (upper && k == 0)) e.weak |= r;
+    }
+  }
+  return e;
+}
+
+Contracts deriveContracts(const ElfImage& img, std::map<uint64_t, Function>& fns, const std::set<uint64_t>& unsupported, const ContractOptions& o) {
+  return Analysis(img, fns, unsupported, o).run();
+}
+
+}  // namespace monarch

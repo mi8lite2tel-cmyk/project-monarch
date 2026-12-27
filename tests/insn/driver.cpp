@@ -97,7 +97,7 @@ static void run(const Case& c) {
   uint64_t back = 0x1234;
   G.gpr[G_RSP] -= 8;
   memcpy((void*)G.gpr[G_RSP], &back, 8);
-  monarch_dispatch(&G, (uint64_t)__monarch_image + offsets[&c - cases]);
+  monarch_dispatch(&G, monarch_image() + offsets[&c - cases]);
 }
 #endif
 
@@ -135,6 +135,14 @@ int main(int argc, char** argv) {
           if (c.kind == 'd') { double x = number<double>(); memcpy(&v, &x, 8); }
           memcpy((char*)p + i, &v, 8);
         }
+        // x: 80-bit numbers of similar size, y: of any size and encoding. One per 16 bytes.
+        if (c.kind == 'x' || c.kind == 'y') for (size_t i = 0; i < n; i += 16) {
+          uint64_t r = rnd(), m = interesting();
+          uint16_t e = c.kind == 'x' ? 16383 + int(r % 140) - 70 : r % 8 == 0 ? 0 : r % 8 == 1 ? 0x7fff : r % 8 == 2 ? 1 + (r >> 8) % 70 : r % 8 == 3 ? 0x7ffe - (r >> 8) % 70 : r >> 40;
+          if ((r >> 32) % 16 && (e & 0x7fff)) m |= uint64_t(1) << 63;
+          e = (e & 0x7fff) | uint16_t((r >> 20 & 1) << 15);
+          memcpy((char*)p + i, &m, 8); memcpy((char*)p + i + 8, &e, 2);
+        }
       };
       fill(G.xmm, sizeof G.xmm);
       fill(mem.buffer, kBufferSize);
@@ -159,6 +167,9 @@ int main(int argc, char** argv) {
         printf("%d flags %x", r, G.flags & c.flags);
         for (auto g : G.gpr) printf(" %llx", (unsigned long long)g);
         for (int i = 0; i < 4; i++) { uint64_t q[2]; memcpy(q, G.xmm[i], 16); printf(" x%d=%016llx%016llx", i, (unsigned long long)q[1], (unsigned long long)q[0]); }
+        printf(" memory");
+        memcpy(w, mem.buffer, kBufferSize);
+        for (int i = 0; i < 16; i++) printf(" %016llx", (unsigned long long)w[i]);
         printf("\n");
       }
     }

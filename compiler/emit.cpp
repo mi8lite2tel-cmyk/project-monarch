@@ -53,6 +53,7 @@ void compile(Module& m, TargetMachine& tm, const std::string& path, bool dumpIr)
 
 // Code monarchc cannot translate yet is handed to the runtime.
 void emitStub(Module& m, uint64_t addr, uint64_t base) {
+  if (auto* old = m.getFunction(functionName(addr))) old->setName("replaced");
   auto& c = m.getContext();
   IRBuilder<> b(c);
   auto* t = FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false);
@@ -60,9 +61,10 @@ void emitStub(Module& m, uint64_t addr, uint64_t base) {
   fn->setVisibility(GlobalValue::HiddenVisibility);
   b.SetInsertPoint(BasicBlock::Create(c, "", fn));
   auto to = m.getOrInsertFunction("monarch_fallback", FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getInt64Ty()}, false));
-  Value* a = b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), imageSymbol(m), addr - base), b.getInt64Ty());
+  Value* a = base ? (Value*)b.getInt64(addr) : b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), imageSymbol(m), addr), b.getInt64Ty());
   b.CreateCall(to, {fn->getArg(0), a})->setTailCall();
   b.CreateRetVoid();
+  if (auto* old = m.getFunction("replaced")) { old->replaceAllUsesWith(fn); old->eraseFromParent(); }
 }
 
 void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions) {
@@ -84,6 +86,7 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
   auto* image = define(ConstantDataArray::getString(c, raw, false), "__monarch_image", false);
   image->setAlignment(Align(16384));
   define(b.getInt64(raw.size()), "__monarch_image_size", true);
+  define(b.getInt64(img.base()), "__monarch_image_base", true);
 
   std::vector<Constant*> rows;
   auto* ft = StructType::get(c, {i64, ptr});
@@ -117,76 +120,122 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   for (auto& [a, r] : img.unwindRanges()) found(a);
   for (auto& [n, a] : img.symbols) found(a);
   for (auto& r : img.relocations) if (img.isCode(r.addend) && !img.unwindRange(r.addend)) found(r.addend);
-  std::vector<Function> fns;
+  std::map<uint64_t, Function> all;
   while (!queue.empty()) {
-    fns.push_back(buildCfg(img, queue.front()));
+    uint64_t a = queue.front();
     queue.pop_front();
-    for (uint64_t t : fns.back().callees) found(t);
+    auto& f = all[a] = buildCfg(img, a);
+    for (uint64_t t : f.callees) found(t);
   }
-
   BuildReport rep;
-  rep.functions = fns.size();
-  std::mutex mu;
-  std::string failure;
-  constexpr size_t kChunk = 64;
-  size_t chunks = (fns.size() + kChunk - 1) / kChunk;
-  std::atomic<size_t> next{0};
-  auto worker = [&] {
-    try {
-      auto tm = makeTarget(o);
-      for (size_t n; (n = next++) <= chunks;) {
-        LLVMContext c;
-        Module m("monarch", c);
-        LiftStats st;
-        std::map<std::string, size_t> failures;
-        size_t ok = 0;
-        if (n == chunks) {
-          std::vector<uint64_t> all(seen.begin(), seen.end());
-          emitData(m, img, all);
-        } else {
-          for (size_t i = n * kChunk; i < std::min(fns.size(), (n + 1) * kChunk); i++) {
-            LiftStats one;
-            try {
-              liftFunction(m, img, fns[i], o.lift, one);
-              ok++;
-              st.instructions += one.instructions; st.heap += one.heap; st.stack += one.stack; st.constant += one.constant;
-              st.indirectJumps += one.indirectJumps; st.resolvedJumps += one.resolvedJumps; st.importStubs += one.importStubs; st.misaligned += one.misaligned;
-            } catch (LiftError& e) {
-              failures[e.what()]++;
-              if (auto* old = m.getFunction(functionName(fns[i].entry))) { old->setName("dead"); }
-              emitStub(m, fns[i].entry, img.base());
-              if (auto* old = m.getFunction("dead")) { old->replaceAllUsesWith(m.getFunction(functionName(fns[i].entry))); old->eraseFromParent(); }
-            }
-          }
-        }
-        // Calls to addresses that are not code (corrupt or unusual input) also go to the runtime.
-        if (n < chunks)
-          for (auto& fn : make_early_inc_range(m)) {
-            unsigned long long a;
-            if (fn.isDeclaration() && sscanf(fn.getName().str().c_str(), "monarch_fn_%llx", &a) == 1) {
-              if (!seen.count(a)) { fn.setName("dead"); emitStub(m, a, img.base()); fn.replaceAllUsesWith(m.getFunction(functionName(a))); m.getFunction(functionName(a))->setLinkage(GlobalValue::LinkOnceODRLinkage); fn.eraseFromParent(); }
-              else fn.setVisibility(GlobalValue::HiddenVisibility);
-            }
-          }
-        if (!o.outputDir.empty()) compile(m, *tm, o.outputDir + "/part" + std::to_string(n) + ".o", o.dumpIr);
-        std::lock_guard g(mu);
-        rep.lifted += ok;
-        rep.objects++;
-        for (auto& [k, v] : failures) rep.failures[k] += v;
-        rep.stats.instructions += st.instructions; rep.stats.heap += st.heap; rep.stats.stack += st.stack; rep.stats.constant += st.constant;
-        rep.stats.indirectJumps += st.indirectJumps; rep.stats.resolvedJumps += st.resolvedJumps; rep.stats.importStubs += st.importStubs; rep.stats.misaligned += st.misaligned;
-      }
-    } catch (std::exception& e) {
-      std::lock_guard g(mu);
-      if (failure.empty()) failure = e.what();
-      next = chunks + 1;
-    }
-  };
+  rep.functions = all.size();
   unsigned jobs = o.jobs ? o.jobs : std::max(1u, std::thread::hardware_concurrency());
-  std::vector<std::thread> pool;
-  for (unsigned i = 0; i < jobs; i++) pool.emplace_back(worker);
-  for (auto& t : pool) t.join();
-  if (!failure.empty()) throw std::runtime_error(failure);
+  auto parallel = [&](size_t count, auto&& task) {
+    std::atomic<size_t> next{0};
+    std::mutex mu;
+    std::string failure;
+    auto worker = [&] {
+      try {
+        for (size_t n; (n = next++) < count;) task(n);
+      } catch (std::exception& e) {
+        std::lock_guard g(mu);
+        if (failure.empty()) failure = e.what();
+        next = count;
+      }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < jobs; i++) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+  };
+  constexpr size_t kChunk = 64;
+  std::mutex mu;
+
+  // Pass 1: find out what the lifter cannot translate.
+  std::vector<uint64_t> order;
+  for (auto& [a, f] : all) order.push_back(a);
+  std::set<uint64_t> unsupported;
+  const Contracts none;
+  parallel((order.size() + kChunk - 1) / kChunk, [&](size_t n) {
+    LLVMContext c;
+    Module m("probe", c);
+    for (size_t i = n * kChunk; i < std::min(order.size(), (n + 1) * kChunk); i++) {
+      LiftStats ignored;
+      try {
+        liftFunction(m, img, all.at(order[i]), none, o.lift, ignored);
+      } catch (LiftError& e) {
+        std::lock_guard g(mu);
+        unsupported.insert(order[i]);
+        rep.failures[e.what()]++;
+      }
+    }
+  });
+  rep.lifted = rep.functions - unsupported.size();
+
+  // Pass 2: whole-program analysis of how functions use registers.
+  ContractOptions co;
+  co.observeAll = o.lift.keepFlags;
+  Contracts contracts = deriveContracts(img, all, unsupported, co);
+  std::vector<uint64_t> entries;  // functions reachable through monarch_dispatch
+  std::vector<uint64_t> emitted;
+  for (auto& [a, k] : contracts.functions) {
+    if (k.proven) {
+      rep.proven++;
+      rep.averageIn += popcount(k.in);
+      rep.averageOut += popcount(k.out);
+      if (k.addressTaken) entries.push_back(a);
+    } else {
+      // Pieces of other functions look like broken functions of their own.
+      if (!k.called && !k.addressTaken) { rep.dropped++; continue; }
+      entries.push_back(a);
+    }
+    emitted.push_back(a);
+  }
+  if (rep.proven) { rep.averageIn /= rep.proven; rep.averageOut /= rep.proven; }
+  rep.entries = entries.size();
+
+  // Pass 3: generate code.
+  size_t chunks = (emitted.size() + kChunk - 1) / kChunk;
+  parallel(chunks + 1, [&](size_t n) {
+    static thread_local std::unique_ptr<TargetMachine> tm;
+    if (!tm) tm = makeTarget(o);
+    LLVMContext c;
+    Module m("monarch", c);
+    LiftStats st;
+    if (n == chunks) {
+      emitData(m, img, entries);
+    } else {
+      for (size_t i = n * kChunk; i < std::min(emitted.size(), (n + 1) * kChunk); i++) {
+        uint64_t a = emitted[i];
+        if (!all.at(a).error.empty()) { emitStub(m, a, img.base()); continue; }
+        LiftStats one;
+        LiftOptions lo = o.lift;
+        lo.holes = true;  // also for split-off parts that the analysis merged into this function
+        try {
+          liftFunction(m, img, all.at(a), contracts, lo, one);
+        } catch (LiftError&) {
+          emitStub(m, a, img.base());
+        }
+        st += one;
+      }
+      // Calls to addresses that are not code (corrupt or unusual input) go to the runtime.
+      for (auto& fn : make_early_inc_range(m)) {
+        unsigned long long a;
+        if (!fn.isDeclaration() || sscanf(fn.getName().str().c_str(), "monarch_fn_%llx", &a) != 1) continue;
+        if (seen.count(a)) { fn.setVisibility(GlobalValue::HiddenVisibility); continue; }
+        fn.setName("dead");
+        emitStub(m, a, img.base());
+        auto* stub = m.getFunction(functionName(a));
+        stub->setLinkage(GlobalValue::LinkOnceODRLinkage);
+        fn.replaceAllUsesWith(stub);
+        fn.eraseFromParent();
+      }
+    }
+    if (!o.outputDir.empty()) compile(m, *tm, o.outputDir + "/part" + std::to_string(n) + ".o", o.dumpIr);
+    std::lock_guard g(mu);
+    rep.objects++;
+    rep.stats += st;
+  });
   rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return rep;
 }
