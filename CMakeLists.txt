@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.22)
+project(monarch LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+# The register layout relies on this LLVM version, see docs/architecture.md 5.1.
+find_package(LLVM 20.1 REQUIRED CONFIG)
+find_library(ZYDIS_LIBRARY Zydis REQUIRED)
+find_path(ZYDIS_INCLUDE Zydis/Zydis.h REQUIRED)
+
+add_executable(monarchc compiler/main.cpp compiler/elf_image.cpp compiler/cfg.cpp compiler/lift.cpp compiler/emit.cpp)
+target_include_directories(monarchc SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${ZYDIS_INCLUDE})
+target_compile_options(monarchc PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(monarchc PRIVATE LLVM-20 ${ZYDIS_LIBRARY})
+
+enable_testing()
+find_program(QEMU_AARCH64 NAMES qemu-aarch64-static qemu-aarch64)
+find_program(AARCH64_CXX aarch64-linux-gnu-g++)
+if(QEMU_AARCH64 AND AARCH64_CXX)
+  add_test(NAME instructions COMMAND ${CMAKE_SOURCE_DIR}/tests/insn/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/insn)
+  add_test(NAME zlib COMMAND ${CMAKE_SOURCE_DIR}/tests/zlib/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/zlib)
+endif()
