@@ -141,7 +141,7 @@ Brick Rigs собрана на Unreal Engine 4.27. Её временное сг�
 
 ## 6. Что дальше
 
-1. Замер на Mi 11 Ultra: стенд работает без окна, его достаточно собрать под Android. Ориентир: не больше 2 мс на 1080p. Это моя цель, а не измерение.
+1. Замер на Mi 11 Ultra: стенд уже собирается под Android и работает без окна. Ориентир: не больше 2 мс на 1080p. Это моя цель, а не измерение.
 2. Вычисления в 16 битах там, где хватает точности: Qualcomm обещает до двух раз [6]. Проверять имеет смысл только на телефоне.
 3. Мерцание и движущиеся объекты, где сейчас впереди Arm ASR.
 4. Захват настоящих кадров Brick Rigs и проверка на них.
@@ -153,6 +153,13 @@ Brick Rigs собрана на Unreal Engine 4.27. Её временное сг�
 sudo apt install cmake ninja-build g++ libvulkan-dev glslang-tools mesa-vulkan-drivers vulkan-validationlayers
 cmake -S upscaler -B build-upscaler -G Ninja && ninja -C build-upscaler
 ctest --test-dir build-upscaler --output-on-failure
+```
+
+Замер скорости на телефоне, после сборки с Android NDK (`-DCMAKE_TOOLCHAIN_FILE=…/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static`):
+
+```sh
+adb push build-android/upscale-bench /data/local/tmp/
+adb shell /data/local/tmp/upscale-bench --speed --size 1920x1080 --ratio 2 --frames 300
 ```
 
 Сравнение с чужими решениями (их код в репозиторий не входит):

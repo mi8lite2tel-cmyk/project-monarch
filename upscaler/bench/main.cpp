@@ -41,6 +41,7 @@ struct Options {
   bool dynamic = false;  // change the render resolution while running
   bool validate = false;
   bool check = false;
+  bool speed = false;    // only GPU time: no ground truth, no picture comparison
   std::string sgsr2;     // folder with compiled SGSR 2 shaders
   std::string dump;      // folder for pictures
   std::vector<int> dump_frames;
@@ -470,6 +471,7 @@ struct Score {
   double flicker = 0.0, flicker_weight = 0.0;
   double detail = 0.0;  // sum of differences between neighbouring pixels
   double ms = 0.0;
+  std::vector<double> times;
   Picture last;
   double psnr(int r) const { return weight[r] > 0 ? -10.0 * std::log10(error[r] / weight[r]) : 0.0; }
   double flicker_level() const { return flicker_weight > 0 ? 255.0 * flicker / flicker_weight : 0.0; }
@@ -503,6 +505,8 @@ Options parse(int argc, char** argv) {
       o.validate = true;
     } else if (a == "--check") {
       o.check = true;
+    } else if (a == "--speed") {
+      o.speed = true;
     } else if (a == "--sgsr2") {
       o.sgsr2 = value(i);
     } else if (a == "--dump") {
@@ -517,6 +521,7 @@ Options parse(int argc, char** argv) {
       !(o.fps > 0)) {
     fail("option out of range");
   }
+  if (o.speed && (o.check || !o.dump.empty())) fail("--speed does not produce pictures");
   return o;
 }
 
@@ -559,7 +564,7 @@ int main(int argc, char** argv) {
 #endif
   const size_t main_method = methods.size();
   methods.push_back(std::make_unique<Monarch>(gpu, o, max_render, true, false));
-  if (o.check) methods.push_back(std::make_unique<Monarch>(gpu, o, max_render, false, false));
+  if (o.check || o.speed) methods.push_back(std::make_unique<Monarch>(gpu, o, max_render, false, false));
   if (o.latency > 0) {
     methods.push_back(std::make_unique<SeparateWarp>(gpu, o, max_render));
     methods.push_back(std::make_unique<Monarch>(gpu, o, max_render, true, true));
@@ -613,6 +618,7 @@ int main(int argc, char** argv) {
     gpu.begin();
     int variant = 0;
     for (Inputs* i : {&in, &truth}) {
+      if (o.speed && i == &truth) break;
       scene.run({{kUniform, VK_NULL_HANDLE, VK_NULL_HANDLE, scene_uniforms[variant].buffer},
                  {kStorage, i->color.view}, {kStorage, i->depth.view}, {kStorage, i->velocity.view},
                  {kStorage, i->cls.view}, {kStorage, i->forward_depth.view}},
@@ -623,6 +629,14 @@ int main(int argc, char** argv) {
       gpu.stamp(uint32_t(i * 2));
       methods[i]->record(in, f, results[i]);
       gpu.stamp(uint32_t(i * 2 + 1));
+    }
+    if (o.speed) {
+      gpu.submit_and_wait();
+      if (frame < 8) continue;  // pipelines and clocks settle
+      for (size_t i = 0; i < methods.size(); ++i) {
+        scores[i].times.push_back(gpu.elapsed_ms(uint32_t(i * 2), uint32_t(i * 2 + 1)));
+      }
+      continue;
     }
     auto copy = [&](const Image& image, const Buffer& to) {
       VkBufferImageCopy c{};
@@ -685,6 +699,18 @@ int main(int argc, char** argv) {
     }
     if (!f.still) true_detail += detail(expected, o.display);
     last_truth = expected;
+  }
+
+  if (o.speed) {
+    std::printf("\n%-28s%10s%10s\n", "GPU time, ms", "median", "95%");
+    for (size_t i = 0; i < methods.size(); ++i) {
+      std::vector<double>& t = scores[i].times;
+      if (t.empty()) fail("--speed needs more than 8 frames");
+      std::sort(t.begin(), t.end());
+      std::printf("%-28s%10.3f%10.3f\n", methods[i]->name.c_str(), t[t.size() / 2], t[t.size() * 95 / 100]);
+    }
+    if (gpu.validation_messages) fail(std::to_string(gpu.validation_messages) + " validation messages");
+    return 0;
   }
 
   std::printf("\n%-28s", "PSNR, dB (higher is better)");
