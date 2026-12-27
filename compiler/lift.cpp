@@ -1,5 +1,6 @@
 #include "lift.h"
 
+#include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicsAArch64.h>
 #include <llvm/IR/MDBuilder.h>
@@ -89,6 +90,7 @@ class Lifter {
   Value* address(const ZydisDecodedOperand& o, bool withSegment = true);
   MemClass classOf(const ZydisDecodedOperand& o);
   Value* load(Value* addr, Type* t, MemClass cl);
+  bool misaligned() const { return opt.misaligned.count(in->addr - img.base()); }
   void store(Value* addr, Value* v, MemClass cl);
   MemClass pushClass() { return f.frameEscapes ? MemClass::Heap : MemClass::Stack; }
   void push(Value* v, MemClass cl);
@@ -129,6 +131,7 @@ class Lifter {
   }
 
   void collectRegisters();
+  void at(const Insn& i) { in = &i; b.SetCurrentDebugLocation(DILocation::get(c, unsigned(i.addr - img.base()), 0, scope)); }
   void instruction(const Insn& i);
   bool integer();
   bool shifts();
@@ -154,6 +157,7 @@ class Lifter {
   llvm::Function* fn = nullptr;
   Value* state = nullptr;
   const Insn* in = nullptr;
+  DISubprogram* scope = nullptr;
   AllocaInst *gpr[16] = {}, *xmm[16] = {};
   bool usesGpr[16] = {}, usesXmm[16] = {};
   AllocaInst *cf = nullptr, *pf = nullptr, *af = nullptr, *zf = nullptr, *sf = nullptr, *of = nullptr;
@@ -258,12 +262,13 @@ MemClass Lifter::classOf(const ZydisDecodedOperand& o) {
 }
 
 // x86 ordering, see docs/architecture.md 6.2. Scalars become LDAPR/STLR,
-// vectors a plain access with the weakest sufficient barrier.
+// vectors a plain access with the weakest sufficient barrier. So do scalars the
+// profile has seen with misaligned addresses: LDAPR and STLR would fault there.
 Value* Lifter::load(Value* addr, Type* t, MemClass cl) {
   int bits = t->getPrimitiveSizeInBits();
   Value* p = b.CreateIntToPtr(addr, b.getPtrTy());
   if (!opt.tso || cl != MemClass::Heap) return b.CreateAlignedLoad(t, p, Align(1));
-  if (bits <= 64) {
+  if (bits <= 64 && !misaligned()) {
     auto* l = b.CreateAlignedLoad(iN(bits), p, Align(bits / 8));
     l->setAtomic(AtomicOrdering::Acquire);
     return b.CreateBitCast(l, t);
@@ -277,7 +282,7 @@ void Lifter::store(Value* addr, Value* v, MemClass cl) {
   int bits = v->getType()->getPrimitiveSizeInBits();
   Value* p = b.CreateIntToPtr(addr, b.getPtrTy());
   if (!opt.tso || cl != MemClass::Heap) { b.CreateAlignedStore(v, p, Align(1)); return; }
-  if (bits <= 64) {
+  if (bits <= 64 && !misaligned()) {
     b.CreateAlignedStore(b.CreateBitCast(v, iN(bits)), p, Align(bits / 8))->setAtomic(AtomicOrdering::Release);
     return;
   }
@@ -1020,12 +1025,12 @@ bool Lifter::sseInteger() {
 // ===== driver =====
 
 void Lifter::instruction(const Insn& i) {
-  in = &i;
   st.instructions++;
   if (i.d.mnemonic != M(LEA) && i.d.mnemonic != M(NOP))
     for (int n = 0; n < i.d.operand_count_visible; n++)
       if (i.op[n].type == ZYDIS_OPERAND_TYPE_MEMORY) {
         auto cl = classOf(i.op[n]);
+        if (cl == MemClass::Heap && misaligned()) st.misaligned++;
         (cl == MemClass::Heap ? st.heap : cl == MemClass::Stack ? st.stack : st.constant)++;
       }
   if (strings() || sseMove() || sseFloat() || sseInteger() || integer() || shifts()) return;
@@ -1043,6 +1048,19 @@ llvm::Function* Lifter::run() {
   fn->addParamAttr(0, Attribute::getWithDereferenceableBytes(c, sizeof(GuestState)));
   state = fn->getArg(0);
   collectRegisters();
+
+  // The "line number" of every ARM instruction is the image offset of the x86
+  // instruction it came from. Profiles, crash reports and debuggers rely on it.
+  DICompileUnit* cu = m.debug_compile_units().empty() ? nullptr : *m.debug_compile_units_begin();
+  DIBuilder di(m, true, cu);
+  if (!cu) {
+    m.addModuleFlag(Module::Warning, "Debug Info Version", DEBUG_METADATA_VERSION);
+    cu = di.createCompileUnit(dwarf::DW_LANG_C, di.createFile("x86", "."), "monarchc", true, "", 0, "", DICompileUnit::LineTablesOnly);
+  }
+  scope = di.createFunction(cu->getFile(), fn->getName(), "", cu->getFile(), unsigned(f.entry - img.base()), di.createSubroutineType({}), 0, DINode::FlagZero, DISubprogram::SPFlagDefinition);
+  fn->setSubprogram(scope);
+  b.SetCurrentDebugLocation(DILocation::get(c, unsigned(f.entry - img.base()), 0, scope));
+  di.finalizeSubprogram(scope);
 
   auto* entry = BasicBlock::Create(c, "entry", fn);
   b.SetInsertPoint(entry);
@@ -1069,7 +1087,7 @@ llvm::Function* Lifter::run() {
       if (a != start) if (auto* next = go(a)) { b.CreateBr(next); break; }
       const Insn& i = it->second;
       auto cat = i.d.meta.category;
-      in = &i;
+      at(i);
       if (cat == ZYDIS_CATEGORY_RET) {
         st.instructions++;
         Value* back = pop(iN(64), MemClass::Stack);
@@ -1136,6 +1154,7 @@ llvm::Function* liftFunction(Module& m, const ElfImage& img, const Function& f, 
   } catch (LiftError&) {
     if (auto* fn = m.getFunction(functionName(f.entry))) {
       fn->deleteBody();
+      fn->setSubprogram(nullptr);
       fn->setVisibility(GlobalValue::DefaultVisibility);
     }
     throw;

@@ -1,6 +1,7 @@
 #pragma once
 #include <llvm/IR/Module.h>
 
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -11,11 +12,13 @@ namespace monarch {
 struct LiftOptions {
   bool tso = true;         // keep x86 memory ordering
   bool keepFlags = false;  // pass flags across function boundaries (tests only)
+  std::set<uint64_t> misaligned;  // image offsets of instructions seen with misaligned addresses
 };
 
 struct LiftStats {
   uint64_t instructions = 0;
   uint64_t heap = 0, stack = 0, constant = 0;  // explicit memory accesses by class
+  uint64_t misaligned = 0;  // ordered accesses built for any alignment because of the profile
   uint64_t indirectJumps = 0, resolvedJumps = 0, importStubs = 0;
 };
 

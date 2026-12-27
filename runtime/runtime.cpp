@@ -7,6 +7,7 @@
 #include <vector>
 
 #if defined(__aarch64__) && defined(__linux__)
+#include <elf.h>
 #include <signal.h>
 #include <ucontext.h>
 #endif
@@ -41,6 +42,10 @@ GuestFunction findUnaligned(uint64_t offset) {
 }
 
 #if defined(__aarch64__) && defined(__linux__)
+constexpr size_t kSites = 8192;
+std::atomic<uint64_t> g_sites[kSites];       // distinct ARM instructions that were repaired
+extern "C" __attribute__((visibility("hidden"))) const Elf64_Ehdr __ehdr_start;
+
 // LDAPR and STLR fault on addresses that x86 accepts (docs 6.4). The access is
 // redone here as a plain one with barriers. It is not a single atomic access,
 // which x86 only promises within one cache line.
@@ -66,6 +71,10 @@ void onUnaligned(int sig, siginfo_t*, void* context) {
     memcpy(reinterpret_cast<void*>(at), &v, size);
   }
   g_unaligned.fetch_add(1, std::memory_order_relaxed);
+  for (size_t i = (m.pc >> 2) * 2654435761u % kSites, n = 0; n < kSites; i = (i + 1) % kSites, n++) {
+    uint64_t seen = 0;
+    if (g_sites[i].compare_exchange_strong(seen, m.pc, std::memory_order_relaxed) || seen == m.pc) break;
+  }
   m.pc += 4;
 }
 
@@ -101,6 +110,22 @@ void monarch_init(const MonarchNative* natives, size_t count) {
     g_imports.push_back({im.name, fn});
     put(im.offset, reinterpret_cast<uint64_t>(&g_imports.back()) + im.addend);
   }
+}
+
+void monarch_write_misaligned(const char* path) {
+#if defined(__aarch64__) && defined(__linux__)
+  FILE* f = fopen(path, "w");
+  if (!f) return;
+  // Written as link-time addresses, the form addr2line expects.
+  auto* eh = &__ehdr_start;
+  auto* ph = reinterpret_cast<const Elf64_Phdr*>(reinterpret_cast<const char*>(eh) + eh->e_phoff);
+  uint64_t bias = reinterpret_cast<uint64_t>(eh);
+  for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { bias -= ph[i].p_vaddr; break; }
+  for (auto& s : g_sites) if (uint64_t pc = s.load(std::memory_order_relaxed)) fprintf(f, "%llx\n", (unsigned long long)(pc - bias));
+  fclose(f);
+#else
+  (void)path;
+#endif
 }
 
 void monarch_dispatch(GuestState* s, uint64_t target) {

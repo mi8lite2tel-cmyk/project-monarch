@@ -150,7 +150,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
               liftFunction(m, img, fns[i], o.lift, one);
               ok++;
               st.instructions += one.instructions; st.heap += one.heap; st.stack += one.stack; st.constant += one.constant;
-              st.indirectJumps += one.indirectJumps; st.resolvedJumps += one.resolvedJumps; st.importStubs += one.importStubs;
+              st.indirectJumps += one.indirectJumps; st.resolvedJumps += one.resolvedJumps; st.importStubs += one.importStubs; st.misaligned += one.misaligned;
             } catch (LiftError& e) {
               failures[e.what()]++;
               if (auto* old = m.getFunction(functionName(fns[i].entry))) { old->setName("dead"); }
@@ -174,7 +174,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
         rep.objects++;
         for (auto& [k, v] : failures) rep.failures[k] += v;
         rep.stats.instructions += st.instructions; rep.stats.heap += st.heap; rep.stats.stack += st.stack; rep.stats.constant += st.constant;
-        rep.stats.indirectJumps += st.indirectJumps; rep.stats.resolvedJumps += st.resolvedJumps; rep.stats.importStubs += st.importStubs;
+        rep.stats.indirectJumps += st.indirectJumps; rep.stats.resolvedJumps += st.resolvedJumps; rep.stats.importStubs += st.importStubs; rep.stats.misaligned += st.misaligned;
       }
     } catch (std::exception& e) {
       std::lock_guard g(mu);

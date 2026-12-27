@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
   }
 #ifndef __x86_64__
   fprintf(stderr, "repaired misaligned accesses: %llu\n", (unsigned long long)monarch_unaligned_count());
+  if (argc > 2) monarch_write_misaligned(argv[2]);
 #endif
   return bad != 0;
 }
