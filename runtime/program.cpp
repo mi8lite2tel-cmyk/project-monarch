@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
@@ -23,9 +25,23 @@ namespace monarch_runtime {
 
 Program g_program;
 
+// x86 libraries that lead to a native one, wherever the program looks for them.
+static const std::map<std::string, std::string, std::less<>>& bridgeLibraries() {
+  static const auto found = [] {
+    std::map<std::string, std::string, std::less<>> m;
+    std::error_code none;
+    for (auto& e : std::filesystem::directory_iterator(moduleDirectory() + "/bridge", none)) m[e.path().filename()] = e.path();
+    return m;
+  }();
+  return found;
+}
+
 const char* pathInRoot(const char* path) {
   static const char* const root = getenv("MONARCH_ROOT");
-  if (!root || !path || *path != '/') return nullptr;
+  if (!path || *path != '/') return nullptr;
+  const std::map<std::string, std::string, std::less<>>& bridges = bridgeLibraries();
+  if (auto b = bridges.find(std::string_view(strrchr(path, '/') + 1)); b != bridges.end()) return b->second.c_str();
+  if (!root) return nullptr;
   static thread_local char full[PATH_MAX];
   if (size_t(snprintf(full, sizeof full, "%s%s", root, path)) >= sizeof full) return nullptr;
   return hostCall(SYS_faccessat, uint64_t(AT_FDCWD), reinterpret_cast<uint64_t>(full), F_OK) ? nullptr : full;

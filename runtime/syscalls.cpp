@@ -36,6 +36,20 @@ void writeProfile() {
 
 // ---- threads
 
+Bridge g_bridges[kBridgeCount];
+
+// The code that is running keeps its registers in the processor or on the ARM
+// stack, so the function gets a state of its own.
+uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t* argv) {
+  GuestState s{};
+  s.fs_base = t_thread->state.fs_base;
+  s.gs_base = t_thread->state.gs_base;
+  s.gpr[G_RSP] = stack;
+  uint64_t result = monarch_call(&s, function, argc, argv);
+  if (s.dispatch_cache) free(reinterpret_cast<void*>(s.dispatch_cache));
+  return result;
+}
+
 bool prepareThread(Thread& t) {
   void* p = mmap(nullptr, kSignalStack * kSignalDepth, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) return false;
@@ -213,12 +227,7 @@ void onSignal(int sig, siginfo_t* info, void* context) {
     raise(sig);
     return;
   }
-  // The interrupted code keeps its registers in the processor, so the handler
-  // gets a state and a stack of its own.
   int saved = errno;
-  GuestState s{};
-  s.fs_base = t->state.fs_base;
-  s.gs_base = t->state.gs_base;
   uint64_t top = reinterpret_cast<uint64_t>(t->signalStacks) + kSignalStack * uint64_t(t->signalDepth + 1);
   if (a.flags & kOnStack && !(t->altStack.ss_flags & SS_DISABLE) && t->signalDepth == 0) top = reinterpret_cast<uint64_t>(t->altStack.ss_sp) + t->altStack.ss_size;
   auto* x = reinterpret_cast<X86Context*>((top - sizeof(X86Context) - sizeof(siginfo_t)) & ~uint64_t(63));
@@ -227,12 +236,10 @@ void onSignal(int sig, siginfo_t* info, void* context) {
   memcpy(i, info, sizeof *i);
   x->fpstate = reinterpret_cast<uint64_t>(x->fp);
   if (a.flags & kResetHand) g_actions[sig].handler = 0;
-  s.gpr[G_RSP] = reinterpret_cast<uint64_t>(x) - 128;
   uint64_t args[3] = {uint64_t(sig), reinterpret_cast<uint64_t>(i), reinterpret_cast<uint64_t>(x)};
   t->signalDepth++;
-  monarch_call(&s, a.handler, 3, args);
+  callProgram(a.handler, reinterpret_cast<uint64_t>(x) - 128, 3, args);
   t->signalDepth--;
-  if (s.dispatch_cache) free(reinterpret_cast<void*>(s.dispatch_cache));
   errno = saved;
 }
 
@@ -403,6 +410,12 @@ int64_t name(uint64_t out) {
   for (;;) hostCall(SYS_exit, code);  // the process goes on while other threads run
 }
 
+uint64_t callBridge(uint64_t nr, uint64_t arguments) {
+  uint64_t bridge = nr >> 16 & 0xff;
+  if (bridge >= kBridgeCount || !g_bridges[bridge]) fail("this monarch-run was built without the bridge to a native library, number", bridge);
+  return g_bridges[bridge](uint32_t(nr & 0xffff), reinterpret_cast<const uint64_t*>(arguments));
+}
+
 int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
   constexpr uint64_t kHere = uint64_t(AT_FDCWD);
 #define SAME(n) case x86::n: return hostCall(SYS_##n, a, b, c, d, e, f);
@@ -515,6 +528,7 @@ using namespace monarch_runtime;
 extern "C" {
 
 uint64_t monarch_syscall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+  if (nr >= kBridgeCalls) return callBridge(nr, a);
   static const bool trace = getenv("MONARCH_TRACE");
   int64_t r = dispatchCall(s, nr, a, b, c, d, e, f);
   if (trace) fprintf(stderr, "[%lld] syscall %llu(%llx, %llx, %llx, %llx, %llx, %llx) = %lld\n", (long long)hostCall(SYS_gettid), (unsigned long long)nr, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long long)e, (unsigned long long)f, (long long)r);

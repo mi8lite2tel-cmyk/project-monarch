@@ -143,6 +143,7 @@ MonarchModule* findModule(uint64_t a) {
 
 static std::string g_directory = ".";
 void setModuleDirectory(const std::string& d) { g_directory = d; }
+const std::string& moduleDirectory() { return g_directory; }
 
 MonarchModule* moduleForFile(int fd, const char* name) {
   static std::mutex mutex;

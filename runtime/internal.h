@@ -32,6 +32,7 @@ void releaseThread(Thread&);
 void addModule(MonarchModule*);                         // after `base` has been set
 MonarchModule* findModule(uint64_t address);
 void setModuleDirectory(const std::string&);
+const std::string& moduleDirectory();
 MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
 
 // ---- faults
@@ -56,6 +57,17 @@ inline int64_t hostCall(long nr, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0,
 #endif
 }
 
+// ---- bridges to native libraries (bridge/)
+// The program calls them through a small x86 library of the same name, which uses
+// system call numbers from kBridgeCalls on: number of the bridge << 16 | function.
+// `arguments` lies on the stack of the program.
+constexpr uint64_t kBridgeCalls = 0x4d000000;
+using Bridge = uint64_t (*)(uint32_t function, const uint64_t* arguments);
+enum : uint32_t { kVulkanBridge = 1, kBridgeCount };
+extern Bridge g_bridges[kBridgeCount];  // null: not part of this build
+// Runs a function of the program on the current thread, on the stack below `stack`.
+uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t* argv);
+
 // ---- programs
 struct Program {
   std::string path;       // what /proc/self/exe has to say
@@ -64,7 +76,8 @@ struct Program {
 };
 extern Program g_program;
 // Android has no x86 libraries where a Linux program looks for them. Absolute
-// paths that exist below the directory MONARCH_ROOT are taken from there.
+// paths that exist below the directory MONARCH_ROOT are taken from there. Libraries
+// in the subdirectory `bridge` of the module directory replace all of that name.
 // Null: use the path as it is. The result lasts until the next call.
 const char* pathInRoot(const char* path);
 void loadProgram(const std::string& path, int argc, char** argv, char** envp);

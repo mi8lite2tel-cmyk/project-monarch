@@ -12,10 +12,11 @@ What works today, tested under QEMU:
 
 - OpenTTD 13.4 and all 75 libraries it loads, C library included, are recompiled from unmodified x86-64 files. After months of game time every savegame is byte-identical to the original's.
 - The recompiled OpenTTD opens its window on a virtual Linux screen through its own SDL2 and X11 libraries, recompiled too. It reacts to the mouse and the keyboard, and seven screenshots taken between clicks match the original's in every pixel.
+- A Vulkan bridge hands the calls of a recompiled program to the native ARM64 driver. A test picture matches the one of a native ARM64 program in every pixel, and the ready-made x86-64 program `vkcube` runs in a window.
 - OpenTTD executes 1.5 to 1.6 times as many ARM64 instructions as the native ARM64 build of the same version. Box64 0.4.3 executes 2.1 to 4.6 times as many. Time on a phone has not been measured. [Details](docs/architecture.md)
 - C++ exceptions, threads, signals, `setjmp` and child processes behave as on a real x86 processor in the test programs.
 - Unmodified x86-64 builds of zlib and SQLite are recompiled as a whole and produce byte-identical output.
-- 1,789 instruction tests match a real x86 processor: SSE up to 4.1, and x87 arithmetic down to the last bit.
+- 1,795 instruction tests match a real x86 processor: SSE up to 4.1, and x87 arithmetic down to the last bit.
 - 100% of the functions in SuperTuxKart and OpenTTD and 99.8% in Brick Rigs translate.
 - The recompiled Brick Rigs file (104 MB, Unreal Engine 4.27) starts under QEMU. Without the game data and with stand-ins for Steam and APEX it runs 14,577 functions, stops at the missing data, and prints the same messages as the original. It has not drawn anything yet. SuperTuxKart has not been run.
 
@@ -68,6 +69,13 @@ tools/recompile.py build/monarchc modules /usr/games/openttd
 
 With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames; with `xvfb` and `imagemagick` it compares the pictures as well. The first run takes about ten minutes.
 
+Programs that draw with Vulkan need the bridge. `build-runner.sh` includes it when `libvulkan-dev` is installed; the program gets its own `libvulkan.so.1`:
+
+```sh
+bridge/build-guest.sh modules
+tools/recompile.py build/monarchc modules /usr/bin/vkcube "$PWD/modules/bridge/libvulkan.so.1"
+```
+
 ## What is in here
 
 | Path | Contents |
@@ -75,6 +83,7 @@ With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays 
 | `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end |
 | `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
 | `runner/` | `monarch-run`, which starts a recompiled program |
+| `bridge/` | Native libraries for recompiled programs; so far Vulkan, generated from `vk.xml` |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | `recompile.py` for a program with all its libraries, `count` to count executed ARM64 instructions |
 | `docs/architecture.md` | The design, its measurements and known weak spots |

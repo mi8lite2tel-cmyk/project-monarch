@@ -30,6 +30,10 @@ find_program(AARCH64_CXX aarch64-linux-gnu-g++)
 if(QEMU_AARCH64 AND AARCH64_CXX)
   add_test(NAME instructions COMMAND ${CMAKE_SOURCE_DIR}/tests/insn/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/insn)
   add_test(NAME programs COMMAND ${CMAKE_SOURCE_DIR}/tests/programs/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/programs)
+  find_program(GLSLANG glslangValidator)
+  if(GLSLANG AND EXISTS /usr/share/vulkan/registry/vk.xml AND EXISTS $ENV{QEMU_LD_PREFIX}/usr/share/vulkan/icd.d)  # an ARM64 system with a Vulkan driver
+    add_test(NAME vulkan COMMAND ${CMAKE_SOURCE_DIR}/tests/vulkan/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/vulkan)
+  endif()
   if(EXISTS /usr/games/openttd AND EXISTS /usr/share/games/openttd/baseset/opengfx)  # packages openttd and openttd-opengfx
     add_test(NAME openttd COMMAND ${CMAKE_SOURCE_DIR}/tests/openttd/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/openttd)
     find_program(XVFB Xvfb)
