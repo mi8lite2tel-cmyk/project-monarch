@@ -48,6 +48,7 @@ struct Unit {
   std::set<uint64_t> callers;
   std::map<uint64_t, int> saves, restores; // instruction -> register
   RegSet saved = 0, slotRead = 0;          // registers saved; registers whose saved copy is also read as data
+  bool returns = true;                     // false: every path ends in a call that does not return
 };
 
 class Analysis {
@@ -67,6 +68,12 @@ class Analysis {
     return it != units.end() && it->second.c.proven ? &it->second : nullptr;
   }
   void findAddressTaken();
+  bool neverReturns(const Insn& call) const {
+    auto it = call.target() ? units.find(*call.target()) : units.end();
+    return it != units.end() && !it->second.returns;
+  }
+  bool canReturn(const Function& f) const;
+  void findNoReturn();
   bool forward(Unit& u, bool record, RegSet& preserved);
   bool step(Unit& u, State& s, const Insn& i, bool record);
   void leave(Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok);
@@ -100,6 +107,58 @@ void Analysis::findAddressTaken() {
   }
   if (img.fixed())  // fixed-address program: pointers in data carry no relocation
     for (uint64_t a = img.base(), v; img.read(a, v); a += 8) if (!img.isCode(a)) mark(v);
+}
+
+// ---- functions that never return
+//
+// Compilers put a call of such a function where the stack is not what the code
+// after it expects, because that code is never reached from there.
+
+bool Analysis::canReturn(const Function& f) const {
+  if (!f.error.empty() || opt.specials.replaced.count(f.entry)) return true;
+  std::set<uint64_t> seen;
+  std::vector<uint64_t> work{f.entry};
+  // Whether a jump to `t` leaves the function for code that can return.
+  auto to = [&](uint64_t t) {
+    if (f.insns.count(t)) { work.push_back(t); return false; }
+    auto g = units.find(t);
+    return g == units.end() || g->second.returns;
+  };
+  while (!work.empty()) {
+    uint64_t a = work.back();
+    work.pop_back();
+    for (auto it = f.insns.find(a); it != f.insns.end() && seen.insert(it->first).second; it = f.insns.find(it->second.next())) {
+      auto& i = it->second;
+      auto cat = i.d.meta.category;
+      auto mn = i.d.mnemonic;
+      if (cat == ZYDIS_CATEGORY_RET) return true;
+      if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
+        if (auto t = i.target()) { if (to(*t)) return true; }
+        else {
+          auto sw = f.switches.find(i.addr);
+          if (sw == f.switches.end() || f.openJumps.count(i.addr)) return true;
+          for (uint64_t t : sw->second) if (to(t)) return true;
+        }
+        if (cat == ZYDIS_CATEGORY_UNCOND_BR) break;
+      }
+      if (mn == M(UD2) || mn == M(HLT)) break;
+      if (auto pad = f.pads.find(i.addr); pad != f.pads.end() && pad->second) work.push_back(pad->second);
+      if (mn == M(CALL) && neverReturns(i)) break;
+    }
+  }
+  return false;
+}
+
+void Analysis::findNoReturn() {
+  std::set<uint64_t> work;
+  for (auto& [a, u] : units) work.insert(a);
+  while (!work.empty()) {
+    auto& u = units[*work.begin()];
+    work.erase(work.begin());
+    if (!u.returns || canReturn(*u.f)) continue;
+    u.returns = false;
+    work.insert(u.callers.begin(), u.callers.end());
+  }
 }
 
 // ---- forward: which registers come back unchanged
@@ -226,7 +285,7 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
 void Analysis::leave(Unit& u, const State& s, std::optional<uint64_t> tail, RegSet& preserved, bool& ok) {
   if (s.reg[RSP] != Value{Value::Stack, 0}) {
     ok = false;
-    if (tail && s.reg[RSP].kind == Value::Stack && *tail != u.f->entry) toInline.insert(*tail);
+    if (tail && *tail != u.f->entry) toInline.insert(*tail);
     return;
   }
   if (!s.returnAddress) { ok = false; return; }
@@ -293,6 +352,7 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
         for (int r = 0; r < 16; r++) if (r != RSP && !(kCalleeSaved & gprBit(r))) e.reg[r] = {};
         join(pad->second, e);
       }
+      if (mn == M(CALL) && neverReturns(i)) return;
       it = f.insns.find(i.next());
     }
   };
@@ -437,6 +497,7 @@ Contracts Analysis::run() {
   }
   for (auto& [a, f] : fns) link(a);
   findAddressTaken();
+  findNoReturn();
 
   std::set<uint64_t> work;
   for (auto& [a, u] : units) if (u.c.proven) work.insert(a);

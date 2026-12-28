@@ -18,6 +18,9 @@ gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
 LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries version2/liblibrary.so > recompile.log
 mkdir -p root/moved; cp version2/liblibrary.so root/moved  # the ARM run finds it through MONARCH_ROOT
 failed=0
+# Only `watch`, written in assembly for this, may be left without a contract.
+slow=$("$monarchc" exceptions --program | awk '/^functions/ {all = $2 + 0} /^contracts/ {print all - $2 - $5}')
+[ "$slow" = 1 ] || { echo "exceptions: $slow functions without a contract instead of 1"; failed=1; }
 for p in exceptions threads system libraries; do
   code=0; LD_LIBRARY_PATH=version2 timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
   arm=0; LD_LIBRARY_PATH=/moved MONARCH_ROOT="$PWD/root" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?

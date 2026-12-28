@@ -90,6 +90,35 @@ struct Thrower { ~Thrower() noexcept(false) { if (!std::uncaught_exceptions()) t
 void throws(void* p) { if (use_registers(*static_cast<int*>(p))) throw *static_cast<int*>(p); }
 void catches(void* p) { try { watch(throws, p, 500); } catch (int v) { *static_cast<int*>(p) = v + 1; } }
 
+// Calls with arguments on the stack leave different frames to the handlers when
+// a frame pointer is there, and the compiler moves the handlers out of the function.
+[[gnu::noinline]] int eight(int a, int b, int c, int d, int e, int f, int g, int h) { if (a == h) throw a * b; return a + b + c + d + e + f + g + h; }
+[[gnu::noinline]] int two(int a, int b) { if (a == b) throw a + b; return a - b; }
+struct Leaving { int n; explicit Leaving(int n) : n(n) {} [[gnu::noinline]] ~Leaving() { printf("-%d ", n); } };
+[[gnu::noinline, gnu::optimize("no-omit-frame-pointer")]] int apart(int n) {
+  Leaving object(n);
+  return two(n, 1) + eight(n, 2, 3, 4, 5, 6, 7, 2) + eight(n, 1, 2, 3, 4, 5, 6, 3) + two(n, 4);
+}
+
+// The code after a call that does not return expects another stack than the call leaves.
+extern "C" [[noreturn]] void fatal(int code) { printf("fatal %d\n", code); fflush(stdout); _Exit(code); }
+extern "C" int checked(int n);  // n * 3, fatal when n > 5
+asm(R"(.pushsection .text
+.type checked, @function
+checked:
+  .cfi_startproc
+  cmpl $5, %edi
+  jle 1f
+  pushq %rbp
+  .cfi_adjust_cfa_offset 8
+  call fatal
+  .cfi_adjust_cfa_offset -8
+1: leal (%rdi,%rdi,2), %eax
+  ret
+  .cfi_endproc
+.size checked, .-checked
+.popsection)");
+
 int main() {
   for (int k = 0; k < 8; k++) filterTest(k);
   printf("%.3f\n", keeps(3, 5, 7, 11, 13, 17, 1.5, 2.25));
@@ -99,6 +128,7 @@ int main() {
   try { f(0); } catch (int n) { printf("through std::function %d\n", n); }
   int passed = 7, changed = watch(catches, &passed, 100);
   printf("through assembly: %d, %d registers changed\n", passed, changed);
+  for (int n = 0; n < 6; n++) try { printf("= %d\n", apart(n)); } catch (int v) { printf("apart %d\n", v); }
   std::exception_ptr kept;
   try { deep(0, 1); } catch (...) { kept = std::current_exception(); }
   try { std::rethrow_exception(kept); } catch (const std::exception& e) { printf("later: %s\n", e.what()); }
@@ -108,7 +138,7 @@ int main() {
   std::cout << "iostream " << 1.25 << " " << std::hex << 255 << std::endl;
   std::cin.exceptions(std::ios::failbit);
   try { int x; std::cin >> x; } catch (const std::ios_base::failure&) { puts("stream failure"); }
-  std::set_terminate([] { puts("terminate"); fflush(stdout); _Exit(3); });
+  std::set_terminate([] { printf("terminate %d\n", checked(5)); checked(6); });
   auto quiet = []() noexcept { deep(0, 0); };
   quiet();
 }
