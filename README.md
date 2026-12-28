@@ -4,9 +4,9 @@
 
 Monarch recompiles Linux x86-64 games into native ARM64 code before they run, so an Android phone executes ARM instructions instead of translating x86 on the fly.
 
-[Описание на русском](README.ru.md) | [Architecture (Russian)](docs/architecture.md)
+[Описание на русском](README.ru.md) | [Progress](docs/progress.md) | [Architecture (Russian)](docs/architecture.md)
 
-**Status: early research.** OpenTTD and the 3D game SuperTuxKart run whole, draw their windows and play sound, but only under QEMU. There is an Android app with OpenTTD inside; it has not run on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
+**Status: early research.** OpenTTD runs on a phone, a Xiaomi Mi 11 Ultra, with touch and sound. The 3D game SuperTuxKart runs whole too, but only under QEMU so far. [Progress with pictures](docs/progress.md). The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
 
 What works today, tested under QEMU:
 

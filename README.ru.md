@@ -4,9 +4,9 @@
 
 Monarch заранее пересобирает Linux-игры для x86-64 в родной код ARM64. Телефон на Android выполняет готовые инструкции ARM, а не переводит x86 на ходу.
 
-[English](README.md) | [Архитектура](docs/architecture.md)
+[English](README.md) | [Ход проекта](docs/progress.ru.md) | [Архитектура](docs/architecture.md)
 
-**Состояние: раннее исследование.** OpenTTD и трёхмерная SuperTuxKart работают целиком, рисуют свои окна и играют звук, но пока только под QEMU. Приложение для Android с OpenTTD внутри собрано, на телефоне оно ещё не запускалось. Первая игра из Steam это Brick Rigs на Unreal Engine 4, телефон с Snapdragon 888.
+**Состояние: раннее исследование.** OpenTTD работает на телефоне Xiaomi Mi 11 Ultra, с касаниями и звуком. Трёхмерная SuperTuxKart тоже работает целиком, но пока только под QEMU. [Ход проекта с картинками](docs/progress.ru.md). Первая игра из Steam это Brick Rigs на Unreal Engine 4, телефон с Snapdragon 888.
 
 Что уже работает (проверено под QEMU):
 
