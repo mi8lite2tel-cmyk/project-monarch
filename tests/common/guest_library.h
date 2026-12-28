@@ -39,6 +39,7 @@ static void bridge(R (*f)(A...), GuestState* s) {
 }
 #define NATIVE_AS(name, fn) {#name, [](GuestState* s) { bridge(&fn, s); }}
 #define NATIVE(name) NATIVE_AS(name, name)
+extern "C" MonarchModule monarch_module;
 extern const MonarchNative natives[];
 extern const size_t nativeCount;
 
@@ -48,14 +49,14 @@ static bool setup(int argc, char** argv) {
   char name[128]; unsigned long long off;
   while (fscanf(f, "%llx %127s", &off, name) == 2) { if (char* at = strchr(name, '@')) *at = 0; exports[name] = off; }
   fclose(f);
-  monarch_init(natives, nativeCount);
+  monarch_init(&monarch_module, natives, nativeCount);
   static uint8_t stack[1 << 20], tls[256];
   G.gpr[G_RSP] = (uint64_t)(stack + sizeof stack - 64);
   G.fs_base = (uint64_t)tls;
   return true;
 }
 static U64 callGuest(const char* name, std::vector<U64> a) {
-  return monarch_call(&G, monarch_image() + exports.at(name), (int)a.size(), a.data());
+  return monarch_call(&G, monarch_module.base + exports.at(name), (int)a.size(), a.data());
 }
 static void finish(int argc, char** argv) {
   fprintf(stderr, "repaired misaligned accesses: %llu\n", (unsigned long long)monarch_unaligned_count());

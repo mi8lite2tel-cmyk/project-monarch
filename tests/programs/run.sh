@@ -1,0 +1,33 @@
+#!/bin/sh
+# Runs whole x86-64 programs, with their loader and libraries, as recompiled ARM64
+# code and compares everything they print. Usage: run.sh <monarchc> <work dir>
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+monarchc=$(realpath "$1"); work=$2
+export QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}"
+rm -rf "$work"; mkdir -p "$work"; cd "$work"
+g++ -std=c++20 -O2 -no-pie "$here/exceptions.cpp" -o exceptions  # one program with a fixed address
+g++ -std=c++20 -O2 "$here/threads.cpp" -o threads
+gcc -O2 "$here/system.c" -o system -lm
+for v in 1 2; do  # aligned to 2 MB like the libraries of old linkers, which the loader maps in another way
+  mkdir "version$v"
+  gcc -O2 -fPIC -shared -Wl,-z,max-page-size=0x200000 -DVERSION=$v "$here/library.c" -o "version$v/liblibrary.so"
+done
+gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
+"$here/../common/build-runner.sh" monarch-run
+LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries version2/liblibrary.so > recompile.log
+mkdir -p root/moved; cp version2/liblibrary.so root/moved  # the ARM run finds it through MONARCH_ROOT
+failed=0
+# Only `watch`, written in assembly for this, may be left without a contract.
+slow=$("$monarchc" exceptions --program | awk '/^functions/ {all = $2 + 0} /^contracts/ {print all - $2 - $5}')
+[ "$slow" = 1 ] || { echo "exceptions: $slow functions without a contract instead of 1"; failed=1; }
+for p in exceptions threads system libraries; do
+  code=0; LD_LIBRARY_PATH=version2 timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
+  arm=0; LD_LIBRARY_PATH=/moved MONARCH_ROOT="$PWD/root" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?
+  if [ "$code" = "$arm" ] && cmp -s "$p.expected" "$p.actual"; then
+    echo "$p: all $(wc -l < "$p.expected") lines and exit code $code match"
+  else
+    echo "$p: exit code $arm instead of $code"; diff "$p.expected" "$p.actual" | head -20; head -5 "$p.errors"; failed=1
+  fi
+done
+exit $failed

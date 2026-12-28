@@ -1,0 +1,111 @@
+// Shared by the parts of the runtime, not by recompiled code.
+#pragma once
+#include <signal.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "guest_state.h"
+
+namespace monarch_runtime {
+
+// A thread of the x86 program. Every one runs on its own native thread.
+struct Thread {
+  GuestState state;
+  uint64_t exitPlace[MONARCH_PLACE_WORDS];  // where the native thread continues after the x86 thread ends
+  uint32_t* clearTid = nullptr;  // CLONE_CHILD_CLEARTID: zeroed and woken at the end
+  bool isMain = false;
+  stack_t altStack = {nullptr, SS_DISABLE, 0};
+  uint8_t* signalStacks = nullptr;
+  int signalDepth = 0;           // x86 signal handlers that are running
+  stack_t hostAltStack = {nullptr, SS_DISABLE, 0};  // what the native thread had before
+};
+extern thread_local Thread* t_thread;
+
+// Signal handlers of the program get an x86 stack each. Their ARM code runs on the stack
+// of the thread or, inside an Android app, on the alternate one, which is small there.
+constexpr size_t kSignalStack = 128 << 10, kSignalDepth = 8, kHostSignalStack = 512 << 10, kSignalStacks = kSignalStack * kSignalDepth + kHostSignalStack;
+bool prepareThread(Thread&);     // allocates the signal stacks
+void enterThread(Thread&);       // makes this native thread the one of the x86 thread
+void leaveThread(Thread&);
+void releaseThread(Thread&);
+void enterProgram();             // before its first thread runs
+
+[[noreturn]] void fail(const char* what, uint64_t address);
+
+// ---- modules
+void addModule(MonarchModule*);                         // after `base` has been set
+MonarchModule* findModule(uint64_t address);
+void setModuleDirectory(const std::string&);
+const std::string& moduleDirectory();
+MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
+
+// ---- faults
+// Caused by the code that was running, not sent by somebody.
+inline bool isFault(int signal, const siginfo_t* i) {
+  return i->si_code > 0 && (signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP);
+}
+bool repairMisaligned(int signal, void* context);
+void reportFault(int signal, siginfo_t*, void* context);
+void installFaultHandler();
+
+// ---- setjmp
+extern "C" [[noreturn]] void monarch_setjmp_resume(uint64_t* place);
+
+// System call without errno: returns -error like the kernel.
+inline int64_t hostCall(long nr, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0, uint64_t e = 0, uint64_t f = 0) {
+#ifdef __aarch64__
+  register uint64_t x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;
+  register uint64_t x8 __asm__("x8") = uint64_t(nr);
+  __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
+  return int64_t(x0);
+#else
+  (void)nr, (void)a, (void)b, (void)c, (void)d, (void)e, (void)f;
+  return -38;
+#endif
+}
+
+// ---- bridges to native libraries (bridge/)
+// The program calls them through a small x86 library of the same name, which uses
+// system call numbers from kBridgeCalls on: number of the bridge << 16 | function.
+// `arguments` lies on the stack of the program.
+constexpr uint64_t kBridgeCalls = 0x4d000000;
+using Bridge = uint64_t (*)(uint32_t function, const uint64_t* arguments);
+enum : uint32_t { kVulkanBridge = 1, kSoundBridge, kBridgeCount };
+extern Bridge g_bridges[kBridgeCount];  // null: not part of this build
+// Makes the program's connections to an X server (bridge/x11). Null: they go to the system's.
+extern int (*g_connectToDisplay)();
+// Shared memory of the program by its number, for that server. Null: no such number.
+std::shared_ptr<uint8_t> sharedMemory(int id, size_t& size);
+int64_t sharedMemoryCall(long nr, uint64_t a, uint64_t b, uint64_t c);  // shmget() and its family
+// A device file that only the program sees (bridge/gamepad). Null: there is none.
+struct Device {
+  const char* path;
+  uint64_t number;                                   // what stat() says as st_rdev
+  int (*open)(int flags);                            // a descriptor or -errno
+  bool (*owns)(int fd);                              // whether the descriptor came from open()
+  int64_t (*control)(uint32_t request, void* argument);  // ioctl(): the result or -errno
+};
+extern const Device* g_gamepad;
+// Runs a function of the program on the current thread, on the stack below `stack`.
+uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t* argv);
+
+// ---- programs
+extern void (*g_onExit)(int code);  // called before the program ends the process; null: not wanted
+struct Program {
+  std::string path;       // what /proc/self/exe has to say
+  uint64_t entry = 0;     // of the system loader (or of a static program)
+  uint64_t stack = 0;     // initial rsp
+};
+extern Program g_program;
+// Android has no x86 libraries where a Linux program looks for them. Absolute
+// paths that exist below the directory MONARCH_ROOT are taken from there. Libraries
+// in the subdirectory `bridge` of the module directory replace all of that name.
+// Null: use the path as it is. The result lasts until the next call.
+const char* pathInRoot(const char* path);
+void loadProgram(const std::string& path, int argc, char** argv, char** envp);
+[[noreturn]] void runProgram();
+
+}  // namespace monarch_runtime

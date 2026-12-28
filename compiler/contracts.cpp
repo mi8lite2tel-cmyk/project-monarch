@@ -48,6 +48,7 @@ struct Unit {
   std::set<uint64_t> callers;
   std::map<uint64_t, int> saves, restores; // instruction -> register
   RegSet saved = 0, slotRead = 0;          // registers saved; registers whose saved copy is also read as data
+  bool returns = true;                     // false: every path ends in a call that does not return
 };
 
 class Analysis {
@@ -57,11 +58,22 @@ class Analysis {
   Contracts run();
 
  private:
+  // The callee, when its contract may be used. A call that can return twice
+  // follows the System V convention: only that is restored the second time.
+  const Unit* callee(const Insn& call) const {
+    return call.target() && !opt.specials.setjmpCall(call) ? known(*call.target()) : nullptr;
+  }
   const Unit* known(uint64_t a) const {
     auto it = units.find(a);
     return it != units.end() && it->second.c.proven ? &it->second : nullptr;
   }
   void findAddressTaken();
+  bool neverReturns(const Insn& call) const {
+    auto it = call.target() ? units.find(*call.target()) : units.end();
+    return it != units.end() && !it->second.returns;
+  }
+  bool canReturn(const Function& f) const;
+  void findNoReturn();
   bool forward(Unit& u, bool record, RegSet& preserved);
   bool step(Unit& u, State& s, const Insn& i, bool record);
   void leave(Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok);
@@ -82,7 +94,8 @@ void Analysis::findAddressTaken() {
   auto mark = [&](uint64_t a) { if (units.count(a)) taken.insert(a); };
   for (auto& r : img.relocations) mark(r.addend);
   for (uint64_t a : img.exported) mark(a);
-  for (auto& [a, f] : fns)
+  for (auto& [a, f] : fns) {
+    for (uint64_t t : f.threadStarts) mark(t);
     for (auto& [at, i] : f.insns) {
       if (i.d.meta.category == ZYDIS_CATEGORY_CALL || i.d.meta.category == ZYDIS_CATEGORY_COND_BR) continue;
       for (int k = 0; k < i.d.operand_count_visible; k++) {
@@ -91,8 +104,61 @@ void Analysis::findAddressTaken() {
         if (img.fixed() && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !o.imm.is_relative) mark(o.imm.value.u);
       }
     }
+  }
   if (img.fixed())  // fixed-address program: pointers in data carry no relocation
     for (uint64_t a = img.base(), v; img.read(a, v); a += 8) if (!img.isCode(a)) mark(v);
+}
+
+// ---- functions that never return
+//
+// Compilers put a call of such a function where the stack is not what the code
+// after it expects, because that code is never reached from there.
+
+bool Analysis::canReturn(const Function& f) const {
+  if (!f.error.empty() || opt.specials.replaced.count(f.entry)) return true;
+  std::set<uint64_t> seen;
+  std::vector<uint64_t> work{f.entry};
+  // Whether a jump to `t` leaves the function for code that can return.
+  auto to = [&](uint64_t t) {
+    if (f.insns.count(t)) { work.push_back(t); return false; }
+    auto g = units.find(t);
+    return g == units.end() || g->second.returns;
+  };
+  while (!work.empty()) {
+    uint64_t a = work.back();
+    work.pop_back();
+    for (auto it = f.insns.find(a); it != f.insns.end() && seen.insert(it->first).second; it = f.insns.find(it->second.next())) {
+      auto& i = it->second;
+      auto cat = i.d.meta.category;
+      auto mn = i.d.mnemonic;
+      if (cat == ZYDIS_CATEGORY_RET) return true;
+      if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
+        if (auto t = i.target()) { if (to(*t)) return true; }
+        else {
+          auto sw = f.switches.find(i.addr);
+          if (sw == f.switches.end() || f.openJumps.count(i.addr)) return true;
+          for (uint64_t t : sw->second) if (to(t)) return true;
+        }
+        if (cat == ZYDIS_CATEGORY_UNCOND_BR) break;
+      }
+      if (mn == M(UD2) || mn == M(HLT)) break;
+      if (auto pad = f.pads.find(i.addr); pad != f.pads.end() && pad->second) work.push_back(pad->second);
+      if (mn == M(CALL) && neverReturns(i)) break;
+    }
+  }
+  return false;
+}
+
+void Analysis::findNoReturn() {
+  std::set<uint64_t> work;
+  for (auto& [a, u] : units) work.insert(a);
+  while (!work.empty()) {
+    auto& u = units[*work.begin()];
+    work.erase(work.begin());
+    if (!u.returns || canReturn(*u.f)) continue;
+    u.returns = false;
+    work.insert(u.callers.begin(), u.callers.end());
+  }
 }
 
 // ---- forward: which registers come back unchanged
@@ -139,9 +205,13 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
 
   if (mn == M(CALL)) {
     if (sp.kind == Value::Stack) s.slot.erase(s.slot.begin(), s.slot.lower_bound(sp.n));
-    const Unit* g = i.target() ? known(*i.target()) : nullptr;
+    const Unit* g = callee(i);
     RegSet keep = g ? g->preserved : opt.observeAll ? 0 : kCalleeSaved;
     for (int r = 0; r < 16; r++) if (r != RSP && !(keep & gprBit(r))) s.reg[r] = {};
+    return true;
+  }
+  if (mn == M(SYSCALL)) {
+    for (int r : {0, 1, 11}) s.reg[r] = {};
     return true;
   }
   if (mn == M(PUSH)) {
@@ -151,6 +221,12 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
     sp.n -= 8;
     int r = reg64(i.op[0]);
     if (r >= 0 && r != RSP) save(sp.n, r); else overwrite(sp.n, 8);
+    return true;
+  }
+  if (mn == M(PUSHFQ) || mn == M(POPFQ)) {
+    if (sp.kind != Value::Stack) return true;
+    if (mn == M(PUSHFQ)) overwrite(sp.n -= 8, 8);
+    else { readAsData(sp.n, 8); sp.n += 8; }
     return true;
   }
   if (mn == M(POP)) {
@@ -209,7 +285,7 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
 void Analysis::leave(Unit& u, const State& s, std::optional<uint64_t> tail, RegSet& preserved, bool& ok) {
   if (s.reg[RSP] != Value{Value::Stack, 0}) {
     ok = false;
-    if (tail && s.reg[RSP].kind == Value::Stack && *tail != u.f->entry) toInline.insert(*tail);
+    if (tail && *tail != u.f->entry) toInline.insert(*tail);
     return;
   }
   if (!s.returnAddress) { ok = false; return; }
@@ -262,13 +338,21 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
           if (auto sw = f.switches.find(i.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
           // An indirect jump that leaves the function is a tail call. With a
           // recognised switch that path is never taken.
-          else { leave(u, s, {}, preserved, ok); preserved &= opt.observeAll ? 0 : kCalleeSaved; }
+          bool leaves = !f.switches.count(i.addr) || (f.openJumps.count(i.addr) && s.reg[RSP] == Value{Value::Stack, 0});
+          if (leaves) { leave(u, s, {}, preserved, ok); preserved &= opt.observeAll ? 0 : kCalleeSaved; }
         }
         if (cat == ZYDIS_CATEGORY_COND_BR && f.insns.count(i.next()) && !final) join(i.next(), s);
         return;
       }
       if (mn == M(UD2) || mn == M(HLT) || mn == M(INT3)) return;
       if (!step(u, s, i, final && record)) { ok = false; return; }
+      if (auto pad = f.pads.find(i.addr); pad != f.pads.end() && pad->second && !final) {
+        // The unwinder brings the callee-saved registers back, whatever the callee did.
+        State e = s;
+        for (int r = 0; r < 16; r++) if (r != RSP && !(kCalleeSaved & gprBit(r))) e.reg[r] = {};
+        join(pad->second, e);
+      }
+      if (mn == M(CALL) && neverReturns(i)) return;
       it = f.insns.find(i.next());
     }
   };
@@ -285,7 +369,7 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
   for (auto& [a, s] : in) block(a);
   RegSet touched = 0;
   for (auto& [a, i] : f.insns) {
-    if (i.d.mnemonic == M(CALL)) { const Unit* g = i.target() ? known(*i.target()) : nullptr; touched |= g ? ~g->preserved : ~kCalleeSaved; }
+    if (i.d.mnemonic == M(CALL)) { const Unit* g = callee(i); touched |= g ? ~g->preserved : ~kCalleeSaved; }
     else touched |= effectOf(i).def;
   }
   preserved &= ~(touched & 0xffff0000u);  // vector registers are never saved, only left alone
@@ -299,12 +383,11 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
   Function& f = *u.f;
   struct Live { RegSet strong = 0, weak = 0; bool operator==(const Live&) const = default; };
   RegSet out = u.demand & ~u.preserved;
-  RegSet elide = u.saved & ~u.slotRead;
+  RegSet elide = u.c.proven ? u.saved & ~u.slotRead : 0;
   std::map<uint64_t, Live> at;
 
   auto merge = [](Live& a, const Live& b) { a.strong |= b.strong; a.weak |= b.weak; };
-  auto callTo = [&](std::optional<uint64_t> t, Live after, bool tail) {
-    const Unit* g = t ? known(*t) : nullptr;
+  auto callTo = [&](const Unit* g, Live after, bool tail) {
     if (!g && opt.observeAll) return Live{~0u, 0};
     if (!g) {
       after.strong = (after.strong & kCalleeSaved) | gprBit(RSP);
@@ -312,8 +395,8 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
       return after;
     }
     RegSet want = tail ? out : after.strong | (after.weak & kReturnRegs);
-    auto& callee = units[*t];
-    if (want & ~callee.demand) { callee.demand |= want; changed.insert(*t); }
+    auto& to = units[g->f->entry];
+    if (want & ~to.demand) { to.demand |= want; changed.insert(g->f->entry); }
     // An argument that nobody set is not an argument: variadic functions store
     // all of them. So these uses do not oblige an earlier callee to return them.
     after.strong = (after.strong & g->preserved) | (g->inStrong & ~kArgumentRegs);
@@ -346,12 +429,12 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
           ends = true;
           auto to = [&](uint64_t t) {
             if (f.insns.count(t)) merge(live, at[t]);
-            else merge(live, callTo(t, Live{out, 0}, true));
+            else merge(live, callTo(known(t), Live{out, 0}, true));
           };
           if (auto t = last.target()) to(*t);
           else {
             if (auto sw = f.switches.find(last.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
-            else merge(live, callTo({}, Live{out, 0}, true));
+            if (!f.switches.count(last.addr) || f.openJumps.count(last.addr)) merge(live, callTo(nullptr, Live{out, 0}, true));
             auto e = effectOf(last);
             live.strong |= e.strong;
           }
@@ -363,7 +446,11 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
           const Insn& i = *body[k];
           auto e = effectOf(i);
           if (i.d.mnemonic == M(CALL)) {
-            live = callTo(i.target(), live, false);
+            live = callTo(callee(i), live, false);
+            if (auto pad = f.pads.find(i.addr); pad != f.pads.end() && pad->second) {
+              Live e = at[pad->second];
+              merge(live, {e.strong & kCalleeSaved, e.weak & kCalleeSaved});
+            }
             live.strong |= e.strong | gprBit(RSP);
             continue;
           }
@@ -406,10 +493,11 @@ Contracts Analysis::run() {
   for (auto& [a, f] : fns) {
     auto& u = units[a];
     u.f = &f;
-    u.c.proven = !unsupported.count(a) && f.error.empty();
+    u.c.proven = !unsupported.count(a) && f.error.empty() && !opt.specials.replaced.count(a);
   }
   for (auto& [a, f] : fns) link(a);
   findAddressTaken();
+  findNoReturn();
 
   std::set<uint64_t> work;
   for (auto& [a, u] : units) if (u.c.proven) work.insert(a);
@@ -456,11 +544,33 @@ Contracts Analysis::run() {
     if (u.c.proven && !forward(u, true, now)) throw std::logic_error("contract analysis is not stable");
   }
 
+  // Split-off parts look like broken functions of their own. Once they belong to
+  // the functions that jump to them, nobody else needs them.
+  std::set<uint64_t> alive;
+  auto visit = [&](uint64_t a) { if (units.count(a) && alive.insert(a).second) work.insert(a); };
+  for (auto& [a, u] : units) if (u.c.proven || taken.count(a)) visit(a);
+  while (!work.empty()) {
+    uint64_t a = *work.begin();
+    work.erase(work.begin());
+    for (uint64_t t : units[a].f->callees) visit(t);
+  }
+  for (auto& [a, u] : units) { u.callers.clear(); u.c.called = false; }
+  for (uint64_t a : alive) link(a);
+
   RegSet outside = opt.observeAll ? ~0u : kReturnRegs | kCalleeSaved;
   for (auto& [a, u] : units) if (taken.count(a)) { u.c.addressTaken = true; u.demand = outside; }
+  // A function without a contract still shows what it reads after its calls,
+  // unless not even its code could be followed.
+  for (uint64_t a : alive) {
+    auto& u = units[a];
+    if (u.c.proven) continue;
+    u.preserved = 0;
+    u.demand = outside;
+    if (!u.f->error.empty()) for (uint64_t t : u.f->callees) if (known(t)) units[t].demand = ~0u;
+  }
   std::deque<uint64_t> queue;
   std::set<uint64_t> queued;
-  auto push = [&](uint64_t a) { if (units[a].c.proven && queued.insert(a).second) queue.push_back(a); };
+  auto push = [&](uint64_t a) { if (alive.count(a) && units[a].f->error.empty() && queued.insert(a).second) queue.push_back(a); };
   for (auto it = units.rbegin(); it != units.rend(); ++it) push(it->first);
   while (!queue.empty()) {
     uint64_t a = queue.front();
@@ -473,12 +583,12 @@ Contracts Analysis::run() {
     for (uint64_t c : callees) push(c);
   }
   Contracts out;
+  out.specials = opt.specials;
   for (auto& [a, u] : units) {
     auto& ins = u.f->insns;
     const Insn* first = ins.empty() ? nullptr : &ins.begin()->second;
     if (first && first->d.mnemonic == M(ENDBR64) && ins.size() == 2) first = &std::next(ins.begin())->second;
-    if (first && first->d.mnemonic == M(JMP) && first->op[0].type == ZYDIS_OPERAND_TYPE_MEMORY && first->op[0].mem.base == ZYDIS_REGISTER_RIP)
-      u.c.importSlot = first->next() + first->op[0].mem.disp.value;
+    if (first && first->d.mnemonic == M(JMP)) u.c.importSlot = first->slot();
     if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
   }
   // A return address is only written for functions that look at it, directly or
@@ -492,8 +602,12 @@ Contracts Analysis::run() {
         if (cat != ZYDIS_CATEGORY_UNCOND_BR && cat != ZYDIS_CATEGORY_COND_BR) continue;
         auto t = i.target();
         if (t && u.f->insns.count(*t)) continue;
+        uint64_t slot = t ? 0 : i.slot();
+        if (auto own = opt.ownSlots.find(slot); slot && own != opt.ownSlots.end()) t = own->second;
         const Unit* g = t ? known(*t) : nullptr;
-        if (g ? !g->c.usesReturnAddress : !out.returnAddressMatters || u.f->switches.count(at)) continue;
+        if (auto import = opt.usesReturnAddress.find(slot); slot && import != opt.usesReturnAddress.end()) {
+          if (!import->second) continue;
+        } else if (g ? !g->c.usesReturnAddress : !out.returnAddressMatters || (u.f->switches.count(at) && !u.f->openJumps.count(at))) continue;
         u.c.usesReturnAddress = again = true;
         if (u.c.addressTaken) out.returnAddressMatters = true;
         break;
@@ -518,6 +632,15 @@ RegEffect effectOf(const Insn& i) {
   bool constant = same && (mn == M(XOR) || mn == M(PXOR) || mn == M(XORPS) || mn == M(XORPD) || mn == M(PCMPEQB) || mn == M(PCMPEQW) || mn == M(PCMPEQD) || mn == M(SBB));
   bool keeps = cat == ZYDIS_CATEGORY_CMOV || mn == M(BSF) || mn == M(BSR) || mn == M(CMPXCHG);
   bool upper = false;  // writes only part of the vector register
+  if (mn == M(SYSCALL)) {
+    e.strong = i.startsThread ? 0xffff : gprBit(0) | gprBit(RSP);
+    e.weak = gprBit(7) | gprBit(6) | gprBit(2) | gprBit(10) | gprBit(8) | gprBit(9);
+    e.def = gprBit(0) | gprBit(1) | gprBit(11);
+    return e;
+  }
+  if (mn == M(RDSSPD) || mn == M(RDSSPQ)) return e;
+  if (mn == M(FXSAVE) || mn == M(FXSAVE64)) e.strong |= 0xffff0000u;
+  if (mn == M(FXRSTOR) || mn == M(FXRSTOR64)) e.def |= 0xffff0000u;
   switch (mn) {
     case M(CVTSI2SS): case M(CVTSI2SD): case M(CVTSS2SD): case M(CVTSD2SS): case M(SQRTSS): case M(SQRTSD): case M(MOVLPS): case M(MOVLPD):
     case M(MOVHPS): case M(MOVHPD): case M(MOVHLPS): case M(MOVLHPS): case M(PINSRW):

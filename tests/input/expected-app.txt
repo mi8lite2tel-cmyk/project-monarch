@@ -1,0 +1,56 @@
+told by signal 12
+relative mode: on
+a down
+a up
+b down
+b up
+x down
+x up
+y down
+y up
+leftshoulder down
+leftshoulder up
+rightshoulder down
+rightshoulder up
+lefttrigger 0
+lefttrigger 32767
+lefttrigger 0
+back down
+back up
+start down
+start up
+leftstick down
+leftstick up
+rightstick down
+rightstick up
+dpup down
+dpup up
+dpdown down
+dpdown up
+dpleft down
+dpleft up
+dpright down
+dpright up
+leftx 0
+leftx 32767
+leftx 0
+lefty 0
+lefty 32767
+lefty 0
+rightx 0
+rightx 32767
+rightx 0
+righty 0
+righty 32767
+righty 0
+dpright down
+dpright up
+dpdown down
+dpdown up
+lefttrigger 32767
+lefttrigger 0
+righttrigger 0
+righttrigger 32767
+righttrigger 0
+crashed with signal 11, sum 125250
+the mouse went 100 40

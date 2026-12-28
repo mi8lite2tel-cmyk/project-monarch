@@ -3,7 +3,9 @@
 // at speed: every rounding mode and precision setting gives the same bits as an
 // x86 processor. Not modelled: exception flags, stack faults, C1 after rounding.
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <utility>
 
 #include "guest_state.h"
 
@@ -260,14 +262,20 @@ uint32_t compare(Raw a, Raw b) {
 }
 
 // Partial remainder: exact, and large quotients take several rounds, as on x86.
-void remainder(GuestState* s) {
+// fprem1 (`nearest`) rounds the quotient to the nearest number, fprem cuts it.
+void remainder(GuestState* s, bool nearest) {
   Raw a = st(s, 0), b = st(s, 1);
   Number x = unpack(a), y = unpack(b);
   conditions(s, 0);
   if (x.nan() || y.nan()) return setSt(s, 0, propagate(a, b));
   if (x.kind == Number::Infinite || y.zero()) return setSt(s, 0, kInvalid);
   if (x.zero()) return;
-  if (y.kind == Number::Infinite || x.exponent < y.exponent) return setSt(s, 0, pack(x.sign, x.exponent, u128(x.mantissa) << 64, kExact));
+  if (y.kind == Number::Infinite || x.exponent < y.exponent - nearest) return setSt(s, 0, pack(x.sign, x.exponent, u128(x.mantissa) << 64, kExact));
+  if (x.exponent < y.exponent) {  // at least a quarter of y: only its own half matters
+    if (x.mantissa <= y.mantissa) return;
+    setSt(s, 0, pack(!x.sign, x.exponent + 64, (u128(y.mantissa) << 1) - x.mantissa, kExact));
+    return conditions(s, C1);
+  }
   int d = x.exponent - y.exponent, skip = 0;
   if (d >= 64) { int n = 32 + d % 32; skip = d - n; d = n; }
   u128 r = x.mantissa;
@@ -278,8 +286,74 @@ void remainder(GuestState* s) {
     if (!i) break;
     r <<= 1;
   }
+  if (nearest && !skip && (2 * r > y.mantissa || (2 * r == y.mantissa && (q & 1)))) { r = y.mantissa - r; x.sign ^= 1; q++; }
   setSt(s, 0, pack(x.sign, y.exponent + skip + 64, r, kExact));
   conditions(s, skip ? C2 : (q & 4 ? C0 : 0) | (q & 2 ? C3 : 0) | (q & 1 ? C1 : 0));
+}
+
+// ---- logarithms and angles
+// Computed in the 113-bit format that ARM64 systems use for `long double`, then
+// rounded once: a processor may differ in the last of its 64 bits.
+
+using Wide = long double;
+
+Wide widen(Raw a) {
+  if (unpack(a).kind == Number::Invalid) a = kInvalid;
+  u128 bits = u128(a.se) << 112 | u128(a.mantissa << 1 >> 1) << 49;
+  Wide w;
+  static_assert(sizeof w == sizeof bits);
+  memcpy(&w, &bits, sizeof w);
+  return w;
+}
+
+Raw narrow(Wide w) {
+  if (std::isnan(w)) return kInvalid;
+  u128 bits;
+  memcpy(&bits, &w, sizeof bits);
+  bool sign = bits >> 127;
+  int e = int(bits >> 112) & 0x7fff;
+  if (e == 0x7fff) return infinity(sign);
+  u128 f = bits << 16 >> 16;
+  return pack(sign, (e ? e : 1) - 16383, (f | u128(e != 0) << 112) << 15, kExact);
+}
+
+void transcendental(GuestState* s, uint32_t op, Raw a, Raw other) {
+  constexpr Wide kLn2 = 0.693147180559945309417232121458176568L;
+  bool two = op == X87_Y_LOG2_X || op == X87_Y_LOG2_X1 || op == X87_ARCTANGENT;
+  Raw wrong = two && unpack(other).nan() ? propagate(a, other) : propagate(a, a);
+  bool nan = unpack(a).nan() || (two && unpack(other).nan());
+  Wide x = widen(a), y = widen(other);
+  auto pick = [&](Wide v) { return nan ? wrong : narrow(v); };
+  switch (op) {
+    case X87_Y_LOG2_X: pop(s, 1); return setSt(s, 0, pick(y * log2l(x)));
+    case X87_Y_LOG2_X1: pop(s, 1); return setSt(s, 0, pick(y * (log1pl(x) / kLn2)));
+    case X87_ARCTANGENT: pop(s, 1); return setSt(s, 0, pick(atan2l(y, x)));
+    case X87_EXP2_M1: return setSt(s, 0, pick(expm1l(x * kLn2)));
+  }
+  conditions(s, 0);
+  if (unpack(a).kind == Number::Finite && unpack(a).exponent >= 63) return conditions(s, C2);  // too large: the program has to reduce it
+  setSt(s, 0, pick(op == X87_COSINE ? cosl(x) : op == X87_TANGENT ? tanl(x) : sinl(x)));
+  if (op == X87_SINE_COSINE) push(s, pick(cosl(x)));
+  if (op == X87_TANGENT) push(s, std::isfinite(x) ? Raw{u64(1) << 63, 16383} : pick(x - x));
+}
+
+// st(0) * 2^st(1), with st(1) cut to an integer.
+Raw scale(Raw a, Raw by, Control c) {
+  Number x = unpack(a), y = unpack(by);
+  if (x.nan() || y.nan()) return propagate(a, by);
+  if (y.kind == Number::Infinite) return y.sign ? (x.kind == Number::Infinite ? kInvalid : zero(x.sign)) : x.zero() ? kInvalid : infinity(x.sign);
+  if (x.kind == Number::Infinite || x.zero() || y.zero()) return a;
+  int n = y.exponent < 20 ? int(toInteger(by, 32, ZERO)) : y.sign ? -(1 << 20) : 1 << 20;
+  return pack(x.sign, x.exponent + n, u128(x.mantissa) << 64, {c.rounding, 64});
+}
+
+void extract(GuestState* s, Raw a) {
+  Number x = unpack(a);
+  if (x.nan()) { setSt(s, 0, propagate(a, a)); return push(s, propagate(a, a)); }
+  if (x.kind == Number::Infinite) { setSt(s, 0, infinity(false)); return push(s, a); }
+  if (x.zero()) { setSt(s, 0, infinity(true)); return push(s, a); }
+  setSt(s, 0, fromInteger(x.exponent));
+  push(s, {x.mantissa, uint16_t(x.sign << 15 | 16383)});
 }
 
 }  // namespace
@@ -345,7 +419,16 @@ void monarch_x87_register(GuestState* s, uint32_t op, uint32_t i) {
     case X87_ABS: a.se &= 0x7fff; setSt(s, 0, a); break;
     case X87_SQRT: setSt(s, 0, squareRoot(a, control(s))); break;
     case X87_ROUND: setSt(s, 0, roundToInteger(a, control(s).rounding)); break;
-    case X87_REMAINDER: remainder(s); break;
+    case X87_REMAINDER: remainder(s, false); break;
+    case X87_REMAINDER_NEAREST: remainder(s, true); break;
+    // The nearest values; x86 rounds these by the current mode.
+    case X87_PI: push(s, {0xc90fdaa22168c235, 16384}); break;
+    case X87_LOG2_10: push(s, {0xd49a784bcd1b8afe, 16384}); break;
+    case X87_LOG2_E: push(s, {0xb8aa3b295c17f0bc, 16383}); break;
+    case X87_LOG10_2: push(s, {0x9a209a84fbcff799, 16381}); break;
+    case X87_LN_2: push(s, {0xb17217f7d1cf79ac, 16382}); break;
+    case X87_SCALE: setSt(s, 0, scale(a, other, control(s))); break;
+    case X87_EXTRACT: extract(s, a); break;
     case X87_RESET: s->x87_control = s->x87_status = s->x87_top = 0; break;
     case X87_EXAMINE: {
       Number n = unpack(a);
@@ -353,16 +436,52 @@ void monarch_x87_register(GuestState* s, uint32_t op, uint32_t i) {
       conditions(s, c | (a.se >> 15 ? C1 : 0));
       break;
     }
-    case X87_TEST: conditions(s, 0); {
+    case X87_TEST: {
       uint32_t f = compare(a, zero(false));
       conditions(s, (f & FLAG_CF ? C0 : 0) | (f & FLAG_PF ? C2 : 0) | (f & FLAG_ZF ? C3 : 0));
       break;
     }
+    default: transcendental(s, op, a, other); break;
   }
 }
 
 uint32_t monarch_x87_status(GuestState* s) { return s->x87_status | uint32_t(s->x87_top) << 11; }
 uint32_t monarch_x87_control(GuestState* s) { return controlWord(s); }
 void monarch_x87_set_control(GuestState* s, uint32_t w) { s->x87_control = uint16_t(w | 0x40) ^ X87_CONTROL_RESET; }
+
+namespace {
+void setStatus(GuestState* s, uint32_t w) { s->x87_status = uint16_t(w & ~0x3800u); s->x87_top = w >> 11 & 7; }
+}
+
+// fnstenv and fldenv. Which registers are in use is not tracked: they are
+// reported as empty, and what the program says about it is ignored.
+void monarch_x87_environment(GuestState* s, u64 at, uint32_t restore) {
+  if (restore) {
+    monarch_x87_set_control(s, get<uint16_t>(at));
+    return setStatus(s, get<uint16_t>(at + 4));
+  }
+  uint32_t v[7] = {0xffff0000u | controlWord(s), 0xffff0000u | monarch_x87_status(s), 0xffffffffu, 0, 0, 0, 0xffff0000u};
+  memcpy(reinterpret_cast<void*>(at), v, sizeof v);
+  monarch_x87_set_control(s, controlWord(s) | 0x3fu);
+}
+
+// fxsave and fxrstor.
+void monarch_x87_registers(GuestState* s, u64 at, uint32_t restore) {
+  if (restore) {
+    monarch_x87_set_control(s, get<uint16_t>(at));
+    setStatus(s, get<uint16_t>(at + 2));
+    monarch_set_mxcsr(s, get<uint32_t>(at + 24));
+    for (int i = 0; i < 8; i++) setSt(s, i, {get<u64>(at + 32 + 16 * i), get<uint16_t>(at + 40 + 16 * i)});
+    memcpy(s->xmm, reinterpret_cast<void*>(at + 160), sizeof s->xmm);
+    return;
+  }
+  memset(reinterpret_cast<void*>(at), 0, 160);
+  put(at, controlWord(s));
+  put(at + 2, uint16_t(monarch_x87_status(s)));
+  put(at + 24, uint32_t(s->mxcsr ^ MXCSR_RESET));
+  put(at + 28, uint32_t(0xffff));
+  for (int i = 0; i < 8; i++) { Raw r = st(s, i); put(at + 32 + 16 * i, r.mantissa); put(at + 40 + 16 * i, r.se); }
+  memcpy(reinterpret_cast<void*>(at + 160), s->xmm, sizeof s->xmm);
+}
 
 }  // extern "C"

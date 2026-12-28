@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 
 #include "../../runtime/guest_state.h"
+extern "C" MonarchModule monarch_module;
 
 #define T(name, flags, kind, text) extern "C" void name();
 #ifdef __x86_64__
@@ -97,7 +98,7 @@ static void run(const Case& c) {
   uint64_t back = 0x1234;
   G.gpr[G_RSP] -= 8;
   memcpy((void*)G.gpr[G_RSP], &back, 8);
-  monarch_dispatch(&G, monarch_image() + offsets[&c - cases]);
+  monarch_dispatch(&G, monarch_module.base + offsets[&c - cases]);
 }
 #endif
 
@@ -108,7 +109,7 @@ int main(int argc, char** argv) {
   int rounds = argc > 1 ? atoi(argv[1]) : 2000;
   int only = argc > 2 ? atoi(argv[2]) : -1;  // print every round of one case
 #ifndef __x86_64__
-  monarch_init(nullptr, 0);
+  monarch_init(&monarch_module, nullptr, 0);
   FILE* f = fopen(argc > 3 ? argv[3] : "offsets.txt", "r");
   if (!f) { perror("offsets"); return 1; }
   char name[64]; unsigned long long off;
@@ -125,7 +126,9 @@ int main(int argc, char** argv) {
     seed = 0x9e3779b97f4a7c15ull ^ (uint64_t(id) * 0x1000193);
     hash = 0xcbf29ce484222325ull;
     for (int r = 0; r < rounds; r++) {
+      auto cache = G.dispatch_cache;
       memset(&G, 0, sizeof G);
+      G.dispatch_cache = cache;  // belongs to the runtime
       for (auto& g : G.gpr) g = interesting();
       G.flags = uint32_t(rnd()) & (FLAG_CF | FLAG_PF | FLAG_AF | FLAG_ZF | FLAG_SF | FLAG_OF);
       auto fill = [&](void* p, size_t n) {

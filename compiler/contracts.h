@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "cfg.h"
+#include "special.h"
 
 namespace monarch {
 
@@ -28,6 +29,7 @@ struct Contract {
   RegSet in = 0;                // registers it receives
   RegSet out = 0;               // registers it returns
   RegSet writes = 0;            // registers whose value may differ after the call
+  bool offered = false;         // other files may call it with this contract
   uint64_t importSlot = 0;      // the function is only `jmp [slot]`
   std::set<uint64_t> elided;    // saves and restores of registers it never uses otherwise
 };
@@ -36,12 +38,19 @@ struct RegEffect { RegSet strong = 0, weak = 0, def = 0; };
 RegEffect effectOf(const Insn&);
 
 struct ContractOptions {
+  Specials specials;
   bool observeAll = false;  // unknown callers look at every register (instruction tests)
+  std::map<uint64_t, bool> usesReturnAddress;  // slots of imported functions, where this is known
+  std::map<uint64_t, uint64_t> ownSlots;       // slots that normally hold an exported function of this file
 };
 
 struct Contracts {
   std::map<uint64_t, Contract> functions;
+  Specials specials;
   bool returnAddressMatters = false;  // some function with unknown callers looks at its return address
+  // What the function behind a slot is expected to look like. The runtime
+  // checks it before the first call, see monarch_import.
+  std::map<uint64_t, Contract> slots;
   const Contract* proven(uint64_t a) const {
     auto it = functions.find(a);
     return it != functions.end() && it->second.proven ? &it->second : nullptr;

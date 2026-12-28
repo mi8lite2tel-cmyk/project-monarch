@@ -1,0 +1,39 @@
+#!/bin/sh
+# Puts one recompiled game into an Android app.
+# Usage: ANDROID_NDK=<folder> KEYSTORE=<file> build.sh <game folder> <app.apk>
+# The game folder holds:
+#   start     what to run (see startGame in main.cpp)
+#   root/     the x86-64 program and its libraries, where a Linux system has them
+#   modules/  what tools/recompile.py made of them
+# and whatever else the game needs. The keystore, password "android", is made if
+# it does not exist. Android only updates an app that is signed with the same one.
+# Needs aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd); root=$here/..
+game=$(realpath "$1"); apk=$(realpath "$2"); keys=$(realpath "${KEYSTORE:?}")
+cxx=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android30-clang++)
+work=$(mktemp -d); trap 'rm -r "$work"' EXIT
+
+mkdir -p "$work/apk/lib/arm64-v8a" "$work/apk/assets/game" "$work/res/mipmap"
+set -- "$here"/*.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/server.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
+xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}
+if [ -e "$xml" ]; then
+  "$root/bridge/vulkan/generate.py" "$xml" "$work"
+  mkdir "$work/include"; ln -s "${VULKAN_INCLUDE:-/usr/include}"/vulkan "${VULKAN_INCLUDE:-/usr/include}"/vk_video "$work/include"
+  set -- "$@" "$root/bridge/vulkan/host.cpp" -I"$work" -I"$work/include"
+fi
+# -z global: the recompiled files find the runtime although nothing in them names this library.
+"$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror "$@" -o "$work/apk/lib/arm64-v8a/libmonarch.so" \
+  -static-libstdc++ -Wl,-z,global -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl
+
+(cd "$game" && find . -type f ! -name '*.contracts' ! -name '*.log' ! -name '*.misaligned' | sed 's|^\./||' | sort) > "$work/names"
+(cd "$game" && xargs -d '\n' cp -L --parents -t "$work/apk/assets/game" < "$work/names")
+(cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names") > "$work/apk/assets/game/files"
+
+cp "$root/assets/icon.png" "$work/res/mipmap/icon.png"
+aapt package -f -M "$here/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
+(cd "$work/apk" && zip -qr ../app.zip lib assets)
+rm -f "$apk"; zipalign -p 4 "$work/app.zip" "$apk"
+[ -e "$keys" ] || keytool -genkeypair -keystore "$keys" -storepass android -alias monarch -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Project Monarch"
+apksigner sign --ks "$keys" --ks-pass pass:android --min-sdk-version 30 "$apk"
+echo "$(basename "$apk"): $(du -m "$apk" | cut -f1) MB, $(wc -l < "$work/names") files of the game"

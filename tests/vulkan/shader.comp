@@ -1,0 +1,10 @@
+// Fills the texture the triangle uses.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D picture;
+layout(push_constant) uniform Push { uint squares; };
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy, square = p * squares / 64;
+  bool dark = ((square.x ^ square.y) & 1) == 1;
+  imageStore(picture, ivec2(p), dark ? vec4(0.1, 0.2, 0.6, 1) : vec4(1, 0.8, 0.3, 1));
+}

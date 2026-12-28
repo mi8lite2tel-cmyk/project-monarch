@@ -1,68 +1,203 @@
-// Minimal runtime: address lookup, imports and traps. Enough to call functions
-// of a recompiled library; system calls, threads and signals are not here yet.
+// Core of the runtime: finds the ARM code for an x86 address, repairs misaligned
+// accesses and reports faults. System calls are in syscalls.cpp, exceptions in
+// unwind.cpp, the start of a whole program in program.cpp.
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <vector>
 
-#include <sys/mman.h>
+#include "file_hash.h"
+#include "internal.h"
 
-#if defined(__aarch64__) && defined(__linux__)
-#include <elf.h>
-#include <signal.h>
-#include <ucontext.h>
-#endif
-
-#include "guest_state.h"
+using namespace monarch_runtime;
 
 namespace {
 
-struct ImportSlot { const char* name; GuestFunction fn; };
+struct Loaded {
+  MonarchModule* module;
+  std::vector<int32_t> table;  // one cell per 16 bytes of image: distance from the module to the function, 0: none
 
-std::vector<ImportSlot> g_imports;           // guest code sees &g_imports[i] as the function address
-std::atomic<uint64_t> g_unaligned{0};        // accesses repaired by the signal handler
-std::vector<int32_t> g_table;                // one cell per 16 bytes of image: function index, or -1
+  bool contains(uint64_t a) const { return a - module->base < module->image_size; }
+  int32_t distance(const MonarchFunction& f) const { return int32_t(reinterpret_cast<const char*>(&f.entry) + f.entry - reinterpret_cast<const char*>(module)); }
+  GuestFunction at(int32_t distance) const { return reinterpret_cast<GuestFunction>(reinterpret_cast<char*>(module) + distance); }
+  GuestFunction find(uint64_t offset) const {
+    if (offset % 16 == 0) return table[offset / 16] ? at(table[offset / 16]) : nullptr;
+    auto *first = module->functions, *last = first + module->function_count;
+    auto* f = std::lower_bound(first, last, offset, [](const MonarchFunction& f, uint64_t o) { return f.offset < o; });
+    return f != last && f->offset == offset ? at(distance(*f)) : nullptr;
+  }
+};
+
+std::shared_mutex g_lock;
+std::vector<Loaded*> g_modules;  // sorted by address, never removed
+
+struct ImportSlot { const char* name; GuestFunction fn; };
+std::vector<ImportSlot> g_imports;     // modules without a system loader see &g_imports[i] as the function address
+std::atomic<uint64_t> g_unaligned{0};  // accesses repaired by the signal handler
 constexpr uint64_t kReturnToHost = 0x4d4f4e4152434800;
 
-uint64_t imageBase() { return __monarch_image_base ? __monarch_image_base : reinterpret_cast<uint64_t>(__monarch_image); }
-
-GuestFunction findUnaligned(uint64_t offset) {
-  uint64_t lo = 0, hi = __monarch_function_count;
-  while (lo < hi) {
-    uint64_t mid = (lo + hi) / 2;
-    if (__monarch_functions[mid].offset < offset) lo = mid + 1; else hi = mid;
-  }
-  return lo < __monarch_function_count && __monarch_functions[lo].offset == offset ? __monarch_functions[lo].fn : nullptr;
+const Loaded* lookup(uint64_t a) {
+  auto it = std::upper_bound(g_modules.begin(), g_modules.end(), a, [](uint64_t a, const Loaded* l) { return a < l->module->base; });
+  return it != g_modules.begin() && (*--it)->contains(a) ? *it : nullptr;
 }
 
-[[noreturn]] void fail(const char* what, uint64_t a) {
-  uint64_t off = a - imageBase();
-  if (off < __monarch_image_size) fprintf(stderr, "monarch: %s at image+0x%llx\n", what, (unsigned long long)off);
-  else fprintf(stderr, "monarch: %s at 0x%llx\n", what, (unsigned long long)a);
+// Remembers recent targets of indirect calls, one table per thread. Modules are
+// never unloaded, so an entry stays true.
+struct DispatchCache {
+  static constexpr size_t kLines = 1024;
+  struct { uint64_t target; GuestFunction fn; } line[kLines];
+};
+
+__attribute__((noinline)) void dispatchSlowly(GuestState* s, uint64_t target) {
+  GuestFunction fn = nullptr;
+  {
+    std::shared_lock lock(g_lock);
+    if (const Loaded* l = lookup(target)) {
+      fn = l->find(target - l->module->base);
+      if (!fn) fail("jump to unknown code", target);
+    }
+  }
+  if (fn) {
+    if (!s->dispatch_cache) s->dispatch_cache = reinterpret_cast<uint64_t>(calloc(1, sizeof(DispatchCache)));
+    if (auto* cache = reinterpret_cast<DispatchCache*>(s->dispatch_cache)) {
+      // A signal handler may use the cache in the middle of this.
+      auto& line = cache->line[target / 16 % DispatchCache::kLines];
+      line.target = 0;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      line.fn = fn;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      line.target = target;
+    }
+    return fn(s);
+  }
+  uint64_t slot = target - reinterpret_cast<uint64_t>(g_imports.data());
+  if (slot >= g_imports.size() * sizeof(ImportSlot) || slot % sizeof(ImportSlot)) fail("jump outside the program", target);
+  auto& im = g_imports[slot / sizeof(ImportSlot)];
+  if (!im.fn) { fprintf(stderr, "monarch: import %s has no native version\n", im.name); abort(); }
+  im.fn(s);
+  // A native function returns like x86 `ret`: it takes the return address off the guest stack.
+  memcpy(&s->rip, reinterpret_cast<void*>(s->gpr[G_RSP]), 8);
+  s->gpr[G_RSP] += 8;
+}
+
+// LDAPR and STLR fault on addresses that x86 accepts (docs 6.4).
+constexpr size_t kSites = 8192;
+struct { std::atomic<uint64_t> pc, count; std::atomic<uint32_t> op; } g_sites[kSites];  // ARM instructions that were repaired
+
+void onFault(int sig, siginfo_t* info, void* context) {
+  if (repairMisaligned(sig, context)) return;
+  reportFault(sig, info, context);
+  signal(sig, SIG_DFL);
+  if (!isFault(sig, info)) raise(sig);  // a fault happens again by itself
+}
+
+// Android stops an app that makes a system call outside its list. The program
+// gets the answer of a kernel that does not have the call.
+void onForbiddenCall(int sig, siginfo_t* info, void* context) {
+  constexpr int kSeccomp = 1;  // SYS_SECCOMP
+  if (info->si_code != kSeccomp) { signal(sig, SIG_DFL); raise(sig); return; }
+#ifdef __aarch64__
+  static_cast<ucontext_t*>(context)->uc_mcontext.regs[0] = uint64_t(-ENOSYS);
+#else
+  (void)context;
+#endif
+}
+
+}  // namespace
+
+namespace monarch_runtime {
+
+void fail(const char* what, uint64_t a) {
+  const Loaded* l = lookup(a);
+  if (l) {
+    Dl_info info{};
+    dladdr(l->module, &info);
+    fprintf(stderr, "monarch: %s at image+0x%llx of %s\n", what, (unsigned long long)(a - l->module->base), info.dli_fname ? info.dli_fname : "the program");
+  } else {
+    fprintf(stderr, "monarch: %s at 0x%llx\n", what, (unsigned long long)a);
+  }
   abort();
 }
 
-#if defined(__aarch64__) && defined(__linux__)
-constexpr size_t kSites = 8192;
-std::atomic<uint64_t> g_sites[kSites];       // distinct ARM instructions that were repaired
-extern "C" __attribute__((visibility("hidden"))) const Elf64_Ehdr __ehdr_start;
+void addModule(MonarchModule* m) {
+  auto* l = new Loaded{m, std::vector<int32_t>(m->image_size / 16 + 1)};
+  for (uint64_t i = 0; i < m->function_count; i++)
+    if (auto& f = m->functions[i]; f.offset % 16 == 0) l->table[f.offset / 16] = l->distance(f);
+  std::unique_lock lock(g_lock);
+  auto it = std::lower_bound(g_modules.begin(), g_modules.end(), l, [](auto* a, auto* b) { return a->module->base < b->module->base; });
+  if (it != g_modules.end() && (*it)->module == m) { delete l; return; }  // mapped again after dlclose
+  g_modules.insert(it, l);
+}
 
-// LDAPR and STLR fault on addresses that x86 accepts (docs 6.4). The access is
-// redone here as a plain one with barriers. It is not a single atomic access,
-// which x86 only promises within one cache line.
-void onUnaligned(int sig, siginfo_t*, void* context) {
+MonarchModule* findModule(uint64_t a) {
+  std::shared_lock lock(g_lock);
+  const Loaded* l = lookup(a);
+  return l ? l->module : nullptr;
+}
+
+// ---- recompiled files on disk
+
+static std::string g_directory = ".";
+void setModuleDirectory(const std::string& d) { g_directory = d; }
+const std::string& moduleDirectory() { return g_directory; }
+
+MonarchModule* moduleForFile(int fd, const char* name) {
+  static std::mutex mutex;
+  static std::map<std::pair<dev_t, ino_t>, MonarchModule*> known;
+  std::lock_guard lock(mutex);
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !st.st_size) return nullptr;
+  auto& m = known[{st.st_dev, st.st_ino}];
+  if (m) return m;
+  void* p = mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+  if (p == MAP_FAILED) return nullptr;
+  uint64_t hash = monarch_file_hash(p, size_t(st.st_size));
+  munmap(p, size_t(st.st_size));
+  char file[32];
+  snprintf(file, sizeof file, "/%016llx.so", (unsigned long long)hash);
+  std::string path = g_directory + file;
+  if (access(path.c_str(), R_OK)) return nullptr;
+  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!library) { fprintf(stderr, "monarch: %s: %s\n", name, dlerror()); return nullptr; }
+  auto** symbol = static_cast<MonarchModule**>(dlsym(library, "monarch_export"));
+  if (!symbol || (*symbol)->abi != MONARCH_ABI || (*symbol)->file_hash != hash || !(*symbol)->needs_file) {
+    fprintf(stderr, "monarch: %s was made by another version of monarchc\n", path.c_str());
+    return nullptr;
+  }
+  return m = *symbol;
+}
+
+// ---- faults
+
+// The access is redone here as a plain one with barriers. It is not a single
+// atomic access, which x86 only promises within one cache line.
+bool repairMisaligned(int, void* context) {
+#ifdef __aarch64__
   auto& m = static_cast<ucontext_t*>(context)->uc_mcontext;
   uint32_t op;
   memcpy(&op, reinterpret_cast<void*>(m.pc), 4);
   uint32_t kind = op & 0x3ffffc00, size = 1u << (op >> 30), rn = op >> 5 & 31, rt = op & 31;
   bool isLoad = kind == 0x38bfc000 /* LDAPR */ || kind == 0x08dffc00 /* LDAR */, isStore = kind == 0x089ffc00 /* STLR */;
   uint64_t at = rn == 31 ? m.sp : m.regs[rn];
-  if ((!isLoad && !isStore) || at % size == 0) {  // a real fault: let it happen again without us
-    signal(sig, SIG_DFL);
-    return;
-  }
+  if ((!isLoad && !isStore) || at % size == 0) return false;
   if (isLoad) {
     uint64_t v = 0;
     memcpy(&v, reinterpret_cast<void*>(at), size);
@@ -76,46 +211,79 @@ void onUnaligned(int sig, siginfo_t*, void* context) {
   g_unaligned.fetch_add(1, std::memory_order_relaxed);
   for (size_t i = (m.pc >> 2) * 2654435761u % kSites, n = 0; n < kSites; i = (i + 1) % kSites, n++) {
     uint64_t seen = 0;
-    if (g_sites[i].compare_exchange_strong(seen, m.pc, std::memory_order_relaxed) || seen == m.pc) break;
+    if (g_sites[i].pc.compare_exchange_strong(seen, m.pc, std::memory_order_relaxed) || seen == m.pc) {
+      g_sites[i].op.store(op, std::memory_order_relaxed);
+      g_sites[i].count.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
   }
   m.pc += 4;
+  return true;
+#else
+  (void)context;
+  return false;
+#endif
 }
 
-void installUnalignedHandler() {
+// Prints where the ARM code stopped. `llvm-symbolizer` turns an address inside a
+// module that was not stripped into the x86 address ("line number") it came from.
+void reportFault(int sig, siginfo_t* info, void* context) {
+#ifdef __aarch64__
+  auto& m = static_cast<ucontext_t*>(context)->uc_mcontext;
+  auto show = [](const char* what, uint64_t pc) {
+    Dl_info at{};
+    if (dladdr(reinterpret_cast<void*>(pc), &at) && at.dli_fname) fprintf(stderr, "  %s %s+0x%llx\n", what, at.dli_fname, (unsigned long long)(pc - reinterpret_cast<uint64_t>(at.dli_fbase)));
+    else fprintf(stderr, "  %s 0x%llx\n", what, (unsigned long long)pc);
+  };
+  if (isFault(sig, info)) fprintf(stderr, "monarch: signal %d, address %p\n", sig, info->si_addr);
+  else fprintf(stderr, "monarch: signal %d, sent by process %d\n", sig, int(info->si_pid));
+  show("at", m.pc);
+  show("called from", m.regs[30]);
+  uint64_t frame = m.regs[29];
+  for (int i = 0; i < 24 && frame && frame % 16 == 0; i++) {
+    uint64_t next[2];
+    if (hostCall(SYS_process_vm_readv, uint64_t(getpid()), reinterpret_cast<uint64_t>(std::data({iovec{next, 16}})), 1, reinterpret_cast<uint64_t>(std::data({iovec{reinterpret_cast<void*>(frame), 16}})), 1) != 16) break;
+    show("  from", next[1]);
+    if (next[0] <= frame) break;
+    frame = next[0];
+  }
+#else
+  (void)sig, (void)info, (void)context;
+#endif
+}
+
+void installFaultHandler() {
   struct sigaction sa = {};
-  sa.sa_sigaction = onUnaligned;
+  sa.sa_sigaction = onFault;
   sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   sigaction(SIGBUS, &sa, nullptr);
+  sigaction(SIGSEGV, &sa, nullptr);
+  sa.sa_sigaction = onForbiddenCall;
+  sigaction(SIGSYS, &sa, nullptr);
 }
-#else
-void installUnalignedHandler() {}
-#endif
 
-}  // namespace
+}  // namespace monarch_runtime
 
 extern "C" {
 
 uint64_t monarch_unaligned_count(void) { return g_unaligned.load(std::memory_order_relaxed); }
 
-uint64_t monarch_image(void) { return imageBase(); }
-
-void monarch_init(const MonarchNative* natives, size_t count) {
-  installUnalignedHandler();
-  if (__monarch_image_base) {
-    void* want = reinterpret_cast<void*>(__monarch_image_base);
-    void* at = mmap(want, __monarch_image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (at != want) fail("cannot map the program", __monarch_image_base);
-    memcpy(at, __monarch_image, __monarch_image_size);
+void monarch_init(MonarchModule* m, const MonarchNative* natives, size_t count) {
+  installFaultHandler();
+  m->base = reinterpret_cast<uint64_t>(m->image);
+  if (m->image_base) {
+    void* want = reinterpret_cast<void*>(m->image_base);
+    void* at = mmap(want, m->image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at != want) fail("cannot map the program", m->image_base);
+    memcpy(at, m->image, m->image_size);
+    m->base = m->image_base;
   }
-  g_table.assign(__monarch_image_size / 16 + 1, -1);
-  for (uint64_t i = 0; i < __monarch_function_count; i++)
-    if (__monarch_functions[i].offset % 16 == 0) g_table[__monarch_functions[i].offset / 16] = int32_t(i);
-  auto put = [](uint64_t off, uint64_t v) { memcpy(reinterpret_cast<void*>(imageBase() + off), &v, 8); };
-  for (uint64_t i = 0; i < __monarch_relocation_count; i++) put(__monarch_relocations[i].offset, imageBase() + __monarch_relocations[i].addend);
-  g_imports.clear();
-  g_imports.reserve(__monarch_import_count);
-  for (uint64_t i = 0; i < __monarch_import_count; i++) {
-    auto& im = __monarch_imports[i];
+  addModule(m);
+  auto put = [m](uint64_t off, uint64_t v) { memcpy(reinterpret_cast<void*>(m->base + off), &v, 8); };
+  for (uint64_t i = 0; i < m->relocation_count; i++) put(m->relocations[i].offset, m->base + m->relocations[i].addend);
+  g_imports.reserve(m->import_count);
+  for (uint64_t i = 0; i < m->import_count; i++) {
+    auto& im = m->imports[i];
     GuestFunction fn = nullptr;
     for (size_t n = 0; n < count; n++) if (!strcmp(natives[n].name, im.name)) fn = natives[n].fn;
     g_imports.push_back({im.name, fn});
@@ -123,45 +291,72 @@ void monarch_init(const MonarchNative* natives, size_t count) {
   }
 }
 
+// One line per ARM instruction: link-time address (first, for addr2line), load or store and
+// number of bytes, number of repairs, file.
 void monarch_write_misaligned(const char* path) {
-#if defined(__aarch64__) && defined(__linux__)
   FILE* f = fopen(path, "w");
   if (!f) return;
-  // Written as link-time addresses, the form addr2line expects.
-  auto* eh = &__ehdr_start;
-  auto* ph = reinterpret_cast<const Elf64_Phdr*>(reinterpret_cast<const char*>(eh) + eh->e_phoff);
-  uint64_t bias = reinterpret_cast<uint64_t>(eh);
-  for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { bias -= ph[i].p_vaddr; break; }
-  for (auto& s : g_sites) if (uint64_t pc = s.load(std::memory_order_relaxed)) fprintf(f, "%llx\n", (unsigned long long)(pc - bias));
+  for (auto& s : g_sites) {
+    uint64_t pc = s.pc.load(std::memory_order_relaxed);
+    if (!pc) continue;
+    Dl_info info{};
+    uint64_t bias = 0;
+    if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fbase) {
+      auto* eh = static_cast<const Elf64_Ehdr*>(info.dli_fbase);
+      auto* ph = reinterpret_cast<const Elf64_Phdr*>(static_cast<const char*>(info.dli_fbase) + eh->e_phoff);
+      bias = reinterpret_cast<uint64_t>(eh);
+      for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { bias -= ph[i].p_vaddr; break; }
+    }
+    uint32_t op = s.op.load(std::memory_order_relaxed);
+    fprintf(f, "%llx %c%u %llu %s\n", (unsigned long long)(pc - bias), (op & 0x3ffffc00) == 0x089ffc00 ? 's' : 'l', 1u << (op >> 30), (unsigned long long)s.count.load(std::memory_order_relaxed), info.dli_fname ? info.dli_fname : "?");
+  }
   fclose(f);
-#else
-  (void)path;
-#endif
 }
 
+// The common case is a few instructions and a jump, without a stack frame.
 void monarch_dispatch(GuestState* s, uint64_t target) {
-  uint64_t off = target - imageBase();
-  if (off < __monarch_image_size) {
-    int32_t i = off % 16 ? -1 : g_table[off / 16];
-    GuestFunction fn = i >= 0 ? __monarch_functions[i].fn : findUnaligned(off);
-    if (!fn) fail("jump to unknown code", target);
-    return fn(s);
+  auto* cache = reinterpret_cast<DispatchCache*>(s->dispatch_cache);
+  if (__builtin_expect(cache != nullptr, 1)) {
+    auto& line = cache->line[target / 16 % DispatchCache::kLines];
+    if (__builtin_expect(line.target == target, 1)) return line.fn(s);
   }
-  uint64_t slot = target - reinterpret_cast<uint64_t>(g_imports.data());
-  if (slot >= g_imports.size() * sizeof(ImportSlot) || slot % sizeof(ImportSlot)) fail("jump outside the image", target);
-  auto& im = g_imports[slot / sizeof(ImportSlot)];
-  if (!im.fn) { fprintf(stderr, "monarch: import %s has no native version\n", im.name); abort(); }
-  im.fn(s);
-  // A native function returns like x86 `ret`: it takes the return address off the guest stack.
-  memcpy(&s->rip, reinterpret_cast<void*>(s->gpr[G_RSP]), 8);
-  s->gpr[G_RSP] += 8;
+  dispatchSlowly(s, target);
+}
+
+// Later calls through this slot go straight to the function if it has the
+// contract that the calling file was built with. The first target may still be
+// the resolver of the system loader, so a few targets are tried.
+void monarch_import(GuestState* s, uint64_t target, const MonarchBinding** slot, uint64_t contract) {
+  constexpr uint64_t kNever = ~uint64_t(0);
+  auto& place = *reinterpret_cast<std::atomic<const MonarchBinding*>*>(slot);
+  auto* now = place.load(std::memory_order_acquire);
+  // An unapproved binding remembers how often it was tried in `body`.
+  auto tries = now->target == kNever ? reinterpret_cast<uintptr_t>(now->body) : kNever;
+  if (tries < 4) {
+    const MonarchOffer* found = nullptr;
+    {
+      std::shared_lock lock(g_lock);
+      if (const Loaded* l = lookup(target)) {
+        uint64_t offset = target - l->module->base;
+        auto *first = l->module->offers, *last = first + l->module->offer_count;
+        auto* o = std::lower_bound(first, last, offset, [](const MonarchOffer& o, uint64_t v) { return o.offset < v; });
+        if (o != last && o->offset == offset && (o->in | uint64_t(o->out) << 32) == contract) found = o;
+      }
+    }
+    if (auto* next = static_cast<MonarchBinding*>(malloc(sizeof(MonarchBinding)))) {
+      if (found) *next = {target, reinterpret_cast<const char*>(&found->body) + found->body};
+      else *next = {kNever, reinterpret_cast<const void*>(tries + 1)};
+      if (!place.compare_exchange_strong(now, next, std::memory_order_release, std::memory_order_relaxed)) free(next);
+    }
+  }
+  monarch_dispatch(s, target);
 }
 
 void monarch_fallback(GuestState*, uint64_t target) { fail("code that monarchc could not translate", target); }
 void monarch_return_mismatch(GuestState* s, uint64_t) { fail("unexpected return address", s->rip); }
-void monarch_trap(GuestState*, uint64_t rip, uint32_t kind) {
-  fprintf(stderr, "monarch: trap %u at x86 address 0x%llx\n", kind, (unsigned long long)rip);
-  abort();
+void monarch_trap(GuestState*, uint64_t at, uint32_t kind) {
+  static const char* const names[] = {"division error", nullptr, nullptr, "breakpoint", nullptr, nullptr, "ud2 (abort)"};
+  fail(kind == TRAP_UNSUPPORTED ? "instruction that monarchc does not know" : kind == TRAP_UNREACHABLE ? "end of a function that must not return" : kind < 7 && names[kind] ? names[kind] : "trap", at);
 }
 
 uint64_t monarch_call(GuestState* s, uint64_t target, int argc, const uint64_t* argv) {
@@ -180,17 +375,21 @@ uint64_t monarch_call(GuestState* s, uint64_t target, int argc, const uint64_t* 
 
 // Both helpers are fenced: the surrounding code orders its accesses one by one,
 // but these loops use plain ones.
-void monarch_rep_movs(uint64_t dst, uint64_t src, uint64_t count, uint32_t width) {
-  uint64_t n = count * width;
+// A negative width goes towards lower addresses (after std).
+void monarch_rep_movs(uint64_t dst, uint64_t src, uint64_t count, int32_t step) {
+  uint64_t width = uint64_t(step < 0 ? -step : step), n = count * width;
   auto* d = reinterpret_cast<uint8_t*>(dst);
   auto* s = reinterpret_cast<const uint8_t*>(src);
   std::atomic_thread_fence(std::memory_order_seq_cst);
-  if (dst - src >= n) memmove(d, s, n);                       // no byte is read after it was written
+  if (step < 0) for (uint64_t i = 0; i < n; i += width) memmove(d - i, s - i, width);
+  else if (dst - src >= n) memmove(d, s, n);                       // no byte is read after it was written
   else for (uint64_t i = 0; i < n; i += width) memmove(d + i, s + i, width);  // overlapping copy repeats the pattern
   std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-void monarch_rep_stos(uint64_t dst, uint64_t value, uint64_t count, uint32_t width) {
+void monarch_rep_stos(uint64_t dst, uint64_t value, uint64_t count, int32_t step) {
+  uint64_t width = uint64_t(step < 0 ? -step : step);
+  if (step < 0) dst -= (count - 1) * width;
   auto* d = reinterpret_cast<uint8_t*>(dst);
   std::atomic_thread_fence(std::memory_order_seq_cst);
   if (width == 1) memset(d, int(value), count);
@@ -243,15 +442,31 @@ uint64_t monarch_time(void) {
 }
 
 // Reports an x86-64 processor with SSE4.1 and no AVX: exactly what monarchc
-// translates. Programs with AVX variants then choose their SSE code.
+// translates. Programs with AVX variants then choose their SSE code. The name
+// must be a known one: glibc does not read the features of an unknown maker.
 void monarch_cpuid(GuestState* s) {
   uint32_t a = 0, b = 0, c = 0, d = 0;
+  constexpr uint32_t kFeatures = 1u << 0 | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 23 | 1u << 24 | 1u << 25 | 1u << 26;  // FPU TSC CX8 CMOV MMX FXSR SSE SSE2
   switch (uint32_t(s->gpr[G_RAX])) {
-    case 0: a = 1; memcpy(&b, "Mona", 4); memcpy(&d, "rchR", 4); memcpy(&c, "ecom", 4); break;
-    case 1: a = 0x000006f0; d = 1u << 0 | 1u << 8 | 1u << 15 | 1u << 24 | 1u << 25 | 1u << 26;  // FPU CX8 CMOV FXSR SSE SSE2
-            c = 1u << 0 | 1u << 9 | 1u << 19 | 1u << 23; break;  // SSE3 SSSE3 SSE4.1 POPCNT
-    case 0x80000000: a = 0x80000001; break;
-    case 0x80000001: d = 1u << 29; c = 1; break;  // long mode, LAHF
+    // An early Core i7: the C library knows it, and it has just the features offered here.
+    case 0: a = 4; memcpy(&b, "Genu", 4); memcpy(&d, "ineI", 4); memcpy(&c, "ntel", 4); break;
+    case 1: a = 0x000106a5; d = kFeatures; c = 1u << 0 | 1u << 9 | 1u << 19 | 1u << 23; break;  // SSE3 SSSE3 SSE4.1 POPCNT
+    case 2: a = 0xff01; break;  // the caches are listed in leaf 4
+    case 4: {
+      // Those of a Cortex-X1 in a phone: 64 KB, 1 MB, 4 MB. memcpy picks its method by them.
+      constexpr struct { uint32_t type, level, ways, sets; } kCaches[] = {{1, 1, 4, 256}, {2, 1, 4, 256}, {3, 2, 8, 2048}, {3, 3, 16, 4096}};
+      if (uint32_t n = uint32_t(s->gpr[G_RCX]); n < 4) {
+        a = kCaches[n].type | kCaches[n].level << 5 | 1u << 8;
+        b = 63 | (kCaches[n].ways - 1) << 22;
+        c = kCaches[n].sets - 1;
+      }
+      break;
+    }
+    case 0x80000000: a = 0x80000006; break;
+    case 0x80000001: d = 1u << 11 | 1u << 29; c = 1; break;  // syscall, long mode, LAHF
+    case 0x80000002: memcpy(&a, "Mona", 4); memcpy(&b, "rch ", 4); memcpy(&c, "Reco", 4); memcpy(&d, "mpil", 4); break;
+    case 0x80000003: memcpy(&a, "er\0", 4); break;
+    case 0x80000006: c = 1024u << 16 | 6u << 12 | 64; break;
   }
   s->gpr[G_RAX] = a; s->gpr[G_RBX] = b; s->gpr[G_RCX] = c; s->gpr[G_RDX] = d;
 }
