@@ -76,6 +76,8 @@ With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays 
 
 Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types.
 
+With `MONARCH_CACHE=<folder>`, `recompile.py` keeps finished libraries there and reuses them for other programs. The tests share `build/cache` this way. The folder grows with every change of the compiler and can be deleted at any time.
+
 Programs that play sound or draw with Vulkan need the bridges. `build-runner.sh` includes it when `libvulkan-dev` is installed; the program gets its own `libvulkan.so.1` and `libasound.so.2`:
 
 ```sh

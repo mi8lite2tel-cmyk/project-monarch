@@ -79,3 +79,7 @@ if(QEMU_AARCH64 AND AARCH64_CXX)
     endif()
   endforeach()
 endif()
+
+# Most tests need the same system libraries. The first one recompiles them for all.
+get_property(tests DIRECTORY PROPERTY TESTS)
+set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT "MONARCH_CACHE=${CMAKE_BINARY_DIR}/cache")

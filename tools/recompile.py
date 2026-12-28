@@ -12,10 +12,16 @@ Libraries that a program opens later by name have to be listed by hand.
 (docs/architecture.md 6.4): build with MONARCH_KEEP_DEBUG=1, run the program with
 MONARCH_PROFILE=<profile>, learn, then build again. What was learned stays in
 <output dir>/<hash>.misaligned.
+
+With MONARCH_CACHE=<dir> finished libraries are also kept there and shared between
+output directories. Two builds that need the same library at once build it once.
 """
+import fcntl
 import functools
+import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -67,6 +73,46 @@ def learn(out, profile):
         print(f"{name}: {len(found)} places")
 
 
+def recompile(monarchc, source, target, options):
+    """Builds <target>.so and <target>.contracts."""
+    library, parts = target + ".so", target + ".so.parts"
+    shutil.rmtree(parts, ignore_errors=True)
+    with open(target + ".log", "w") as log:
+        log.write(source + "\n")
+        log.flush()
+        subprocess.run([monarchc, source, "-o", parts, "--program", *options], stdout=log, check=True)
+    objects = os.path.join(parts, "objects.txt")
+    with open(objects, "w") as f:
+        f.writelines(os.path.join(parts, o) + "\n" for o in sorted(os.listdir(parts)) if o.endswith(".o"))
+    subprocess.run([CXX, "-shared", "-nostdlib", "-Wl,-z,max-page-size=16384", *([] if os.environ.get("MONARCH_KEEP_DEBUG") else ["-Wl,--strip-debug"]), f"@{objects}", answer("-print-libgcc-file-name"), "-o", library + ".new"], check=True)
+    if foreign := foreign_symbols(library + ".new"):
+        sys.exit(f"{source}: the runtime does not have {', '.join(foreign)}")
+    os.rename(os.path.join(parts, "contracts.txt"), target + ".contracts")
+    os.rename(library + ".new", library)
+    shutil.rmtree(parts)
+
+
+@functools.cache
+def content(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def recompile_once(cache, monarchc, source, target, options):
+    """The same through the cache. The key is everything the result depends on."""
+    key = [content(monarchc), content(source), CXX, answer("--version"), os.environ.get("MONARCH_KEEP_DEBUG", "")]
+    key += [os.path.basename(o) + content(o) if os.path.exists(o) else o for o in options]
+    kept = os.path.join(cache, hashlib.sha256("\n".join(key).encode()).hexdigest())
+    os.makedirs(cache, exist_ok=True)
+    with open(kept + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.exists(kept + ".so"):  # the last file that a build makes
+            recompile(monarchc, source, kept, options)
+    for kind in (".log", ".contracts", ".so"):
+        shutil.copyfile(kept + kind, target + kind + ".new")
+        os.rename(target + kind + ".new", target + kind)
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--learn":
         return learn(*sys.argv[2:])
@@ -85,25 +131,13 @@ def main():
         target = os.path.join(out, name + ".so")
         if os.path.exists(target) and os.path.getmtime(target) >= os.path.getmtime(monarchc):
             continue
-        parts = target + ".parts"
         known = os.path.join(out, name + ".misaligned")
         learned = ["--misaligned", known] if os.path.exists(known) else []
         # A library in a cycle may still be missing here. Calls to it just stay slower.
         contracts = [os.path.join(out, names[n] + ".contracts") for n in libraries(f) if n in names and n != f]
         needs = [x for c in contracts if os.path.exists(c) for x in ("--needs", c)]
-        with open(os.path.join(out, name + ".log"), "w") as log:
-            log.write(f + "\n")
-            log.flush()
-            subprocess.run([monarchc, f, "-o", parts, "--program", *learned, *needs, *options], stdout=log, check=True)
-        objects = os.path.join(parts, "objects.txt")
-        with open(objects, "w") as f_objects:
-            f_objects.writelines(os.path.join(parts, o) + "\n" for o in sorted(os.listdir(parts)) if o.endswith(".o"))
-        subprocess.run([CXX, "-shared", "-nostdlib", "-Wl,-z,max-page-size=16384", *([] if os.environ.get("MONARCH_KEEP_DEBUG") else ["-Wl,--strip-debug"]), f"@{objects}", answer("-print-libgcc-file-name"), "-o", target + ".new"], check=True)
-        if foreign := foreign_symbols(target + ".new"):
-            sys.exit(f"{f}: the runtime does not have {', '.join(foreign)}")
-        os.rename(os.path.join(parts, "contracts.txt"), os.path.join(out, name + ".contracts"))
-        os.rename(target + ".new", target)
-        subprocess.run(["rm", "-r", parts], check=True)
+        build = functools.partial(recompile_once, cache) if (cache := os.environ.get("MONARCH_CACHE")) else recompile
+        build(monarchc, f, os.path.join(out, name), [*learned, *needs, *options])
         print(f"{os.path.basename(f)}: {os.path.getsize(target) / 1e6:.1f} MB", flush=True)
 
 
