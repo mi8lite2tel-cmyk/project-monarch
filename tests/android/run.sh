@@ -28,7 +28,7 @@ for f in $(ldd exceptions | grep -o '/lib[^ ]*' | sort -u) ./system ./threads ./
 done
 # The address must not be the one that `exceptions` wants for itself.
 # shellcheck disable=SC2086
-"$cxx" -static -Wl,--image-base=0x5500000000 -std=c++20 -O2 -Wall -Wextra -Werror -I. "$here/linked_modules.cpp" "$root"/runner/main.cpp "$root"/runtime/*.cpp $objects -o monarch-run
+"$cxx" -static -Wl,--image-base=0x5500000000 -std=c++20 -O2 -Wall -Wextra -Werror -I. "$here/linked_modules.cpp" "$root"/runner/main.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/*.cpp $objects -o monarch-run
 
 failed=0
 for p in exceptions threads system; do

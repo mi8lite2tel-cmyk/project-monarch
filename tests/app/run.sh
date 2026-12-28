@@ -1,6 +1,7 @@
 #!/bin/sh
-# Runs the app for Android on Linux with a stand-in for the phone (phone.cpp): unpacks
-# the files of the APK, waits for the picture, taps "New Game" and looks for the answer.
+# Checks that Android's loader takes the libraries of the app (loader.py), then runs it on
+# Linux with a stand-in for the phone (phone.cpp): unpacks the files of the APK, waits for
+# the picture, taps "New Game" and looks for the answer.
 # Usage: ANDROID_NDK=<folder> run.sh <app made by android/openttd.sh> <work dir>
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); root=$here/../..
@@ -9,7 +10,8 @@ headers=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/sysroot/usr/include
 mkdir -p include; ln -sfn "$headers/android" include/android; ln -sf "$headers/jni.h" include/jni.h
 aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -include "$here/ndk_on_linux.h" -idirafter include "$here/phone.cpp" \
   "$root"/android/*.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/server.cpp "$root"/bridge/sound/host.cpp -o phone -rdynamic -static-libstdc++ -ldl
-rm -rf ./assets ./data; mkdir data; unzip -q "$apk" 'assets/*'
+rm -rf ./assets ./data ./lib; mkdir data; unzip -q "$apk" 'assets/*' 'lib/*'
+python3 "$here/loader.py" .
 env -i MONARCH_SOUND="$PWD/sound.raw" QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}" "${QEMU:-qemu-aarch64-static}" ./phone "$PWD/assets" "$PWD/data" 3200 1440 > output.txt 2>&1 & phone=$!
 trap 'kill -KILL $phone' EXIT
 

@@ -24,6 +24,18 @@ import misaligned_profile
 CXX = os.environ.get("MONARCH_LINKER", "aarch64-linux-gnu-g++")
 
 
+def answer(*options):
+    """What the linker's compiler says about itself."""
+    return subprocess.run([CXX, *options], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def foreign_symbols(library):
+    """Names that neither this library nor the runtime has. Linux may find them in a library
+    of the system by luck, Android's loader refuses to open such a file."""
+    p = subprocess.run([answer("-print-prog-name=nm"), "-D", "-u", library], capture_output=True, text=True, check=True)
+    return [n for line in p.stdout.splitlines() if not (n := line.split()[-1]).startswith("monarch_")]
+
+
 @functools.cache
 def libraries(path):
     """The files the system loader would map for this one, including itself."""
@@ -86,7 +98,9 @@ def main():
         objects = os.path.join(parts, "objects.txt")
         with open(objects, "w") as f_objects:
             f_objects.writelines(os.path.join(parts, o) + "\n" for o in sorted(os.listdir(parts)) if o.endswith(".o"))
-        subprocess.run([CXX, "-shared", "-nostdlib", "-Wl,-z,max-page-size=16384", *([] if os.environ.get("MONARCH_KEEP_DEBUG") else ["-Wl,--strip-debug"]), f"@{objects}", "-o", target + ".new"], check=True)
+        subprocess.run([CXX, "-shared", "-nostdlib", "-Wl,-z,max-page-size=16384", *([] if os.environ.get("MONARCH_KEEP_DEBUG") else ["-Wl,--strip-debug"]), f"@{objects}", answer("-print-libgcc-file-name"), "-o", target + ".new"], check=True)
+        if foreign := foreign_symbols(target + ".new"):
+            sys.exit(f"{f}: the runtime does not have {', '.join(foreign)}")
         os.rename(os.path.join(parts, "contracts.txt"), os.path.join(out, name + ".contracts"))
         os.rename(target + ".new", target)
         subprocess.run(["rm", "-r", parts], check=True)
