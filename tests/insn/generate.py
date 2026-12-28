@@ -67,6 +67,15 @@ for w, (a, c, r9) in R.items():
         case(f"lea {a}, [rcx+rdx*4-0x44]"); case(f"lea {a}, [r9+rsi]")
         case(f"lea {a}, [ecx+edx*4-0x44]"); case(f"lea {a}, [r9d-1]")
 
+# The memory holds the expected pair (an exchange) or something else.
+for op, (a, d), size in (("cmpxchg8b", ("eax", "edx"), 8), ("cmpxchg16b", ("rax", "rdx"), 16)):
+    at = f"{'qword' if size == 8 else 'xmmword'} ptr [r15+48]"
+    for pre in ("", "lock "):
+        case(f"{pre}{op} {at}")
+        case(f"mov {a}, [r15+48]\n mov {d}, [r15+{48 + size // 2}]\n {pre}{op} {at}")
+        case(f"mov {a}, [r15+48]\n {pre}{op} {at}")
+        case(f"mov {d}, [r15+{48 + size // 2}]\n {pre}{op} {at}\n setz r9b\n lahf")
+
 for op in ("movzx eax, cl", "movzx eax, ch", "movzx ax, cl", "movsx eax, cx", "movsx rax, cl", "movsxd rax, ecx", "movzx r9d, word ptr [r15+3]",
            "movsx rdx, byte ptr [r15+9]", "mov ah, cl", "mov al, bh", "mov ax, cx", "mov eax, ecx", "lea rdx, [r15]\n mov byte ptr [rdx+1], ah", "mov r9, 0x123456789abcdef0",
            "mov qword ptr [r15+8], -5", "lahf", "sahf\n lahf", "pushfq\n pop rax", "std\n pushfq\n cld\n pop rax", "and ecx, 0x8d5\n push rcx\n popfq", "pushfq\n pop rax\n mov rdx, rax\n xor rax, 0x200000\n push rax\n popfq\n pushfq\n pop rax\n push rdx\n popfq\n xor rax, rdx",

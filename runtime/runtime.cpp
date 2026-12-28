@@ -450,7 +450,7 @@ void monarch_cpuid(GuestState* s) {
   switch (uint32_t(s->gpr[G_RAX])) {
     // An early Core i7: the C library knows it, and it has just the features offered here.
     case 0: a = 4; memcpy(&b, "Genu", 4); memcpy(&d, "ineI", 4); memcpy(&c, "ntel", 4); break;
-    case 1: a = 0x000106a5; d = kFeatures; c = 1u << 0 | 1u << 9 | 1u << 19 | 1u << 23; break;  // SSE3 SSSE3 SSE4.1 POPCNT
+    case 1: a = 0x000106a5; d = kFeatures; c = 1u << 0 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 23; break;  // SSE3 SSSE3 CX16 SSE4.1 POPCNT
     case 2: a = 0xff01; break;  // the caches are listed in leaf 4
     case 4: {
       // Those of a Cortex-X1 in a phone: 64 KB, 1 MB, 4 MB. memcpy picks its method by them.

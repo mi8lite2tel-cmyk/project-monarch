@@ -964,6 +964,19 @@ bool Lifter::integer() {
       gprWrite(G_RAX, b.CreateSelect(b.CreateICmpEQ(old, want), keep, gprRead(G_RAX)));
       return true;
     }
+    case M(CMPXCHG8B): case M(CMPXCHG16B): {  // the pairs dx:ax and cx:bx
+      Type *half = iN(w / 2), *whole = iN(w);
+      auto pair = [&](int high, int low) {
+        auto part = [&](int r) { return b.CreateZExt(b.CreateTrunc(gprRead(r), half), whole); };
+        return b.CreateOr(b.CreateShl(part(high), w / 2), part(low));
+      };
+      auto* x = b.CreateAtomicCmpXchg(b.CreateIntToPtr(address(op(0)), b.getPtrTy()), pair(G_RDX, G_RAX), pair(G_RCX, G_RBX), Align(w / 8), AtomicOrdering::SequentiallyConsistent, AtomicOrdering::SequentiallyConsistent);
+      Value *old = b.CreateExtractValue(x, 0), *equal = b.CreateExtractValue(x, 1);
+      gprWrite(G_RAX, b.CreateSelect(equal, gprRead(G_RAX), b.CreateZExtOrTrunc(b.CreateTrunc(old, half), iN(64))));
+      gprWrite(G_RDX, b.CreateSelect(equal, gprRead(G_RDX), b.CreateZExtOrTrunc(b.CreateLShr(old, w / 2), iN(64))));
+      setFlag(zf, equal);
+      return true;
+    }
     case M(BSWAP): if (w < 32) unsupported(); write(op(0), b.CreateUnaryIntrinsic(Intrinsic::bswap, read(op(0)))); return true;
     case M(CBW): writeReg(ZYDIS_REGISTER_AX, b.CreateSExt(readReg(ZYDIS_REGISTER_AL), iN(16))); return true;
     case M(CWDE): writeReg(ZYDIS_REGISTER_EAX, b.CreateSExt(readReg(ZYDIS_REGISTER_AX), iN(32))); return true;
