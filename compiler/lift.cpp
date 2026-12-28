@@ -313,10 +313,19 @@ MemClass Lifter::classOf(const Operand& o) {
 }
 
 // x86 ordering, see docs/architecture.md 6.2. Scalars become LDAPR/STLR,
-// vectors a plain access with the weakest sufficient barrier. So do scalars the
-// profile has seen with misaligned addresses: LDAPR and STLR would fault there.
+// vectors a plain access with the weakest sufficient barrier. So do scalars that
+// use misaligned addresses, where LDAPR and STLR would fault: the profile has seen
+// them, or the offset is no multiple of the size. Compilers write such an offset
+// when they set several small fields at once, and the object itself is aligned.
 bool Lifter::misaligned(char kind, int bytes) {
-  bool yes = opt.misaligned.count(in->addr - img.base()) || opt.misalignedKinds.count({f.entry, kind + std::to_string(bytes)});
+  bool yes = false;
+  for (unsigned i = 0; i < in->d.operand_count_visible; i++) {
+    auto& o = in->op[i];
+    if (o.type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+    uint64_t at = o.mem.disp.value + (o.mem.base == ZYDIS_REGISTER_RIP ? in->next() : 0);
+    yes |= at % bytes != 0;
+  }
+  yes = yes || opt.misaligned.count(in->addr - img.base()) || opt.misalignedKinds.count({f.entry, kind + std::to_string(bytes)});
   st.misaligned += yes;
   return yes;
 }

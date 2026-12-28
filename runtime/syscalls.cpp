@@ -30,6 +30,10 @@ namespace monarch_runtime {
 
 thread_local Thread* t_thread = nullptr;
 
+void writeProfile() {
+  if (const char* file = getenv("MONARCH_PROFILE")) monarch_write_misaligned(file);
+}
+
 // ---- threads
 
 bool prepareThread(Thread& t) {
@@ -410,20 +414,23 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(accept) SAME(accept4) SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown) SAME(bind)
     SAME(listen) SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
     SAME(semget) SAME(semop) SAME(semctl) SAME(semtimedop) SAME(flock) SAME(fsync) SAME(fdatasync) SAME(truncate) SAME(ftruncate) SAME(getcwd)
-    SAME(chdir) SAME(fchdir) SAME(fchmod) SAME(fchmodat) SAME(fchown) SAME(fchownat) SAME(umask) SAME(gettimeofday) SAME(getrlimit) SAME(setrlimit)
+    SAME(chdir) SAME(fchdir) SAME(fchmod) SAME(fchmodat) SAME(fchown) SAME(fchownat) SAME(umask) SAME(getrlimit) SAME(setrlimit)
     SAME(prlimit64) SAME(getrusage) SAME(sysinfo) SAME(times) SAME(getuid) SAME(getgid) SAME(geteuid) SAME(getegid) SAME(setpgid) SAME(getpgid)
     SAME(getppid) SAME(getsid) SAME(setsid) SAME(getgroups) SAME(getresuid) SAME(getresgid) SAME(rt_sigpending) SAME(rt_sigtimedwait) SAME(rt_sigqueueinfo)
     SAME(rt_sigsuspend) SAME(statfs) SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
     SAME(sched_getscheduler) SAME(sched_get_priority_max) SAME(sched_get_priority_min) SAME(sched_rr_get_interval) SAME(sched_setaffinity)
     SAME(sched_getaffinity) SAME(sched_setattr) SAME(sched_getattr) SAME(mlock) SAME(munlock) SAME(mlockall) SAME(munlockall) SAME(mlock2) SAME(prctl)
-    SAME(gettid) SAME(tkill) SAME(tgkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
-    SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_gettime) SAME(clock_getres) SAME(clock_nanosleep) SAME(ioprio_get)
+    SAME(gettid) SAME(tkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
+    SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_getres) SAME(clock_nanosleep) SAME(ioprio_get)
     SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_add_watch) SAME(inotify_rm_watch) SAME(mkdirat) SAME(mknodat) SAME(unlinkat) SAME(renameat)
     SAME(renameat2) SAME(linkat) SAME(symlinkat) SAME(faccessat) SAME(pselect6) SAME(ppoll) SAME(set_robust_list) SAME(get_robust_list) SAME(splice)
     SAME(tee) SAME(utimensat) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
     SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(membarrier) SAME(getxattr)
     SAME(lgetxattr) SAME(fgetxattr) SAME(listxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
 #undef SAME
+    // The C library reads the clock without entering the kernel. Games ask for the time very often.
+    case x86::clock_gettime: return clock_gettime(clockid_t(a), reinterpret_cast<timespec*>(b)) ? -errno : 0;
+    case x86::gettimeofday: return gettimeofday(reinterpret_cast<timeval*>(a), reinterpret_cast<struct timezone*>(b)) ? -errno : 0;
     // Old calls that ARM64 only has in their newer form.
     case x86::open: return hostCall(SYS_openat, kHere, realPath(a), openFlags(b, true), c);
     case x86::creat: return hostCall(SYS_openat, kHere, a, O_CREAT | O_WRONLY | O_TRUNC, b);
@@ -457,7 +464,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::signalfd: return hostCall(SYS_signalfd4, a, b, c, 0);
     case x86::time: {
       timespec t;
-      hostCall(SYS_clock_gettime, CLOCK_REALTIME, reinterpret_cast<uint64_t>(&t));
+      clock_gettime(CLOCK_REALTIME, &t);
       if (a) memcpy(reinterpret_cast<void*>(a), &t.tv_sec, 8);
       return t.tv_sec;
     }
@@ -487,8 +494,11 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::execve: return hostCall(SYS_execve, realPath(a), b, c);
     case x86::exit: endThread(a);
     case x86::exit_group:
-      if (const char* file = getenv("MONARCH_PROFILE")) monarch_write_misaligned(file);
+      writeProfile();
       for (;;) hostCall(SYS_exit_group, a);
+    case x86::tgkill:
+      writeProfile();  // a program that crashed ends itself this way
+      return hostCall(SYS_tgkill, a, b, c);
     case x86::rseq: return -ENOSYS;  // glibc then does without it
   }
   if (nr >= 424 && nr != x86::clone3) return hostCall(long(nr), a, b, c, d, e, f);  // newer calls have one number everywhere

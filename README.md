@@ -16,7 +16,8 @@ What works today, tested under QEMU:
 - C++ exceptions, threads, signals, `setjmp` and child processes behave as on a real x86 processor in the test programs.
 - Unmodified x86-64 builds of zlib and SQLite are recompiled as a whole and produce byte-identical output.
 - 1,789 instruction tests match a real x86 processor: SSE up to 4.1, and x87 arithmetic down to the last bit.
-- 100% of the functions in SuperTuxKart and OpenTTD and 99.8% in Brick Rigs translate. SuperTuxKart and Brick Rigs have not been run.
+- 100% of the functions in SuperTuxKart and OpenTTD and 99.8% in Brick Rigs translate.
+- The recompiled Brick Rigs file (104 MB, Unreal Engine 4.27) starts under QEMU. Without the game data and with stand-ins for Steam and APEX it runs 14,577 functions, stops at the missing data, and prints the same messages as the original. It has not drawn anything yet. SuperTuxKart has not been run.
 
 ## How it works
 
@@ -56,11 +57,11 @@ QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./monarch-run modules 
 
 On a system without x86-64 libraries, put them in a folder with the same paths below it and set `MONARCH_ROOT` to that folder.
 
-Code that uses misaligned addresses is slow until the compiler knows about it. Record such places in one run, then build those files again:
+Code that uses misaligned addresses is slow until the compiler knows about it. Many places follow from the code, the rest have to be recorded in one run. Then build those files again. The emulated processor has to be one that faults on such addresses, like the reference phone's:
 
 ```sh
 MONARCH_KEEP_DEBUG=1 tools/recompile.py build/monarchc modules /usr/games/openttd
-MONARCH_PROFILE=$PWD/profile QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./monarch-run modules /usr/games/openttd -v null:ticks=1000 -s null -m null -g
+MONARCH_PROFILE=$PWD/profile QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static -cpu cortex-a76 ./monarch-run modules /usr/games/openttd -v null:ticks=1000 -s null -m null -g
 tools/recompile.py --learn modules profile
 tools/recompile.py build/monarchc modules /usr/games/openttd
 ```
