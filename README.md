@@ -40,7 +40,7 @@ You bring your own copy of the game. This repository contains no game files.
 You need Ubuntu 24.04 on an x86-64 PC.
 
 ```sh
-sudo apt install cmake ninja-build g++ llvm-20-dev libzydis-dev g++-aarch64-linux-gnu qemu-user-static
+sudo apt install cmake ninja-build g++ clang-20 llvm-20-dev libzydis-dev g++-aarch64-linux-gnu qemu-user-static
 cmake -S . -B build -G Ninja && ninja -C build
 ctest --test-dir build -j2 --output-on-failure
 ```

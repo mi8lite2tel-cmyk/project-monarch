@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.22)
+# Clang here and in the NDK build the arguments of a call from left to right, GCC does not. That
+# decides about the order of the code that monarchc makes, and the tests here have to check the
+# very code that a phone gets (tests/android/install.sh compares the two).
+if(NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
+  set(CMAKE_C_COMPILER clang-20)
+  set(CMAKE_CXX_COMPILER clang++-20)
+endif()
 project(monarch LANGUAGES C CXX)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  message(FATAL_ERROR "monarchc has to be built with Clang, see the comment above")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -13,8 +23,7 @@ find_path(ZYDIS_INCLUDE Zydis/Zydis.h REQUIRED)
 
 option(MONARCH_SANITIZE "Stop on memory errors, leaks and undefined behaviour" OFF)
 if(MONARCH_SANITIZE)
-  # GCC then sees uninitialised values in LLVM headers that are not there.
-  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Wno-maybe-uninitialized)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
