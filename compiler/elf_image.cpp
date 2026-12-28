@@ -250,7 +250,8 @@ std::vector<CallSite> ElfImage::callSites(const Range& fn, const Handlers& h) co
 }
 
 // Matches the bytes at every offset: a false match needs a random displacement
-// that hits read-only data exactly at an address somebody asks about.
+// that hits exactly the address somebody asks about. Jump tables may lie between
+// the functions, so code counts too.
 void ElfImage::findReferences() {
   for (auto& r : code_)
     for (uint64_t a = r.start; a + 7 <= r.end; a++) {
@@ -258,7 +259,7 @@ void ElfImage::findReferences() {
       if ((p[0] != 0x48 && p[0] != 0x4c) || p[1] != 0x8d || (p[2] & 0xc7) != 0x05) continue;
       int32_t d;
       __builtin_memcpy(&d, p + 3, 4);
-      if (uint64_t t = a + 7 + int64_t(d); isReadOnly(t)) references_.push_back(t);
+      if (uint64_t t = a + 7 + int64_t(d); isReadOnly(t) || isCode(t)) references_.push_back(t);
     }
   std::sort(references_.begin(), references_.end());
 }

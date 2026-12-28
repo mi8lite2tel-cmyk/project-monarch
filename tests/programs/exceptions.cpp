@@ -119,9 +119,32 @@ checked:
 .size checked, .-checked
 .popsection)");
 
+// Calls `f`, or `g` without `f`, by a jump. The number in the data equals an address
+// inside this code, as happens by chance in large programs, but the second byte
+// of a `nop` is not a place that the jump can reach.
+extern "C" int through(int n, int (*f)(int), int (*g)(int));
+asm(R"(.pushsection .text
+.type through, @function
+through:
+  .cfi_startproc
+  testq %rsi, %rsi
+  je 1f
+  jmp *%rsi
+  .byte 0x0f
+inside: .byte 0x1f, 0x00
+1: jmp *%rdx
+  .cfi_endproc
+.size through, .-through
+.popsection
+.pushsection .rodata
+.balign 8
+.quad inside
+.popsection)");
+
 int main() {
   for (int k = 0; k < 8; k++) filterTest(k);
   printf("%.3f\n", keeps(3, 5, 7, 11, 13, 17, 1.5, 2.25));
+  printf("through a jump %d %d\n", through(4, checked, nullptr), through(5, nullptr, checked));
   nested();
   try { Thrower t; } catch (int v) { printf("from destructor %d\n", v); }
   std::function<int(int)> f = [&](int n) -> int { if (n > 3) throw n; return f(n + 1); };

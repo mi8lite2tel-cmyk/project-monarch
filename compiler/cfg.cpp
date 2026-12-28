@@ -403,6 +403,21 @@ uint64_t skipPadding(const ElfImage& img, uint64_t a, uint64_t limit) {
   return a;
 }
 
+// Whether instructions follow one another from `a` until they leave or meet code
+// that is known already. Data, and places inside an instruction, seldom pass.
+bool readsAsCode(const ElfImage& img, const Function& f, uint64_t a, uint64_t limit) {
+  auto next = f.insns.lower_bound(a);
+  if (next != f.insns.begin() && std::prev(next)->second.next() > a) return false;
+  uint64_t end = next == f.insns.end() ? limit : std::min(limit, next->first);
+  Insn i;
+  while (a < end) {
+    if (!decode(img, a, limit, i)) return false;
+    a = i.next();
+    if (endsPath(i)) return a <= end;
+  }
+  return a == end;
+}
+
 // Code of this function that nothing reaches, although it does not follow a
 // call. Only a jump to a computed address can lead there.
 std::vector<uint64_t> unreachedCode(const ElfImage& img, const Function& f, uint64_t at) {
@@ -413,11 +428,7 @@ std::vector<uint64_t> unreachedCode(const ElfImage& img, const Function& f, uint
     uint64_t end = next == f.insns.end() ? r.end : std::min(r.end, next->first);
     if (!endsPath(it->second)) continue;
     uint64_t start = skipPadding(img, it->second.next(), end);
-    // Data between functions seldom reads as code up to the next jump.
-    Insn i;
-    uint64_t a = start;
-    while (a < end && decode(img, a, r.end, i) && !endsPath(i)) a = i.next();
-    if (start < end && (a >= end || endsPath(i))) out.push_back(start);
+    if (start < end && readsAsCode(img, f, start, r.end)) out.push_back(start);
   }
   return out;
 }
@@ -458,10 +469,12 @@ Function buildCfg(const ElfImage& img, uint64_t entry, const std::set<uint64_t>&
       std::set<uint64_t> others;
       for (auto& [call, pad] : f.pads) others.insert(pad);
       for (uint64_t jump : unknown) {
-        auto targets = img.labels(img.functionRange(jump));
+        // Any number in the data may look like an address in here.
+        const Range range = img.functionRange(jump);
+        auto targets = img.labels(range);
         std::erase_if(targets, [&](uint64_t t) {
           auto before = f.insns.lower_bound(t);
-          return others.count(t) || (before != f.insns.begin() && std::prev(before)->second.next() == t && std::prev(before)->second.d.mnemonic == ZYDIS_MNEMONIC_CALL);
+          return others.count(t) || !readsAsCode(img, f, t, range.end) || (before != f.insns.begin() && std::prev(before)->second.next() == t && std::prev(before)->second.d.mnemonic == ZYDIS_MNEMONIC_CALL);
         });
         for (uint64_t t : unreachedCode(img, f, jump)) targets.push_back(t);
         for (uint64_t t : targets) {
