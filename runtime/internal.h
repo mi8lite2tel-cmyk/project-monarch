@@ -1,0 +1,69 @@
+// Shared by the parts of the runtime, not by recompiled code.
+#pragma once
+#include <signal.h>
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+
+#include "guest_state.h"
+
+namespace monarch_runtime {
+
+// A thread of the x86 program. Every one runs on its own native thread.
+struct Thread {
+  GuestState state;
+  uint64_t exitPlace[24];        // where the native thread continues after the x86 thread ends
+  uint32_t* clearTid = nullptr;  // CLONE_CHILD_CLEARTID: zeroed and woken at the end
+  bool isMain = false;
+  stack_t altStack = {nullptr, SS_DISABLE, 0};
+  uint8_t* signalStacks = nullptr;
+  int signalDepth = 0;           // x86 signal handlers that are running
+};
+extern thread_local Thread* t_thread;
+
+constexpr size_t kSignalStack = 128 << 10, kSignalDepth = 8;
+bool prepareThread(Thread&);     // allocates the signal stacks
+void releaseThread(Thread&);
+
+[[noreturn]] void fail(const char* what, uint64_t address);
+
+// ---- modules
+void addModule(MonarchModule*);                         // after `base` has been set
+MonarchModule* findModule(uint64_t address);
+void setModuleDirectory(const std::string&);
+MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
+
+// ---- faults
+bool repairMisaligned(int signal, void* context);
+void reportFault(int signal, siginfo_t*, void* context);
+void installFaultHandler();
+
+// ---- setjmp places: 0-20 ARM registers, 21 signal depth, 22 GuestState
+constexpr int kPlaceDepth = 21, kPlaceState = 22;
+extern "C" [[noreturn]] void monarch_setjmp_resume(uint64_t* place);
+
+// System call without errno: returns -error like the kernel.
+inline int64_t hostCall(long nr, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0, uint64_t e = 0, uint64_t f = 0) {
+#ifdef __aarch64__
+  register uint64_t x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;
+  register uint64_t x8 __asm__("x8") = uint64_t(nr);
+  __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
+  return int64_t(x0);
+#else
+  (void)nr, (void)a, (void)b, (void)c, (void)d, (void)e, (void)f;
+  return -38;
+#endif
+}
+
+// ---- programs
+struct Program {
+  std::string path;       // what /proc/self/exe has to say
+  uint64_t entry = 0;     // of the system loader (or of a static program)
+  uint64_t stack = 0;     // initial rsp
+};
+extern Program g_program;
+void loadProgram(const std::string& path, int argc, char** argv, char** envp);
+[[noreturn]] void runProgram();
+
+}  // namespace monarch_runtime

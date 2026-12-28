@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "cfg.h"
+#include "special.h"
 
 namespace monarch {
 
@@ -36,11 +37,13 @@ struct RegEffect { RegSet strong = 0, weak = 0, def = 0; };
 RegEffect effectOf(const Insn&);
 
 struct ContractOptions {
+  Specials specials;
   bool observeAll = false;  // unknown callers look at every register (instruction tests)
 };
 
 struct Contracts {
   std::map<uint64_t, Contract> functions;
+  Specials specials;
   bool returnAddressMatters = false;  // some function with unknown callers looks at its return address
   const Contract* proven(uint64_t a) const {
     auto it = functions.find(a);

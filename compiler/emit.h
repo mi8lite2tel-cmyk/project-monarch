@@ -10,6 +10,9 @@ namespace monarch {
 struct BuildOptions {
   LiftOptions lift;
   std::string outputDir;                 // empty: analyse only
+  // Leave the x86 file out of the result: the system loader of the program maps
+  // it and applies its relocations, see runtime/program.cpp.
+  bool program = false;
   std::string triple = "aarch64-linux-android30";
   std::string cpu = "cortex-x1";
   unsigned jobs = 0;
@@ -21,7 +24,8 @@ struct BuildReport {
   size_t proven = 0, dropped = 0, entries = 0;  // see contracts.h
   double averageIn = 0, averageOut = 0;
   LiftStats stats;
-  std::map<std::string, size_t> failures;  // reason -> number of functions
+  struct Failure { size_t functions = 0; uint64_t example = 0; };
+  std::map<std::string, Failure> failures;  // by reason
   double seconds = 0;
 };
 

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs whole x86-64 programs, with their loader and libraries, as recompiled ARM64
+# code and compares everything they print. Usage: run.sh <monarchc> <work dir>
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+monarchc=$(realpath "$1"); work=$2
+export QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}"
+rm -rf "$work"; mkdir -p "$work"; cd "$work"
+g++ -std=c++20 -O2 -no-pie "$here/exceptions.cpp" -o exceptions  # one program with a fixed address
+g++ -std=c++20 -O2 "$here/threads.cpp" -o threads
+gcc -O2 "$here/system.c" -o system -lm
+"$here/../common/build-runner.sh" monarch-run
+"$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system > recompile.log
+failed=0
+for p in exceptions threads system; do
+  code=0; timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
+  arm=0; timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?
+  if [ "$code" = "$arm" ] && cmp -s "$p.expected" "$p.actual"; then
+    echo "$p: all $(wc -l < "$p.expected") lines and exit code $code match"
+  else
+    echo "$p: exit code $arm instead of $code"; diff "$p.expected" "$p.actual" | head -20; head -5 "$p.errors"; failed=1
+  fi
+done
+exit $failed

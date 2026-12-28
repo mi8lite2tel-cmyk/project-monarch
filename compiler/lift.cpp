@@ -25,6 +25,18 @@ std::string bodyName(uint64_t a) {
   return s;
 }
 
+GlobalVariable* moduleSymbol(Module& m) {
+  auto* i8 = Type::getInt8Ty(m.getContext());
+  auto* g = cast<GlobalVariable>(m.getOrInsertGlobal("monarch_module", i8));
+  if (g->isDeclaration()) g->setVisibility(GlobalValue::HiddenVisibility);
+  return g;
+}
+
+Constant* distance(Constant* to, Constant* from) {
+  auto* i64 = Type::getInt64Ty(to->getContext());
+  return ConstantExpr::getTrunc(ConstantExpr::getSub(ConstantExpr::getPtrToInt(to, i64), ConstantExpr::getPtrToInt(from, i64)), Type::getInt32Ty(to->getContext()));
+}
+
 GlobalVariable* imageSymbol(Module& m) {
   if (auto* g = m.getGlobalVariable("__monarch_image")) return g;
   auto* g = new GlobalVariable(m, ArrayType::get(Type::getInt8Ty(m.getContext()), 0), false, GlobalValue::ExternalLinkage, nullptr, "__monarch_image");
@@ -78,7 +90,7 @@ class Lifter {
   Type* fp(int n) { return n == 32 ? b.getFloatTy() : b.getDoubleTy(); }
   FixedVectorType* vecTy(Type* e) { return FixedVectorType::get(e, 128 / e->getScalarSizeInBits()); }
   Constant* k(int bits, uint64_t v) { return ConstantInt::get(c, APInt(64, v).trunc(bits)); }
-  [[noreturn]] void unsupported() { throw LiftError(ZydisMnemonicGetString(in->d.mnemonic)); }
+  [[noreturn]] void unsupported() { throw LiftError(ZydisMnemonicGetString(in->d.mnemonic), in->addr); }
 
   // ---- guest state
   Value* field(size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), state, off); }
@@ -132,6 +144,10 @@ class Lifter {
   Value* condition(int cc);
 
   // ---- control flow
+  CallBase* callOut(FunctionCallee to, ArrayRef<Value*> args);
+  BasicBlock* landing(uint64_t pad);
+  void callSetjmp(SaveMask mask);
+  void systemCall();
   void trap(uint32_t kind);
   void trapIf(Value* cond, uint32_t kind);
   FunctionType* bodyType(const Contract& k);
@@ -176,10 +192,12 @@ class Lifter {
   llvm::Function* fn = nullptr;
   Value* state = nullptr;
   const Insn* in = nullptr;
+  Value* resumeStack = nullptr;  // rsp before the current call
   DISubprogram* scope = nullptr;
   AllocaInst *gpr[16] = {}, *xmm[16] = {};
   bool usesGpr[16] = {}, usesXmm[16] = {};
   AllocaInst *cf = nullptr, *pf = nullptr, *af = nullptr, *zf = nullptr, *sf = nullptr, *of = nullptr;
+  bool backward = false;  // the direction flag: std only counts until the end of its block
   Compare cmp;  // operands of the last cmp/sub while its flags are current
   std::map<uint64_t, BasicBlock*> blocks;
 };
@@ -255,7 +273,14 @@ void Lifter::writeReg(ZydisRegister r, Value* v) {
 Value* Lifter::address(const Operand& o, bool withSegment) {
   auto& mem = o.mem;
   int64_t disp = mem.disp.value;
-  if (in->d.address_width != 64) unsupported();
+  if (in->d.address_width != 64) {  // counts in 32 bits and wraps around
+    Type* i32 = iN(32);
+    Value* a = b.getInt32(uint32_t(disp));
+    if (mem.base == ZYDIS_REGISTER_EIP || (mem.segment == ZYDIS_REGISTER_FS || mem.segment == ZYDIS_REGISTER_GS)) unsupported();
+    if (mem.base != ZYDIS_REGISTER_NONE) a = b.CreateAdd(a, readReg(mem.base));
+    if (mem.index != ZYDIS_REGISTER_NONE) a = b.CreateAdd(a, b.CreateMul(readReg(mem.index), ConstantInt::get(i32, mem.scale)));
+    return b.CreateZExt(a, iN(64));
+  }
   if (mem.base == ZYDIS_REGISTER_RIP) return imageAddress(in->next() + disp);
   Value* a = nullptr;
   if (mem.base != ZYDIS_REGISTER_NONE) a = readReg(mem.base);
@@ -443,7 +468,7 @@ Value* Lifter::condition(int cc) {
 
 void Lifter::trap(uint32_t kind) {
   if (!own) spill();
-  auto* ci = b.CreateCall(external("monarch_trap", {b.getPtrTy(), iN(64), iN(32)}), {state, b.getInt64(in ? in->addr : f.entry), b.getInt32(kind)});
+  auto* ci = b.CreateCall(external("monarch_trap", {b.getPtrTy(), iN(64), iN(32)}), {state, imageAddress(in ? in->addr : f.entry), b.getInt32(kind)});
   ci->setDoesNotReturn();
   b.CreateUnreachable();
 }
@@ -490,7 +515,6 @@ FunctionCallee Lifter::body(uint64_t a, const Contract& k) {
   auto* g = cast<llvm::Function>(callee.getCallee());
   if (g->isDeclaration()) {
     g->setVisibility(GlobalValue::HiddenVisibility);
-    g->setDoesNotThrow();
     g->addParamAttr(0, Attribute::SwiftSelf);  // keeps GuestState in x20
   }
   return callee;
@@ -503,7 +527,7 @@ void Lifter::callBody(uint64_t target, const Contract& k, bool) {
   for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(gprRead(r));
   for (int r = 0; r < 16; r++) if (k.in & xmmBit(r)) args.push_back(b.CreateLoad(vecTy(iN(64)), xmm[r]));
   if (opt.keepFlags) storeFlagsWord();
-  auto* ci = b.CreateCall(body(target, k), args);
+  auto* ci = callOut(body(target, k), args);
   ci->addParamAttr(0, Attribute::SwiftSelf);
   forget(k.writes & ~k.out);
   unsigned n = 0, total = popcount(k.out & ~gprBit(G_RSP));
@@ -520,8 +544,8 @@ void Lifter::callBody(uint64_t target, const Contract& k, bool) {
 void Lifter::callUnknown(Value* target, std::optional<uint64_t> address, Value* back) {
   if (back && (address || all.returnAddressMatters || opt.keepFlags)) store(gprRead(G_RSP), back, MemClass::Stack);
   spill(opt.keepFlags ? ~0u : kArgumentRegs | gprBit(G_RSP));
-  if (address) b.CreateCall(external(functionName(*address).c_str(), {b.getPtrTy()}), {state});
-  else b.CreateCall(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
+  if (address) callOut(external(functionName(*address).c_str(), {b.getPtrTy()}), {state});
+  else callOut(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
   if (!opt.keepFlags) forget(~(kReturnRegs | kCalleeSaved));
   reload((opt.keepFlags ? ~0u : kReturnRegs) & ~gprBit(G_RSP));
   cmp = {};
@@ -537,7 +561,99 @@ void Lifter::leave() {
   else b.CreateAggregateRet(v.data(), v.size());
 }
 
+// Any call that may end in an exception. When the function handles exceptions
+// here, LLVM keeps the values its handler needs, like for ordinary C++.
+CallBase* Lifter::callOut(FunctionCallee to, ArrayRef<Value*> args) {
+  auto pad = in && in->d.meta.category == ZYDIS_CATEGORY_CALL ? f.pads.find(in->addr) : f.pads.end();
+  if (pad == f.pads.end()) return b.CreateCall(to, args);
+  auto* next = BasicBlock::Create(c, "", fn);
+  auto* unwind = landing(pad->second);
+  auto* call = b.CreateInvoke(to, next, unwind, args);
+  b.SetInsertPoint(next);
+  return call;
+}
+
+// The way from a call into the x86 landing pad. The type list of the ARM table
+// holds a MonarchCallSite: with it the runtime asks the personality routine of
+// the program about the x86 call, see runtime/unwind.cpp.
+BasicBlock* Lifter::landing(uint64_t pad) {
+  uint64_t call = in->next();
+  const Range* part = img.unwindRange(call - 1);
+  const Handlers& h = *img.handlers(part->start);
+  auto* module = moduleSymbol(m);
+  auto rel = [&](uint64_t a) { return b.getInt32(uint32_t(a - img.base())); };
+  auto* i32 = b.getInt32Ty();
+  auto* t = StructType::get(c, {i32, i32, i32, i32, i32});
+  auto* site = new GlobalVariable(m, t, true, GlobalValue::InternalLinkage, nullptr, "site");
+  site->setInitializer(ConstantStruct::get(t, {
+      distance(module, site), rel(call), rel(part->start), rel(h.table), ConstantInt::get(i32, uint32_t(h.personality - img.base()) | uint32_t(h.personalityInSlot) << 31)}));
+  site->setAlignment(Align(4));
+  if (!fn->hasPersonalityFn()) fn->setPersonalityFn(cast<Constant>(m.getOrInsertFunction("monarch_personality", FunctionType::get(i32, true)).getCallee()));
+
+  IRBuilderBase::InsertPointGuard guard(b);
+  auto* bb = BasicBlock::Create(c, "unwind", fn);
+  b.SetInsertPoint(bb);
+  auto* lp = b.CreateLandingPad(StructType::get(c, {b.getPtrTy(), i32}), 1);
+  lp->addClause(site);
+  auto to = pad ? blocks.find(pad) : blocks.end();
+  if (to == blocks.end()) { trap(TRAP_UNREACHABLE); return bb; }  // the personality routine ends the program first
+  // Here the unwinder has restored the callee-saved registers; the others are lost.
+  gprWrite(G_RSP, resumeStack);
+  forget(~kCalleeSaved);
+  gprWrite(G_RAX, b.CreatePtrToInt(b.CreateExtractValue(lp, 0), iN(64)));
+  gprWrite(G_RDX, b.CreateZExt(b.CreateExtractValue(lp, 1), iN(64)));
+  b.CreateBr(to->second);
+  return bb;
+}
+
+// setjmp: the ARM stack position goes into this frame, the guest registers into
+// the x86 buffer. After longjmp everything is taken from GuestState, so nothing
+// depends on what LLVM kept in registers in between.
+void Lifter::callSetjmp(SaveMask mask) {
+  IRBuilder<> top(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+  auto* place = top.CreateAlloca(ArrayType::get(iN(64), 24));
+  place->setAlignment(Align(16));
+  Value* wanted = mask == SaveMask::Argument ? b.CreateTrunc(gprRead(G_RSI), iN(32)) : b.getInt32(mask == SaveMask::Yes);
+  Value* env = gprRead(G_RDI);
+  spill(kCalleeSaved | gprBit(G_RSP));
+  b.CreateCall(external("monarch_setjmp_save", {b.getPtrTy(), iN(64), iN(32), b.getPtrTy()}), {state, env, wanted, place});
+  auto enter = external("monarch_setjmp_enter", {b.getPtrTy()}, iN(32));
+  cast<llvm::Function>(enter.getCallee())->addFnAttr(Attribute::ReturnsTwice);
+  auto* again = b.CreateCall(enter, {place});
+  again->addFnAttr(Attribute::ReturnsTwice);
+  auto *first = BasicBlock::Create(c, "", fn), *second = BasicBlock::Create(c, "", fn), *next = BasicBlock::Create(c, "", fn);
+  b.CreateCondBr(b.CreateIsNull(again), first, second);
+  b.SetInsertPoint(first);
+  forget(~kCalleeSaved);
+  gprWrite(G_RAX, b.getInt64(0));
+  b.CreateBr(next);
+  b.SetInsertPoint(second);
+  forget(~kCalleeSaved);
+  reload(kCalleeSaved | gprBit(G_RSP) | gprBit(G_RAX));
+  b.CreateBr(next);
+  b.SetInsertPoint(next);
+  cmp = {};
+}
+
+void Lifter::systemCall() {
+  Value* r;
+  if (in->startsThread) {  // the runtime copies all registers for the new thread
+    spill(0xffff);
+    r = b.CreateCall(external("monarch_clone", {b.getPtrTy(), iN(64)}, iN(64)), {state, imageAddress(in->next())});
+  } else {
+    SmallVector<Value*, 8> args{state};
+    for (int g : {int(G_RAX), int(G_RDI), int(G_RSI), int(G_RDX), 10, 8, 9}) args.push_back(gprRead(g));
+    SmallVector<Type*, 8> types(8, iN(64));
+    types[0] = b.getPtrTy();
+    r = b.CreateCall(external("monarch_syscall", types, iN(64)), args);
+  }
+  gprWrite(G_RAX, r);
+  forget(gprBit(G_RCX) | gprBit(11));
+}
+
 void Lifter::call(const Insn& i) {
+  if (auto mask = all.specials.setjmpCall(i)) return callSetjmp(*mask);
+  resumeStack = gprRead(G_RSP);
   Value* target = i.target() ? nullptr : read(op(0));
   Value* back = imageAddress(i.next());
   const Contract* k = i.target() ? all.proven(*i.target()) : nullptr;
@@ -554,8 +670,8 @@ void Lifter::call(const Insn& i) {
   }
   push(back, MemClass::Stack);  // only this thread reads return addresses
   spill();
-  if (auto t = i.target()) b.CreateCall(external(functionName(*t).c_str(), {b.getPtrTy()}), {state});
-  else b.CreateCall(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
+  if (auto t = i.target()) callOut(external(functionName(*t).c_str(), {b.getPtrTy()}), {state});
+  else callOut(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
   auto* bad = BasicBlock::Create(c, "mismatch", fn);
   auto* ok = BasicBlock::Create(c, "", fn);
   b.CreateCondBr(b.CreateICmpEQ(b.CreateLoad(iN(64), field(offsetof(GuestState, rip))), back), ok, bad, MDBuilder(c).createLikelyBranchWeights());
@@ -603,7 +719,7 @@ void Lifter::emitEntry(llvm::Function* bodyFn) {
   auto callee = m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
   auto* e = cast<llvm::Function>(callee.getCallee());
   e->setVisibility(GlobalValue::HiddenVisibility);
-  e->setDoesNotThrow();
+  e->setUWTableKind(UWTableKind::Sync);
   b.SetInsertPoint(BasicBlock::Create(c, "", e));
   b.SetCurrentDebugLocation(DebugLoc());
   Value* s = e->getArg(0);
@@ -665,7 +781,10 @@ bool Lifter::integer() {
 
   switch (mn) {
     case M(NOP): case M(ENDBR64): case M(PAUSE): case M(PREFETCHT0): case M(PREFETCHT1): case M(PREFETCHT2):
-    case M(PREFETCHNTA): case M(PREFETCHW): case M(CLD): case M(EMMS): return true;
+    case M(PREFETCHNTA): case M(PREFETCHW): case M(EMMS): return true;
+    case M(RDSSPD): case M(RDSSPQ): return true;  // without a shadow stack the register stays as it was
+    case M(STD): backward = true; return true;
+    case M(CLD): backward = false; return true;
     case M(MFENCE): b.CreateFence(AtomicOrdering::SequentiallyConsistent); return true;
     case M(LFENCE): b.CreateIntrinsic(Intrinsic::aarch64_dmb, {}, {b.getInt32(9)}); return true;
     case M(SFENCE): b.CreateIntrinsic(Intrinsic::aarch64_dmb, {}, {b.getInt32(10)}); return true;
@@ -855,15 +974,35 @@ bool Lifter::integer() {
       return true;
     }
     case M(BT): case M(BTS): case M(BTR): case M(BTC): {
-      if (lock || (isMem(0) && isReg(1))) unsupported();
       Value* n = b.CreateAnd(read(op(1)), k(w, w - 1));
-      Value *v = read(op(0)), *bit = b.CreateShl(k(w, 1), n);
+      Value* bit = b.CreateShl(k(w, 1), n);
+      if (isMem(0) && (isReg(1) || lock)) {
+        // A bit number in a register reaches beyond the operand.
+        Value* p = address(op(0));
+        if (isReg(1)) p = b.CreateAdd(p, b.CreateMul(b.CreateAShr(b.CreateSExt(read(op(1)), iN(64)), Log2_32(w)), b.getInt64(w / 8)));
+        MemClass cl = classOf(op(0));
+        Value* v;
+        if (lock) {
+          auto o = mn == M(BTS) ? AtomicRMWInst::Or : mn == M(BTR) ? AtomicRMWInst::And : AtomicRMWInst::Xor;
+          v = b.CreateAtomicRMW(o, b.CreateIntToPtr(p, b.getPtrTy()), mn == M(BTR) ? b.CreateNot(bit) : bit, Align(w / 8), AtomicOrdering::SequentiallyConsistent);
+        } else {
+          v = load(p, t, cl);
+          if (mn != M(BT)) store(p, mn == M(BTS) ? b.CreateOr(v, bit) : mn == M(BTR) ? b.CreateAnd(v, b.CreateNot(bit)) : b.CreateXor(v, bit), cl);
+        }
+        setFlag(cf, b.CreateIsNotNull(b.CreateAnd(v, bit)));
+        return true;
+      }
+      Value* v = read(op(0));
       setFlag(cf, b.CreateIsNotNull(b.CreateAnd(v, bit)));
       if (mn == M(BTS)) write(op(0), b.CreateOr(v, bit));
       if (mn == M(BTR)) write(op(0), b.CreateAnd(v, b.CreateNot(bit)));
       if (mn == M(BTC)) write(op(0), b.CreateXor(v, bit));
       return true;
     }
+    case M(SYSCALL): systemCall(); return true;
+    case M(CLC): setFlag(cf, b.getFalse()); return true;
+    case M(STC): setFlag(cf, b.getTrue()); return true;
+    case M(CMC): setFlag(cf, b.CreateNot(getFlag(cf))); return true;
     case M(CPUID):
       spill(gprBit(G_RAX) | gprBit(G_RCX));
       b.CreateCall(external("monarch_cpuid", {b.getPtrTy()}), {state});
@@ -935,6 +1074,7 @@ bool Lifter::shifts() {
 // cmps compares [rsi] with [rdi], scas compares rax with [rdi]. The runtime finds
 // where the loop stops; the last comparison is repeated here for the flags.
 bool Lifter::compareStrings(int bytes, bool cmps) {
+  if (backward) unsupported();
   Type *i64 = iN(64), *i32 = iN(32), *t = iN(8 * bytes);
   auto attributes = in->d.attributes;
   bool untilDifferent = attributes & ZYDIS_ATTRIB_HAS_REPE, untilEqual = attributes & ZYDIS_ATTRIB_HAS_REPNE;
@@ -979,6 +1119,7 @@ bool Lifter::strings() {
   Value *di = gprRead(G_RDI), *n = rep ? gprRead(G_RCX) : b.getInt64(1), *len = b.CreateMul(n, b.getInt64(bytes));
   Value* src = gprRead(movs ? G_RSI : G_RAX);
   Type* args[] = {iN(64), iN(64), iN(64), iN(32)};
+  if (backward) { bytes = -bytes; len = b.CreateNeg(len); }
   b.CreateCall(external(movs ? "monarch_rep_movs" : "monarch_rep_stos", args), {di, src, n, b.getInt32(bytes)});
   gprWrite(G_RDI, b.CreateAdd(di, len));
   if (movs) gprWrite(G_RSI, b.CreateAdd(src, len));
@@ -1076,6 +1217,32 @@ bool Lifter::x87() {
     case M(FPREM): return reg(X87_REMAINDER, 0);
     case M(FXAM): return reg(X87_EXAMINE, 0);
     case M(FTST): return reg(X87_TEST, 0);
+    case M(FPREM1): return reg(X87_REMAINDER_NEAREST, 0);
+    case M(FLDPI): return reg(X87_PI, 0);
+    case M(FLDL2T): return reg(X87_LOG2_10, 0);
+    case M(FLDL2E): return reg(X87_LOG2_E, 0);
+    case M(FLDLG2): return reg(X87_LOG10_2, 0);
+    case M(FLDLN2): return reg(X87_LN_2, 0);
+    case M(FSCALE): return reg(X87_SCALE, 1);
+    case M(FXTRACT): return reg(X87_EXTRACT, 0);
+    case M(FYL2X): return reg(X87_Y_LOG2_X, 1);
+    case M(FYL2XP1): return reg(X87_Y_LOG2_X1, 1);
+    case M(FPATAN): return reg(X87_ARCTANGENT, 1);
+    case M(F2XM1): return reg(X87_EXP2_M1, 0);
+    case M(FSIN): return reg(X87_SINE, 0);
+    case M(FCOS): return reg(X87_COSINE, 0);
+    case M(FSINCOS): return reg(X87_SINE_COSINE, 0);
+    case M(FPTAN): return reg(X87_TANGENT, 0);
+    case M(FNSTENV): case M(FLDENV):
+      call("monarch_x87_environment", {p, i64, i32}, {state, address(*mem), num(mn == M(FLDENV))});
+      return true;
+    case M(FXSAVE): case M(FXSAVE64): case M(FXRSTOR): case M(FXRSTOR64): {
+      bool restore = mn == M(FXRSTOR) || mn == M(FXRSTOR64);
+      if (!restore) spill(0xffff0000u);
+      call("monarch_x87_registers", {p, i64, i32}, {state, address(*mem), num(restore)});
+      if (restore) reload(0xffff0000u);
+      return true;
+    }
     case M(FNINIT): return reg(X87_RESET, 0);
     case M(FNSTSW): case M(FNSTCW):
       write(op(0), b.CreateTrunc(b.CreateCall(external(mn == M(FNSTSW) ? "monarch_x87_status" : "monarch_x87_control", {p}, i32), {state}), iN(16)));
@@ -1516,7 +1683,7 @@ llvm::Function* Lifter::run() {
   auto callee = own ? body(f.entry, *own) : m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
   fn = cast<llvm::Function>(callee.getCallee());
   fn->setVisibility(GlobalValue::HiddenVisibility);
-  fn->setDoesNotThrow();
+  fn->setUWTableKind(UWTableKind::Sync);  // exceptions walk the ARM stack
   fn->addParamAttr(0, Attribute::NoAlias);
   fn->addParamAttr(0, Attribute::getWithAlignment(c, Align(64)));
   fn->addParamAttr(0, Attribute::getWithDereferenceableBytes(c, sizeof(GuestState)));
@@ -1565,13 +1732,19 @@ llvm::Function* Lifter::run() {
   for (auto& [start, bb] : blocks) {
     b.SetInsertPoint(bb);
     cmp = {};
+    backward = false;
     for (uint64_t a = start;;) {
       auto it = f.insns.find(a);
       if (it == f.insns.end()) { trap(TRAP_UNREACHABLE); break; }  // after a call that does not return
-      if (a != start) if (auto* next = go(a)) { b.CreateBr(next); break; }
       const Insn& i = it->second;
       auto cat = i.d.meta.category;
       at(i);
+      if (backward && (go(a) || cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_CALL || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR)) {
+        if (!opt.holes) unsupported();
+        trap(TRAP_UNSUPPORTED);
+        break;
+      }
+      if (a != start) if (auto* next = go(a)) { b.CreateBr(next); break; }
       if (cat == ZYDIS_CATEGORY_RET) {
         st.instructions++;
         if (own) { leave(); break; }
@@ -1587,6 +1760,11 @@ llvm::Function* Lifter::run() {
         break;
       }
       if (cat == ZYDIS_CATEGORY_CALL) { st.instructions++; call(i); a = i.next(); continue; }
+      if (cat == ZYDIS_CATEGORY_UNCOND_BR && i.d.mnemonic != M(JMP)) {  // xabort
+        if (!opt.holes) unsupported();
+        trap(TRAP_UNSUPPORTED);
+        break;
+      }
       if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
         st.instructions++;
         if (auto t = i.target()) {
@@ -1602,7 +1780,7 @@ llvm::Function* Lifter::run() {
           auto* s = b.CreateSwitch(b.CreateSub(target, imageAddress(img.base())), other, sw->second.size());
           for (uint64_t t : sw->second) if (auto* n = go(t)) s->addCase(b.getInt64(t - img.base()), n);
           b.SetInsertPoint(other);
-          if (own) { trap(TRAP_UNREACHABLE); break; }
+          if (own && !f.openJumps.count(a)) { trap(TRAP_UNREACHABLE); break; }
         }
         leaveIndirect(target);
         break;
@@ -1610,7 +1788,12 @@ llvm::Function* Lifter::run() {
       if (cat == ZYDIS_CATEGORY_COND_BR) {
         st.instructions++;
         int cc = conditionOf(i.d.mnemonic);
-        if (cc < 0 || !i.target()) unsupported();
+        bool counter = i.d.mnemonic == M(JRCXZ) || i.d.mnemonic == M(JECXZ);
+        if ((cc < 0 && !counter) || !i.target()) {
+          if (!opt.holes) unsupported();
+          trap(TRAP_UNSUPPORTED);
+          break;
+        }
         auto side = [&](uint64_t t, bool taken) -> BasicBlock* {
           if (auto* n = go(t)) return n;
           IRBuilderBase::InsertPointGuard g(b);
@@ -1619,7 +1802,7 @@ llvm::Function* Lifter::run() {
           if (taken) leaveTo(t); else trap(TRAP_UNREACHABLE);
           return out;
         };
-        Value* v = condition(cc);
+        Value* v = counter ? b.CreateIsNull(readReg(i.d.mnemonic == M(JRCXZ) ? ZYDIS_REGISTER_RCX : ZYDIS_REGISTER_ECX)) : condition(cc);
         auto *yes = side(*i.target(), true), *no = side(i.next(), false);
         b.CreateCondBr(v, yes, no);
         break;

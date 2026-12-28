@@ -6,21 +6,23 @@ Monarch recompiles Linux x86-64 games into native ARM64 code before they run, so
 
 [Описание на русском](README.ru.md) | [Architecture (Russian)](docs/architecture.md)
 
-**Status: early research.** The compiler translates real x86-64 binaries, but no game runs yet and nothing has been measured on a phone. The test bench is OpenTTD, the first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
+**Status: early research.** The first game, OpenTTD, runs whole, but only without a window and under QEMU. Nothing has run or been measured on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
 
 What works today, tested under QEMU:
 
+- OpenTTD 13.4 and all 75 libraries it loads, C library included, are recompiled from unmodified x86-64 files. After months of game time every savegame is byte-identical to the original's.
+- C++ exceptions, threads, signals, `setjmp` and child processes behave as on a real x86 processor in three test programs.
 - Unmodified x86-64 builds of zlib and SQLite are recompiled as a whole and produce byte-identical output.
-- 1,716 instruction tests match a real x86 processor: SSE up to 4.1, and x87 down to the last bit.
-- 100% of the functions in SuperTuxKart, 99.97% in OpenTTD and 99.8% in Brick Rigs translate. The games themselves have not been run.
+- 1,789 instruction tests match a real x86 processor: SSE up to 4.1, and x87 arithmetic down to the last bit.
+- 100% of the functions in SuperTuxKart and OpenTTD and 99.8% in Brick Rigs translate. SuperTuxKart and Brick Rigs have not been run.
 
 ## How it works
 
 1. Find every function in the game's executable from its unwind tables.
 2. Lift each function from x86-64 to LLVM IR, keeping track of which memory accesses need x86 ordering and which do not.
 3. Analyse the whole program to find out which registers each function really takes, returns and preserves. Every function gets its own calling convention instead of passing a full x86 register file through memory. This cut the ARM64 code by about a third.
-4. Let LLVM optimise it and produce one ARM64 library.
-5. Load that library on the phone. Code that could not be recompiled falls back to [FEXCore](https://github.com/FEX-Emu/FEX).
+4. Let LLVM optimise it and produce one ARM64 library per x86 file. The system loader and the C library of the game are recompiled the same way; only Linux system calls are native.
+5. Load those libraries on the phone. Code that could not be recompiled will fall back to [FEXCore](https://github.com/FEX-Emu/FEX).
 
 You bring your own copy of the game. This repository contains no game files.
 
@@ -42,16 +44,25 @@ Print a coverage report for any Linux x86-64 program or library:
 build/monarchc /path/to/program
 ```
 
-Add `-o DIR` to write ARM64 object files. They are linked with `runtime/*.cpp`; `tests/common/check-library.sh` shows every step.
+Run a whole program on an ARM64 system or under QEMU:
+
+```sh
+tests/common/build-runner.sh monarch-run
+tools/recompile.py build/monarchc modules /usr/games/openttd
+QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./monarch-run modules /usr/games/openttd -v null:ticks=1000 -s null -m null -g
+```
+
+With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames. The first run takes about ten minutes.
 
 ## What is in here
 
 | Path | Contents |
 |---|---|
 | `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end |
-| `runtime/` | Address lookup, imports, x87, misaligned access repair |
+| `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
+| `runner/` | `monarch-run`, which starts a recompiled program |
 | `tests/` | Comparison with a real x86-64 processor |
-| `tools/` | Profile helpers |
+| `tools/` | `recompile.py` for a program with all its libraries, profile helpers |
 | `docs/architecture.md` | The design, its measurements and known weak spots |
 | `experiments/` | Small programs behind the first measurements |
 

@@ -1,0 +1,515 @@
+// Linux system calls of an x86-64 program on an ARM64 kernel. Most differ only
+// in their number; the rest differ in flags or in the layout of a structure.
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#include "internal.h"
+#include "x86_syscalls.h"
+
+namespace monarch_runtime {
+
+thread_local Thread* t_thread = nullptr;
+
+// ---- threads
+
+bool prepareThread(Thread& t) {
+  void* p = mmap(nullptr, kSignalStack * kSignalDepth, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) return false;
+  t.signalStacks = static_cast<uint8_t*>(p);
+  return true;
+}
+
+void releaseThread(Thread& t) {
+  if (t.signalStacks) munmap(t.signalStacks, kSignalStack * kSignalDepth);
+  free(reinterpret_cast<void*>(t.state.dispatch_cache));
+}
+
+namespace {
+
+struct CloneArgs { uint64_t flags, pidfd, childTid, parentTid, exitSignal, stack, stackSize, tls; };
+
+struct ThreadStart {
+  Thread* thread;
+  uint64_t resume;
+  const CloneArgs& args;
+  std::atomic<int32_t> tid{0};
+};
+
+void* threadMain(void* p) {
+  auto* start = static_cast<ThreadStart*>(p);
+  Thread* t = t_thread = start->thread;
+  uint64_t resume = start->resume;
+  monarch_set_mxcsr(&t->state, t->state.mxcsr ^ MXCSR_RESET);
+  int32_t tid = int32_t(hostCall(SYS_gettid));
+  // Before the thread runs: it may end, and clear its number, before the creator continues.
+  if (start->args.flags & CLONE_PARENT_SETTID) *reinterpret_cast<int32_t*>(start->args.parentTid) = tid;
+  if (start->args.flags & CLONE_CHILD_SETTID) *reinterpret_cast<int32_t*>(start->args.childTid) = tid;
+  start->tid = tid;
+  hostCall(SYS_futex, reinterpret_cast<uint64_t>(&start->tid), FUTEX_WAKE_PRIVATE, 1);  // `start` is gone after this
+  // An x86 thread ends with a system call somewhere below; it returns here.
+  if (!monarch_setjmp_enter(t->exitPlace)) monarch_dispatch(&t->state, resume);
+  uint32_t* clear = t->clearTid;
+  t_thread = nullptr;
+  releaseThread(*t);
+  delete t;
+  if (clear) {  // from here on the program may reuse the x86 stack
+    __atomic_store_n(clear, 0, __ATOMIC_SEQ_CST);
+    hostCall(SYS_futex, reinterpret_cast<uint64_t>(clear), FUTEX_WAKE, INT_MAX);
+  }
+  return nullptr;
+}
+
+int64_t startThread(GuestState* s, const CloneArgs& a, uint64_t resume) {
+  auto* t = new Thread();
+  t->state = *s;
+  t->state.dispatch_cache = 0;
+  t->state.gpr[G_RAX] = 0;
+  t->state.gpr[G_RSP] = a.stack + a.stackSize;
+  if (a.flags & CLONE_SETTLS) t->state.fs_base = a.tls;
+  if (a.flags & CLONE_CHILD_CLEARTID) t->clearTid = reinterpret_cast<uint32_t*>(a.childTid);
+  if (!prepareThread(*t)) { delete t; return -ENOMEM; }
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 16 << 20);  // reserved, not used
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  ThreadStart start{t, resume, a};
+  pthread_t id;
+  int error = pthread_create(&id, &attr, threadMain, &start);
+  pthread_attr_destroy(&attr);
+  if (error) { releaseThread(*t); delete t; return -error; }
+  int32_t tid;
+  while (!(tid = start.tid)) hostCall(SYS_futex, reinterpret_cast<uint64_t>(&start.tid), FUTEX_WAIT_PRIVATE, 0);
+  return tid;
+}
+
+// A child with a memory of its own. vfork shares the memory, which the callers
+// (posix_spawn) only use to pass an error code back; that one is lost here.
+int64_t startProcess(GuestState* s, const CloneArgs& a, uint64_t resume) {
+  int gate[2] = {-1, -1};
+  if (a.flags & CLONE_VFORK && pipe2(gate, O_CLOEXEC)) return -errno;
+  pid_t pid = fork();
+  if (pid < 0) return -errno;
+  if (pid) {
+    if (a.flags & CLONE_PARENT_SETTID) *reinterpret_cast<uint32_t*>(a.parentTid) = uint32_t(pid);
+    if (gate[0] >= 0) {  // the end closes when the child runs another program or ends
+      close(gate[1]);
+      char c;
+      while (read(gate[0], &c, 1) < 0 && errno == EINTR) {}
+      close(gate[0]);
+    }
+    return pid;
+  }
+  if (gate[0] >= 0) close(gate[0]);
+  if (a.flags & CLONE_CHILD_SETTID) *reinterpret_cast<uint32_t*>(a.childTid) = uint32_t(getpid());
+  if (t_thread) t_thread->clearTid = a.flags & CLONE_CHILD_CLEARTID ? reinterpret_cast<uint32_t*>(a.childTid) : nullptr;
+  if (!a.stack) return 0;
+  s->gpr[G_RSP] = a.stack + a.stackSize;
+  s->gpr[G_RAX] = 0;
+  monarch_dispatch(s, resume);
+  _exit(127);
+}
+
+// ---- memory
+
+std::mutex g_memory;
+uint64_t g_heapStart = 0, g_heapEnd = 0, g_heapLimit = 0;
+
+uint64_t setBreak(uint64_t want) {
+  constexpr uint64_t kReserve = uint64_t(1) << 30;
+  std::lock_guard lock(g_memory);
+  if (!g_heapStart) {
+    void* p = mmap(nullptr, kReserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    g_heapStart = g_heapEnd = reinterpret_cast<uint64_t>(p);
+    g_heapLimit = g_heapStart + kReserve;
+  }
+  if (want >= g_heapStart && want <= g_heapLimit) {
+    if (want < g_heapEnd) {  // memory that comes back must be zero
+      uint64_t from = (want + 4095) & ~uint64_t(4095);
+      memset(reinterpret_cast<void*>(want), 0, std::min(from, g_heapEnd) - want);
+      if (from < g_heapEnd) madvise(reinterpret_cast<void*>(from), g_heapEnd - from, MADV_DONTNEED);
+    }
+    g_heapEnd = want;
+  }
+  return g_heapEnd;
+}
+
+constexpr uint64_t kDenyWrite = 0x800;  // only the system loader sets it, for the first part of a library
+
+int64_t mapMemory(uint64_t addr, uint64_t size, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset) {
+  flags &= ~uint64_t(0x40);  // MAP_32BIT
+  // x86 code is data here: it is read by nobody but the program itself.
+  prot &= ~uint64_t(PROT_EXEC);
+  if (!(flags & MAP_FIXED) && flags & kDenyWrite && offset == 0 && int(fd) >= 0) {
+    // The ARM code expects its x86 image at one place, right next to itself.
+    char name[PATH_MAX], link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", int(fd));
+    ssize_t n = readlink(link, name, sizeof name - 1);
+    name[std::max<ssize_t>(n, 0)] = 0;
+    MonarchModule* m = moduleForFile(int(fd), name);
+    if (!m) { fprintf(stderr, "monarch: %s has not been recompiled\n", name); return -ENOEXEC; }
+    if (size > m->image_size) return -ENOMEM;
+    addr = m->base = reinterpret_cast<uint64_t>(m->image);
+    addModule(m);
+    flags |= MAP_FIXED;
+  }
+  return hostCall(SYS_mmap, addr, size, prot, flags, fd, offset);
+}
+
+int64_t unmapMemory(uint64_t addr, uint64_t size) {
+  if (!findModule(addr)) return hostCall(SYS_munmap, addr, size);
+  // The place belongs to the ARM library, which stays loaded.
+  int64_t r = hostCall(SYS_mmap, addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, uint64_t(-1), 0);
+  return r < 0 ? r : 0;
+}
+
+// ---- signals
+
+struct Action { uint64_t handler, flags, restorer, mask; };  // the kernel's layout, equal on both sides
+constexpr uint64_t kBus = uint64_t(1) << (SIGBUS - 1), kOnStack = 0x08000000, kNoDefer = 0x40000000, kInfo = 4, kResetHand = 0x80000000;
+Action g_actions[65];
+std::mutex g_signals;
+
+struct X86Context {  // struct ucontext of x86-64, 968 bytes; registers are not known here and stay zero
+  uint64_t flags, link;
+  uint64_t stack, stackFlags, stackSize;
+  uint64_t reg[23];
+  uint64_t fpstate, reserved[8];
+  uint64_t mask[16];
+  uint64_t fp[64];
+};
+
+void onSignal(int sig, siginfo_t* info, void* context) {
+  if (sig == SIGBUS && repairMisaligned(sig, context)) return;
+  Action a = g_actions[sig];
+  Thread* t = t_thread;
+  if (a.handler <= 1 || !t || t->signalDepth >= int(kSignalDepth)) {  // a fault without a handler: end like the original
+    if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) reportFault(sig, info, context);
+    signal(sig, SIG_DFL);
+    raise(sig);
+    return;
+  }
+  // The interrupted code keeps its registers in the processor, so the handler
+  // gets a state and a stack of its own.
+  int saved = errno;
+  GuestState s{};
+  s.fs_base = t->state.fs_base;
+  s.gs_base = t->state.gs_base;
+  uint64_t top = reinterpret_cast<uint64_t>(t->signalStacks) + kSignalStack * uint64_t(t->signalDepth + 1);
+  if (a.flags & kOnStack && !(t->altStack.ss_flags & SS_DISABLE) && t->signalDepth == 0) top = reinterpret_cast<uint64_t>(t->altStack.ss_sp) + t->altStack.ss_size;
+  auto* x = reinterpret_cast<X86Context*>((top - sizeof(X86Context) - sizeof(siginfo_t)) & ~uint64_t(63));
+  memset(x, 0, sizeof *x);
+  auto* i = reinterpret_cast<siginfo_t*>(x + 1);
+  memcpy(i, info, sizeof *i);
+  x->fpstate = reinterpret_cast<uint64_t>(x->fp);
+  if (a.flags & kResetHand) g_actions[sig].handler = 0;
+  s.gpr[G_RSP] = reinterpret_cast<uint64_t>(x) - 128;
+  uint64_t args[3] = {uint64_t(sig), reinterpret_cast<uint64_t>(i), reinterpret_cast<uint64_t>(x)};
+  t->signalDepth++;
+  monarch_call(&s, a.handler, 3, args);
+  t->signalDepth--;
+  if (s.dispatch_cache) free(reinterpret_cast<void*>(s.dispatch_cache));
+  errno = saved;
+}
+
+int64_t setAction(uint64_t sig, uint64_t in, uint64_t out, uint64_t size) {
+  if (sig < 1 || sig > 64 || size != 8) return -EINVAL;
+  std::lock_guard lock(g_signals);
+  Action old = g_actions[sig];
+  if (in) {
+    Action a;
+    memcpy(&a, reinterpret_cast<void*>(in), sizeof a);
+    if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
+    g_actions[sig] = a;
+    if (sig != SIGBUS) {
+      struct { uint64_t handler, flags, restorer, mask; } k = {a.handler, a.flags & ~uint64_t(0x04000000 /* SA_RESTORER */ | kResetHand), 0, a.mask & ~kBus};
+      if (a.handler > 1) { k.handler = reinterpret_cast<uint64_t>(onSignal); k.flags |= kInfo; k.flags &= ~kOnStack; }
+      if (int64_t r = hostCall(SYS_rt_sigaction, sig, reinterpret_cast<uint64_t>(&k), 0, 8); r < 0) return r;
+    }
+  }
+  if (out) memcpy(reinterpret_cast<void*>(out), &old, sizeof old);
+  return 0;
+}
+
+int64_t setMask(uint64_t how, uint64_t in, uint64_t out, uint64_t size) {
+  uint64_t mask;
+  if (in && size == 8) {
+    memcpy(&mask, reinterpret_cast<void*>(in), 8);
+    mask &= ~kBus;  // repairs of misaligned accesses arrive as SIGBUS
+    in = reinterpret_cast<uint64_t>(&mask);
+  }
+  return hostCall(SYS_rt_sigprocmask, how, in, out, size);
+}
+
+int64_t setAltStack(uint64_t in, uint64_t out) {
+  Thread* t = t_thread;
+  stack_t old = t->altStack;
+  if (in) memcpy(&t->altStack, reinterpret_cast<void*>(in), sizeof(stack_t));
+  if (out) memcpy(reinterpret_cast<void*>(out), &old, sizeof old);
+  return 0;
+}
+
+// ---- files
+
+// Four flags of open() have swapped places between the two architectures.
+struct FlagPair { uint32_t x86, arm; };
+constexpr FlagPair kOpenFlags[] = {{0x4000, 0x10000} /* O_DIRECT */, {0x8000, 0x20000} /* O_LARGEFILE */, {0x10000, 0x4000} /* O_DIRECTORY */, {0x20000, 0x8000} /* O_NOFOLLOW */};
+uint64_t openFlags(uint64_t f, bool toArm) {
+  uint64_t r = f & ~uint64_t(0x3c000);
+  for (auto& p : kOpenFlags) if (f & (toArm ? p.x86 : p.arm)) r |= toArm ? p.arm : p.x86;
+  return r;
+}
+
+struct X86Stat {
+  uint64_t dev, ino, nlink;
+  uint32_t mode, uid, gid, pad;
+  uint64_t rdev;
+  int64_t size, blockSize, blocks;
+  uint64_t atime, atimeNs, mtime, mtimeNs, ctime, ctimeNs;
+  int64_t unused[3];
+};
+static_assert(sizeof(X86Stat) == 144);
+
+int64_t fileStatus(int64_t result, const struct stat& st, uint64_t out) {
+  if (result < 0) return result;
+  X86Stat x{};
+  x.dev = st.st_dev; x.ino = st.st_ino; x.nlink = st.st_nlink; x.mode = st.st_mode; x.uid = st.st_uid; x.gid = st.st_gid;
+  x.rdev = st.st_rdev; x.size = st.st_size; x.blockSize = st.st_blksize; x.blocks = st.st_blocks;
+  x.atime = uint64_t(st.st_atim.tv_sec); x.atimeNs = uint64_t(st.st_atim.tv_nsec);
+  x.mtime = uint64_t(st.st_mtim.tv_sec); x.mtimeNs = uint64_t(st.st_mtim.tv_nsec);
+  x.ctime = uint64_t(st.st_ctim.tv_sec); x.ctimeNs = uint64_t(st.st_ctim.tv_nsec);
+  memcpy(reinterpret_cast<void*>(out), &x, sizeof x);
+  return result;
+}
+
+int64_t statAt(int64_t dir, uint64_t path, uint64_t out, uint64_t flags) {
+  struct stat st;
+  return fileStatus(hostCall(SYS_newfstatat, uint64_t(dir), path, reinterpret_cast<uint64_t>(&st), flags), st, out);
+}
+
+bool isOwnProgram(uint64_t path) {
+  auto* p = reinterpret_cast<const char*>(path);
+  return p && !strcmp(p, "/proc/self/exe") && !g_program.path.empty();
+}
+uint64_t realPath(uint64_t path) { return isOwnProgram(path) ? reinterpret_cast<uint64_t>(g_program.path.c_str()) : path; }
+
+int64_t readLink(int64_t dir, uint64_t path, uint64_t out, uint64_t size) {
+  if (!isOwnProgram(path)) return hostCall(SYS_readlinkat, uint64_t(dir), path, out, size);
+  uint64_t n = std::min<uint64_t>(size, g_program.path.size());
+  memcpy(reinterpret_cast<void*>(out), g_program.path.data(), n);
+  return int64_t(n);
+}
+
+int64_t fileControl(uint64_t fd, uint64_t command, uint64_t arg) {
+  if (command == F_SETFL) arg = openFlags(arg, true);
+  int64_t r = hostCall(SYS_fcntl, fd, command, arg);
+  return command == F_GETFL && r >= 0 ? int64_t(openFlags(uint64_t(r), false)) : r;
+}
+
+// ---- waiting
+
+struct __attribute__((packed)) X86Event { uint32_t events; uint64_t data; };
+
+int64_t epollControl(uint64_t epoll, uint64_t op, uint64_t fd, uint64_t event) {
+  epoll_event e{};
+  if (event) {
+    X86Event x;
+    memcpy(&x, reinterpret_cast<void*>(event), sizeof x);
+    e.events = x.events;
+    e.data.u64 = x.data;
+  }
+  return hostCall(SYS_epoll_ctl, epoll, op, fd, event ? reinterpret_cast<uint64_t>(&e) : 0);
+}
+
+int64_t epollWait(uint64_t epoll, uint64_t out, uint64_t count, uint64_t timeout, uint64_t mask, uint64_t maskSize) {
+  if (int64_t(int32_t(count)) <= 0) return -EINVAL;
+  std::vector<epoll_event> events(std::min<uint64_t>(count, 4096));
+  int64_t n = hostCall(SYS_epoll_pwait, epoll, reinterpret_cast<uint64_t>(events.data()), events.size(), timeout, mask, maskSize);
+  for (int64_t i = 0; i < n; i++) {
+    X86Event x{events[size_t(i)].events, events[size_t(i)].data.u64};
+    memcpy(reinterpret_cast<void*>(out + uint64_t(i) * sizeof x), &x, sizeof x);
+  }
+  return n;
+}
+
+int64_t pollMs(uint64_t fds, uint64_t count, int32_t ms) {
+  timespec t{ms / 1000, ms % 1000 * 1000000L};
+  return hostCall(SYS_ppoll, fds, count, ms < 0 ? 0 : reinterpret_cast<uint64_t>(&t), 0, 8);
+}
+
+int64_t select(uint64_t n, uint64_t r, uint64_t w, uint64_t x, uint64_t timeout) {
+  timespec t{};
+  if (timeout) {
+    int64_t tv[2];
+    memcpy(tv, reinterpret_cast<void*>(timeout), sizeof tv);
+    t = {tv[0], tv[1] * 1000};
+  }
+  int64_t result = hostCall(SYS_pselect6, n, r, w, x, timeout ? reinterpret_cast<uint64_t>(&t) : 0, 0);
+  if (timeout) {
+    int64_t tv[2] = {t.tv_sec, t.tv_nsec / 1000};
+    memcpy(reinterpret_cast<void*>(timeout), tv, sizeof tv);
+  }
+  return result;
+}
+
+int64_t archControl(GuestState* s, uint64_t code, uint64_t address) {
+  auto put = [&](uint64_t v) { memcpy(reinterpret_cast<void*>(address), &v, 8); return 0; };
+  switch (code) {
+    case 0x1001: s->gs_base = address; return 0;
+    case 0x1002: s->fs_base = address; return 0;
+    case 0x1003: return put(s->fs_base);
+    case 0x1004: return put(s->gs_base);
+    default: return -EINVAL;
+  }
+}
+
+int64_t name(uint64_t out) {
+  int64_t r = hostCall(SYS_uname, out);
+  if (r == 0) strcpy(reinterpret_cast<utsname*>(out)->machine, "x86_64");
+  return r;
+}
+
+[[noreturn]] void endThread(uint64_t code) {
+  Thread* t = t_thread;
+  if (t && !t->isMain) monarch_setjmp_resume(t->exitPlace);
+  for (;;) hostCall(SYS_exit, code);  // the process goes on while other threads run
+}
+
+int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+  constexpr uint64_t kHere = uint64_t(AT_FDCWD);
+#define SAME(n) case x86::n: return hostCall(SYS_##n, a, b, c, d, e, f);
+  switch (nr) {
+    // Equal except for the number.
+    SAME(read) SAME(write) SAME(close) SAME(lseek) SAME(ioctl) SAME(pread64) SAME(pwrite64) SAME(readv) SAME(writev) SAME(preadv) SAME(pwritev)
+    SAME(preadv2) SAME(pwritev2) SAME(sched_yield) SAME(mremap) SAME(msync) SAME(mincore) SAME(madvise) SAME(shmget) SAME(shmat) SAME(shmctl) SAME(shmdt)
+    SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket) SAME(connect)
+    SAME(accept) SAME(accept4) SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown) SAME(bind)
+    SAME(listen) SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
+    SAME(semget) SAME(semop) SAME(semctl) SAME(semtimedop) SAME(flock) SAME(fsync) SAME(fdatasync) SAME(truncate) SAME(ftruncate) SAME(getcwd)
+    SAME(chdir) SAME(fchdir) SAME(fchmod) SAME(fchmodat) SAME(fchown) SAME(fchownat) SAME(umask) SAME(gettimeofday) SAME(getrlimit) SAME(setrlimit)
+    SAME(prlimit64) SAME(getrusage) SAME(sysinfo) SAME(times) SAME(getuid) SAME(getgid) SAME(geteuid) SAME(getegid) SAME(setpgid) SAME(getpgid)
+    SAME(getppid) SAME(getsid) SAME(setsid) SAME(getgroups) SAME(getresuid) SAME(getresgid) SAME(rt_sigpending) SAME(rt_sigtimedwait) SAME(rt_sigqueueinfo)
+    SAME(rt_sigsuspend) SAME(statfs) SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
+    SAME(sched_getscheduler) SAME(sched_get_priority_max) SAME(sched_get_priority_min) SAME(sched_rr_get_interval) SAME(sched_setaffinity)
+    SAME(sched_getaffinity) SAME(sched_setattr) SAME(sched_getattr) SAME(mlock) SAME(munlock) SAME(mlockall) SAME(munlockall) SAME(mlock2) SAME(prctl)
+    SAME(gettid) SAME(tkill) SAME(tgkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
+    SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_gettime) SAME(clock_getres) SAME(clock_nanosleep) SAME(ioprio_get)
+    SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_add_watch) SAME(inotify_rm_watch) SAME(mkdirat) SAME(mknodat) SAME(unlinkat) SAME(renameat)
+    SAME(renameat2) SAME(linkat) SAME(symlinkat) SAME(faccessat) SAME(pselect6) SAME(ppoll) SAME(set_robust_list) SAME(get_robust_list) SAME(splice)
+    SAME(tee) SAME(utimensat) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
+    SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(statx) SAME(membarrier) SAME(getxattr)
+    SAME(lgetxattr) SAME(fgetxattr) SAME(listxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
+#undef SAME
+    // Old calls that ARM64 only has in their newer form.
+    case x86::open: return hostCall(SYS_openat, kHere, realPath(a), openFlags(b, true), c);
+    case x86::creat: return hostCall(SYS_openat, kHere, a, O_CREAT | O_WRONLY | O_TRUNC, b);
+    case x86::openat: return hostCall(SYS_openat, a, realPath(b), openFlags(c, true), d);
+    case x86::access: return hostCall(SYS_faccessat, kHere, realPath(a), b);
+    case x86::pipe: return hostCall(SYS_pipe2, a, 0);
+    case x86::dup2: return a == b ? (hostCall(SYS_fcntl, a, F_GETFD) < 0 ? -EBADF : int64_t(b)) : hostCall(SYS_dup3, a, b, 0);
+    case x86::rename: return hostCall(SYS_renameat, kHere, a, kHere, b);
+    case x86::mkdir: return hostCall(SYS_mkdirat, kHere, a, b);
+    case x86::rmdir: return hostCall(SYS_unlinkat, kHere, a, AT_REMOVEDIR);
+    case x86::unlink: return hostCall(SYS_unlinkat, kHere, a, 0);
+    case x86::link: return hostCall(SYS_linkat, kHere, a, kHere, b, 0);
+    case x86::symlink: return hostCall(SYS_symlinkat, a, kHere, b);
+    case x86::chmod: return hostCall(SYS_fchmodat, kHere, a, b);
+    case x86::chown: return hostCall(SYS_fchownat, kHere, a, b, c, 0);
+    case x86::lchown: return hostCall(SYS_fchownat, kHere, a, b, c, AT_SYMLINK_NOFOLLOW);
+    case x86::mknod: return hostCall(SYS_mknodat, kHere, a, b, c);
+    case x86::readlink: return readLink(AT_FDCWD, a, b, c);
+    case x86::readlinkat: return readLink(int64_t(a), b, c, d);
+    case x86::getpgrp: return hostCall(SYS_getpgid, 0);
+    case x86::pause: return hostCall(SYS_ppoll, 0, 0, 0, 0, 0);
+    case x86::poll: return pollMs(a, b, int32_t(c));
+    case x86::select: return select(a, b, c, d, e);
+    case x86::epoll_create: return hostCall(SYS_epoll_create1, 0);
+    case x86::epoll_wait: return epollWait(a, b, c, d, 0, 8);
+    case x86::epoll_pwait: return epollWait(a, b, c, d, e, f);
+    case x86::epoll_ctl: return epollControl(a, b, c, d);
+    case x86::inotify_init: return hostCall(SYS_inotify_init1, 0);
+    case x86::eventfd: return hostCall(SYS_eventfd2, a, 0);
+    case x86::signalfd: return hostCall(SYS_signalfd4, a, b, c, 0);
+    case x86::time: {
+      timespec t;
+      hostCall(SYS_clock_gettime, CLOCK_REALTIME, reinterpret_cast<uint64_t>(&t));
+      if (a) memcpy(reinterpret_cast<void*>(a), &t.tv_sec, 8);
+      return t.tv_sec;
+    }
+    case x86::alarm: {
+      int64_t v[4] = {0, 0, int64_t(uint32_t(a)), 0}, old[4] = {};
+      hostCall(SYS_setitimer, 0, reinterpret_cast<uint64_t>(v), reinterpret_cast<uint64_t>(old));
+      return old[2] + (old[3] ? 1 : 0);
+    }
+    // Different flags or structures.
+    case x86::stat: return statAt(AT_FDCWD, realPath(a), b, 0);
+    case x86::lstat: return statAt(AT_FDCWD, a, b, AT_SYMLINK_NOFOLLOW);
+    case x86::newfstatat: return statAt(int64_t(a), realPath(b), c, d);
+    case x86::fstat: { struct stat st; return fileStatus(hostCall(SYS_fstat, a, reinterpret_cast<uint64_t>(&st)), st, b); }
+    case x86::fcntl: return fileControl(a, b, c);
+    case x86::uname: return name(a);
+    case x86::arch_prctl: return archControl(s, a, b);
+    // Memory, threads and signals.
+    case x86::brk: return int64_t(setBreak(a));
+    case x86::mmap: return mapMemory(a, b, c, d, e, f);
+    case x86::munmap: return unmapMemory(a, b);
+    case x86::mprotect: return hostCall(SYS_mprotect, a, b, c & ~uint64_t(PROT_EXEC));
+    case x86::set_tid_address: if (t_thread) t_thread->clearTid = reinterpret_cast<uint32_t*>(a); return hostCall(SYS_gettid);
+    case x86::rt_sigaction: return setAction(a, b, c, d);
+    case x86::rt_sigprocmask: return setMask(a, b, c, d);
+    case x86::sigaltstack: return setAltStack(a, b);
+    case x86::fork: case x86::vfork: return startProcess(s, {SIGCHLD, 0, 0, 0, 0, 0, 0, 0}, 0);
+    case x86::execve: return hostCall(SYS_execve, realPath(a), b, c);
+    case x86::exit: endThread(a);
+    case x86::exit_group: for (;;) hostCall(SYS_exit_group, a);
+    case x86::rseq: return -ENOSYS;  // glibc then does without it
+  }
+  if (nr >= 424 && nr != x86::clone3) return hostCall(long(nr), a, b, c, d, e, f);  // newer calls have one number everywhere
+  static std::atomic<bool> reported[512];
+  if (nr < 512 && !reported[nr].exchange(true)) fprintf(stderr, "monarch: system call %llu is not supported\n", (unsigned long long)nr);
+  return -ENOSYS;
+}
+
+}  // namespace
+}  // namespace monarch_runtime
+
+using namespace monarch_runtime;
+
+extern "C" {
+
+uint64_t monarch_syscall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+  static const bool trace = getenv("MONARCH_TRACE");
+  int64_t r = dispatchCall(s, nr, a, b, c, d, e, f);
+  if (trace) fprintf(stderr, "[%lld] syscall %llu(%llx, %llx, %llx, %llx, %llx, %llx) = %lld\n", (long long)hostCall(SYS_gettid), (unsigned long long)nr, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long long)e, (unsigned long long)f, (long long)r);
+  return uint64_t(r);
+}
+
+uint64_t monarch_clone(GuestState* s, uint64_t resume) {
+  CloneArgs a{};
+  if (s->gpr[G_RAX] == x86::clone3) memcpy(&a, reinterpret_cast<void*>(s->gpr[G_RDI]), sizeof a);
+  else a = {s->gpr[G_RDI], 0, s->gpr[10], s->gpr[G_RDX], 0, s->gpr[G_RSI], 0, s->gpr[8]};
+  if (a.flags & CLONE_VM && !(a.flags & CLONE_VFORK)) return uint64_t(startThread(s, a, resume));
+  return uint64_t(startProcess(s, a, resume));
+}
+
+}  // extern "C"

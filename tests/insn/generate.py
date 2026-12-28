@@ -55,6 +55,9 @@ for w, (a, c, r9) in R.items():
         case(f"popcnt {a}, {m}")
         for op in ("bt", "bts", "btr", "btc"):
             case(f"{op} {a}, 5", CF); case(f"{op} {a}, {c}", CF); case(f"{op} {m}, 7", CF)
+            case(f"movsx {c}, cl\n {op} {P[w]} ptr [r15+64], {c}", CF)
+            if op != "bt":
+                case(f"lock {op} {m}, 6", CF); case(f"movsx {c}, cl\n lock {op} {P[w]} ptr [r15+64], {c}", CF)
         case(f"cmovb {a}, {c}"); case(f"cmovg {a}, {m}"); case(f"cmp {a}, {c}\n cmovle {a}, {c}")
     if w > 16:
         for op in ("shld", "shrd"):
@@ -62,6 +65,7 @@ for w, (a, c, r9) in R.items():
             case(f"{op} {m}, rdx, cl" if w == 64 else f"{op} {m}, edx, cl", 0)
         case(f"bswap {a}")
         case(f"lea {a}, [rcx+rdx*4-0x44]"); case(f"lea {a}, [r9+rsi]")
+        case(f"lea {a}, [ecx+edx*4-0x44]"); case(f"lea {a}, [r9d-1]")
 
 for op in ("movzx eax, cl", "movzx eax, ch", "movzx ax, cl", "movsx eax, cx", "movsx rax, cl", "movsxd rax, ecx", "movzx r9d, word ptr [r15+3]",
            "movsx rdx, byte ptr [r15+9]", "mov ah, cl", "mov al, bh", "mov ax, cx", "mov eax, ecx", "lea rdx, [r15]\n mov byte ptr [rdx+1], ah", "mov r9, 0x123456789abcdef0",
@@ -266,6 +270,26 @@ for op in ("fxch st(1)", "fxch st(2)", "fchs", "fabs", "fst st(2)", "fstp st(2)"
     x87(f"fldz\n fld {A}\n fld {B}\n {op}\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, "x")
     x87(f"fldz\n fld {A}\n fld {B}\n {op}\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, "y")
 x87("mov word ptr [r15], cx\n and word ptr [r15], 0x0f3f\n fldcw word ptr [r15]\n fnstcw word ptr [r15+2]")
+for op in ("fprem1\n fnstsw ax\n and eax, 0x7f00", "fscale", "fxtract"):
+    for kind in "xy":
+        x87(f"fldz\n fld {A}\n fld {B}\n {op}\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, kind)
+        x87(f"fldz\n fild word ptr [r15+20]\n fidiv word ptr [r15+22]\n fild word ptr [r15+24]\n {op}\n fstp {OUT}\n fstp tbyte ptr [r15+80]", ALL, kind)
+for op in ("fldpi", "fldl2t", "fldl2e", "fldlg2", "fldln2"):
+    x87(f"{op}\n fstp {OUT}")
+# Processors differ in the last bits of these, so the result is compared as a float.
+OPERANDS = "fild word ptr [r15+20]\n fild word ptr [r15+22]\n fidiv word ptr [r15+24]\n"
+for op in ("fpatan", "fabs\n fyl2x", "fsin", "fcos", "fsincos\n fstp dword ptr [r15+80]", "fptan\n fstp dword ptr [r15+80]"):
+    x87(f"{OPERANDS} {op}\n fstp dword ptr [r15+64]")
+for op in ("f2xm1", "fyl2xp1"):
+    x87(f"fild word ptr [r15+20]\n fild word ptr [r15+22]\n fidiv dword ptr [r15+100]\n {op}\n fstp dword ptr [r15+64]".replace("fidiv dword ptr [r15+100]", "mov dword ptr [r15+100], 140000\n fidiv dword ptr [r15+100]"))
+x87("fldz\n fld1\n fldcw word ptr [r15+20]\n fnstenv [r15+64]\n mov dword ptr [r15+72], 0\n mov dword ptr [r15+76], 0\n mov dword ptr [r15+80], 0\n mov dword ptr [r15+84], 0\n mov dword ptr [r15+88], 0\n fnstcw word ptr [r15]".replace("fldcw word ptr [r15+20]", "and word ptr [r15+20], 0x0f3f\n or word ptr [r15+20], 0x3f\n fldcw word ptr [r15+20]"))
+x87("fld1\n fldz\n fnstenv [r15+64]\n fstp st(0)\n fldenv [r15+64]\n fnstsw word ptr [r15]\n and word ptr [r15], 0x3800\n mov dword ptr [r15+72], 0\n mov dword ptr [r15+76], 0\n mov dword ptr [r15+80], 0\n mov dword ptr [r15+84], 0\n mov dword ptr [r15+88], 0")
+case("sub rsp, 536\n and rsp, -16\n fxsave [rsp]\n pxor xmm3, xmm3\n paddb xmm9, xmm1\n mov rdx, [rsp+168]\n mov rcx, [rsp+400]\n fxrstor [rsp]\n add rsp, 536".replace("sub rsp, 536\n and rsp, -16\n", "mov r9, rsp\n sub rsp, 536\n and rsp, -16\n").replace("add rsp, 536", "mov rsp, r9"))
+for w in ("b", "w", "d", "q"):
+    case(f"lea rsi, [r15+80]\n lea rdi, [r15+88]\n mov ecx, 7\n std\n rep movs{w}\n cld")
+    case(f"lea rdi, [r15+88]\n mov ecx, 5\n std\n rep stos{w}\n cld")
+case("lea rdi, [r15+88]\n lea rsi, [r15+33]\n std\n movsb\n movsd\n cld")
+case("and ecx, 1\n jrcxz 1f\n inc rax\n1: nop"); case("shl rcx, 31\n jecxz 1f\n inc rax\n1: nop", 0)
 x87("fldz\n fld1\n fnstsw word ptr [r15]\n and word ptr [r15], 0x3800")
 
 with open(sys.argv[1], "w") as s:

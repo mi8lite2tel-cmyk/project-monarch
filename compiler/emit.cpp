@@ -1,5 +1,7 @@
 #include "emit.h"
 
+#include "../runtime/guest_state.h"
+
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -51,59 +53,94 @@ void compile(Module& m, TargetMachine& tm, const std::string& path, bool dumpIr)
   pm.run(m);
 }
 
-// Code monarchc cannot translate yet is handed to the runtime.
-void emitStub(Module& m, uint64_t addr, uint64_t base) {
+llvm::Function* newEntry(Module& m, uint64_t addr) {
   if (auto* old = m.getFunction(functionName(addr))) old->setName("replaced");
   auto& c = m.getContext();
   IRBuilder<> b(c);
   auto* t = FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false);
   auto* fn = llvm::Function::Create(t, GlobalValue::ExternalLinkage, functionName(addr), m);
   fn->setVisibility(GlobalValue::HiddenVisibility);
-  b.SetInsertPoint(BasicBlock::Create(c, "", fn));
+  fn->setUWTableKind(UWTableKind::Sync);
+  if (auto* old = m.getFunction("replaced")) { old->replaceAllUsesWith(fn); old->eraseFromParent(); }
+  return fn;
+}
+
+// Code monarchc cannot translate yet is handed to the runtime.
+void emitStub(Module& m, uint64_t addr, uint64_t base) {
+  auto* fn = newEntry(m, addr);
+  IRBuilder<> b(BasicBlock::Create(m.getContext(), "", fn));
   auto to = m.getOrInsertFunction("monarch_fallback", FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getInt64Ty()}, false));
   Value* a = base ? (Value*)b.getInt64(addr) : b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), imageSymbol(m), addr), b.getInt64Ty());
   b.CreateCall(to, {fn->getArg(0), a})->setTailCall();
   b.CreateRetVoid();
-  if (auto* old = m.getFunction("replaced")) { old->replaceAllUsesWith(fn); old->eraseFromParent(); }
 }
 
-void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions) {
+// A function that a routine of the runtime replaces. It returns like x86 `ret`.
+void emitReplacement(Module& m, uint64_t addr, const std::string& routine) {
+  auto* fn = newEntry(m, addr);
+  IRBuilder<> b(BasicBlock::Create(m.getContext(), "", fn));
+  Value* s = fn->getArg(0);
+  b.CreateCall(m.getOrInsertFunction(routine, FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false)), {s});
+  Value* spField = b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, offsetof(GuestState, gpr) + 8 * G_RSP);
+  Value* sp = b.CreateLoad(b.getInt64Ty(), spField);
+  b.CreateStore(b.CreateAlignedLoad(b.getInt64Ty(), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, offsetof(GuestState, rip)));
+  b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), spField);
+  b.CreateRetVoid();
+}
+
+void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions, bool program) {
   auto& c = m.getContext();
   IRBuilder<> b(c);
-  Type *i64 = b.getInt64Ty(), *ptr = b.getPtrTy();
-  auto define = [&](Constant* init, const char* name, bool constant) {
-    auto* g = new GlobalVariable(m, init->getType(), constant, GlobalValue::ExternalLinkage, init, name);
-    g->setVisibility(GlobalValue::HiddenVisibility);
-    return g;
-  };
-  auto table = [&](StructType* t, std::vector<Constant*>& rows, const char* name, const char* count) {
-    define(b.getInt64(rows.size()), count, true);
-    if (rows.empty()) rows.push_back(Constant::getNullValue(t));
-    define(ConstantArray::get(ArrayType::get(t, rows.size()), rows), name, true);
+  auto *i32 = b.getInt32Ty(), *i64 = b.getInt64Ty();
+  auto* ptr = b.getPtrTy();
+  auto table = [&](StructType* t, const std::vector<Constant*>& rows) -> Constant* {
+    if (rows.empty()) return ConstantPointerNull::get(ptr);
+    auto* type = ArrayType::get(t, rows.size());
+    return new GlobalVariable(m, type, true, GlobalValue::InternalLinkage, ConstantArray::get(type, rows), "");
   };
   // The guest image sits next to the code, so rip-relative operands become ADRP+ADD.
-  StringRef raw(reinterpret_cast<const char*>(img.bytes().data()), img.bytes().size());
-  auto* image = define(ConstantDataArray::getString(c, raw, false), "__monarch_image", false);
-  image->setAlignment(Align(16384));
-  define(b.getInt64(raw.size()), "__monarch_image_size", true);
-  define(b.getInt64(img.base()), "__monarch_image_base", true);
+  constexpr uint64_t kPage = 16384;
+  uint64_t size = (img.bytes().size() + kPage - 1) / kPage * kPage;
+  auto* imageType = ArrayType::get(b.getInt8Ty(), size);
+  Constant* content = ConstantAggregateZero::get(imageType);
+  if (!program) {
+    std::vector<uint8_t> bytes = img.bytes();
+    bytes.resize(size);
+    content = ConstantDataArray::get(c, bytes);
+  }
+  auto* image = new GlobalVariable(m, imageType, false, GlobalValue::ExternalLinkage, content, "__monarch_image");
+  image->setVisibility(GlobalValue::HiddenVisibility);
+  image->setAlignment(Align(kPage));
 
-  std::vector<Constant*> rows;
-  auto* ft = StructType::get(c, {i64, ptr});
+  auto* type = StructType::get(c, {i32, i32, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, i64});
+  auto* module = new GlobalVariable(m, type, false, GlobalValue::ExternalLinkage, nullptr, "monarch_module");
+  module->setVisibility(GlobalValue::HiddenVisibility);
+
+  std::vector<Constant*> relocations, imports;
   auto* sig = FunctionType::get(b.getVoidTy(), {ptr}, false);
-  for (uint64_t a : functions)
-    rows.push_back(ConstantStruct::get(ft, {b.getInt64(a - img.base()), cast<Constant>(m.getOrInsertFunction(functionName(a), sig).getCallee())}));
-  table(ft, rows, "__monarch_functions", "__monarch_function_count");
-
-  rows.clear();
-  auto* rt = StructType::get(c, {i64, i64});
-  for (auto& r : img.relocations) rows.push_back(ConstantStruct::get(rt, {b.getInt64(r.offset - img.base()), b.getInt64(r.addend - img.base())}));
-  table(rt, rows, "__monarch_relocations", "__monarch_relocation_count");
-
-  rows.clear();
-  auto* it = StructType::get(c, {i64, ptr, i64});
-  for (auto& r : img.imports) rows.push_back(ConstantStruct::get(it, {b.getInt64(r.offset - img.base()), b.CreateGlobalString(r.name, "", 0, &m), b.getInt64(r.addend)}));
-  table(it, rows, "__monarch_imports", "__monarch_import_count");
+  auto* entryType = StructType::get(c, {i32, i32});
+  auto* entriesType = ArrayType::get(entryType, functions.size());
+  auto* entries = new GlobalVariable(m, entriesType, true, GlobalValue::InternalLinkage, nullptr, "");
+  std::vector<Constant*> rows;
+  for (uint64_t a : functions) {
+    auto* fn = cast<llvm::Function>(m.getOrInsertFunction(functionName(a), sig).getCallee());
+    fn->setVisibility(GlobalValue::HiddenVisibility);
+    Constant* at[] = {b.getInt64(0), b.getInt64(rows.size()), b.getInt32(1)};
+    rows.push_back(ConstantStruct::get(entryType, {b.getInt32(uint32_t(a - img.base())), distance(fn, ConstantExpr::getInBoundsGetElementPtr(entriesType, entries, at))}));
+  }
+  entries->setInitializer(ConstantArray::get(entriesType, rows));
+  auto* relocationType = StructType::get(c, {i64, i64});
+  auto* importType = StructType::get(c, {i64, ptr, i64});
+  if (!program) {
+    for (auto& r : img.relocations) relocations.push_back(ConstantStruct::get(relocationType, {b.getInt64(r.offset - img.base()), b.getInt64(r.addend - img.base())}));
+    for (auto& r : img.imports) imports.push_back(ConstantStruct::get(importType, {b.getInt64(r.offset - img.base()), b.CreateGlobalString(r.name, "", 0, &m), b.getInt64(r.addend)}));
+  }
+  module->setInitializer(ConstantStruct::get(type, {
+      b.getInt32(MONARCH_ABI), b.getInt32(program), b.getInt64(img.fileHash()), image, b.getInt64(size), b.getInt64(img.base()),
+      entries, b.getInt64(rows.size()), table(relocationType, relocations), b.getInt64(relocations.size()),
+      table(importType, imports), b.getInt64(imports.size()), b.getInt64(0)}));
+  // The only symbol a shared module exports.
+  if (program) new GlobalVariable(m, ptr, true, GlobalValue::ExternalLinkage, module, "monarch_export");
 }
 
 }  // namespace
@@ -119,6 +156,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   auto found = [&](uint64_t a) { if (img.isCode(a) && seen.insert(a).second) queue.push_back(a); };
   for (auto& [a, r] : img.unwindRanges()) found(a);
   for (auto& [n, a] : img.symbols) found(a);
+  for (uint64_t a : img.exported) found(a);
   for (auto& r : img.relocations) if (img.isCode(r.addend) && !img.unwindRange(r.addend)) found(r.addend);
   std::map<uint64_t, Function> all;
   while (!queue.empty()) {
@@ -126,6 +164,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
     queue.pop_front();
     auto& f = all[a] = buildCfg(img, a);
     for (uint64_t t : f.callees) found(t);
+    for (uint64_t t : f.threadStarts) found(t);
   }
   BuildReport rep;
   rep.functions = all.size();
@@ -166,7 +205,8 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
       } catch (LiftError& e) {
         std::lock_guard g(mu);
         unsupported.insert(order[i]);
-        rep.failures[e.what()]++;
+        auto& f = rep.failures[e.what()];
+        if (!f.functions++ || e.at < f.example) f.example = e.at;
       }
     }
   });
@@ -175,6 +215,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   // Pass 2: whole-program analysis of how functions use registers.
   ContractOptions co;
   co.observeAll = o.lift.keepFlags;
+  co.specials = findSpecials(img, all);
   Contracts contracts = deriveContracts(img, all, unsupported, co);
   std::vector<uint64_t> entries;  // functions reachable through monarch_dispatch
   std::vector<uint64_t> emitted;
@@ -203,10 +244,11 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
     Module m("monarch", c);
     LiftStats st;
     if (n == chunks) {
-      emitData(m, img, entries);
+      emitData(m, img, entries, o.program);
     } else {
       for (size_t i = n * kChunk; i < std::min(emitted.size(), (n + 1) * kChunk); i++) {
         uint64_t a = emitted[i];
+        if (auto r = co.specials.replaced.find(a); r != co.specials.replaced.end()) { emitReplacement(m, a, r->second); continue; }
         if (!all.at(a).error.empty()) { emitStub(m, a, img.base()); continue; }
         LiftStats one;
         LiftOptions lo = o.lift;

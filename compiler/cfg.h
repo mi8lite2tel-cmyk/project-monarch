@@ -51,6 +51,7 @@ struct Insn {
    public:
     Operands() = default;
     Operands(const ZydisDecodedOperand* from, unsigned count);
+    static Operands jump(int64_t distance);
     const Operand& operator[](unsigned i) const { return i < list_.size() ? list_[i] : kNone; }
    private:
     static const Operand kNone;
@@ -59,6 +60,7 @@ struct Insn {
   uint64_t addr = 0;
   Details d{};
   Operands op;
+  bool startsThread = false;  // a clone system call: the new thread continues after it
   uint64_t next() const { return addr + d.length; }
   // Target of a direct branch or call.
   std::optional<uint64_t> target() const;
@@ -69,9 +71,12 @@ struct Function {
   std::map<uint64_t, Insn> insns;
   std::set<uint64_t> leaders;                           // first instruction of each basic block
   std::map<uint64_t, std::vector<uint64_t>> switches;   // indirect jump -> known targets
+  std::set<uint64_t> openJumps;                         // switches whose list is a guess: the jump may also leave the function
   std::set<uint64_t> privateStack;                      // instructions whose memory operand is a private stack slot
   bool frameEscapes = false;
+  std::map<uint64_t, uint64_t> pads;                    // call -> code that handles its exceptions, 0: they must not get out
   std::set<uint64_t> callees;                           // direct calls and tail jumps
+  std::set<uint64_t> threadStarts;                      // where threads created here begin
   std::string error;                                    // set when the code cannot be followed
 };
 

@@ -1,6 +1,8 @@
 #include "cfg.h"
 
 #include <algorithm>
+#include <set>
+#include <utility>
 
 namespace monarch {
 
@@ -24,6 +26,16 @@ Insn::Operands::Operands(const ZydisDecodedOperand* from, unsigned count) : list
     if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) t.mem = {o.mem.base, o.mem.index, o.mem.segment, o.mem.scale, {o.mem.disp.value}};
     if (o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { t.imm.is_relative = o.imm.is_relative; t.imm.value.u = o.imm.value.u; }
   }
+}
+
+Insn::Operands Insn::Operands::jump(int64_t distance) {
+  Operands o;
+  o.list_.resize(1);
+  o.list_[0].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+  o.list_[0].visibility = ZYDIS_OPERAND_VISIBILITY_EXPLICIT;
+  o.list_[0].imm.is_relative = true;
+  o.list_[0].imm.value.s = distance;
+  return o;
 }
 
 namespace {
@@ -50,6 +62,61 @@ bool decode(const ElfImage& img, uint64_t a, uint64_t limit, Insn& out) {
 int gprIndex(ZydisRegister r) {
   ZydisRegister w = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r);
   return w >= ZYDIS_REGISTER_RAX && w <= ZYDIS_REGISTER_R15 ? w - ZYDIS_REGISTER_RAX : -1;
+}
+
+// Follows the index of a jump table back to the comparison or mask that limits
+// it. Returns the number of possible values, or 0 when nothing is found.
+uint64_t indexBound(const Function& f, uint64_t at, ZydisRegister index) {
+  auto wide = [](ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r); };
+  auto same = [](const Operand& a, const Operand& b) {
+    return a.type == ZYDIS_OPERAND_TYPE_MEMORY && b.type == ZYDIS_OPERAND_TYPE_MEMORY && a.mem.base == b.mem.base && a.mem.index == b.mem.index && a.mem.disp.value == b.mem.disp.value;
+  };
+  std::set<ZydisRegister> names{wide(index)};  // registers that hold the index here
+  std::optional<Operand> slot;                 // memory that holds it
+  auto holds = [&](const Operand& o) {
+    return o.type == ZYDIS_OPERAND_TYPE_REGISTER ? names.count(wide(o.reg.value)) != 0 : slot && same(*slot, o);
+  };
+  std::set<uint64_t> seen;
+  auto it = f.insns.find(at);
+  for (int n = 0; n < 60 && it != f.insns.end(); n++) {
+    // One instruction back, over a jump if the code before does not lead here.
+    auto before = it == f.insns.begin() ? f.insns.end() : std::prev(it);
+    uint64_t to = it->first;
+    bool taken = false;
+    if (before == f.insns.end() || before->second.next() != to || before->second.d.meta.category == ZYDIS_CATEGORY_UNCOND_BR || before->second.d.meta.category == ZYDIS_CATEGORY_RET) {
+      if (!seen.insert(to).second) return 0;
+      before = std::find_if(f.insns.begin(), f.insns.end(), [&](auto& e) { return e.second.target() == to && e.second.d.mnemonic != ZYDIS_MNEMONIC_CALL; });
+      if (before == f.insns.end()) return 0;
+      taken = true;
+    }
+    it = before;
+    auto& i = it->second;
+    auto mn = i.d.mnemonic;
+    if (i.d.meta.category == ZYDIS_CATEGORY_COND_BR) {
+      // The comparison stands right before the branch, give or take a few moves.
+      auto c = it;
+      for (int k = 0; k < 6 && c != f.insns.begin() && c->second.d.mnemonic != ZYDIS_MNEMONIC_CMP; k++) --c;
+      if (c->second.d.mnemonic != ZYDIS_MNEMONIC_CMP || !holds(c->second.op[0]) || c->second.op[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
+      uint64_t limit = c->second.op[1].imm.value.u;
+      if (mn == (taken ? ZYDIS_MNEMONIC_JBE : ZYDIS_MNEMONIC_JNBE)) return limit + 1;
+      if (mn == (taken ? ZYDIS_MNEMONIC_JB : ZYDIS_MNEMONIC_JNB)) return limit;
+      continue;
+    }
+    if (i.d.meta.category == ZYDIS_CATEGORY_CALL) {
+      for (int r : {0, 1, 2, 6, 7, 8, 9, 10, 11}) names.erase(ZydisRegister(ZYDIS_REGISTER_RAX + r));
+    } else if (i.op[0].type == ZYDIS_OPERAND_TYPE_REGISTER && holds(i.op[0]) && (i.op[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+      if (mn == ZYDIS_MNEMONIC_AND && i.op[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) return i.op[1].imm.value.u + 1;
+      names.erase(wide(i.op[0].reg.value));
+      if (mn == ZYDIS_MNEMONIC_MOV || mn == ZYDIS_MNEMONIC_MOVZX || mn == ZYDIS_MNEMONIC_MOVSX || mn == ZYDIS_MNEMONIC_MOVSXD) {
+        if (i.op[1].type == ZYDIS_OPERAND_TYPE_REGISTER) names.insert(wide(i.op[1].reg.value));
+        else if (i.op[1].type == ZYDIS_OPERAND_TYPE_MEMORY) slot = i.op[1];
+      }
+    } else if (mn == ZYDIS_MNEMONIC_MOV && i.op[0].type == ZYDIS_OPERAND_TYPE_REGISTER && holds(i.op[1])) {
+      names.insert(wide(i.op[0].reg.value));  // a copy made earlier: it may be the one that is compared
+    }
+    if (names.empty() && !slot) return 0;
+  }
+  return 0;
 }
 
 // Finds the jump table behind `jmp reg` or `jmp [table + index*8]`.
@@ -86,21 +153,7 @@ std::vector<uint64_t> readJumpTable(const ElfImage& img, const Function& f, cons
       table = i.next() + i.op[1].mem.disp.value + load->disp.value;
   }
   if (!table) return {};
-  uint64_t count = 0;
-  auto c = it;
-  for (int n = 0; n < 40 && c != f.insns.begin() && !count; n++) {
-    --c;
-    auto& i = c->second;
-    if (i.d.mnemonic == ZYDIS_MNEMONIC_CMP && i.op[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-      auto after = std::next(c);
-      while (after != f.insns.end() && after->second.d.meta.category != ZYDIS_CATEGORY_COND_BR && after->first < jmp.addr) ++after;
-      if (after == f.insns.end()) continue;
-      auto m = after->second.d.mnemonic;
-      if (m == ZYDIS_MNEMONIC_JNBE) count = i.op[1].imm.value.u + 1;
-      if (m == ZYDIS_MNEMONIC_JNB || m == ZYDIS_MNEMONIC_JB) count = i.op[1].imm.value.u;
-      if (m == ZYDIS_MNEMONIC_JBE) count = i.op[1].imm.value.u + 1;
-    }
-  }
+  uint64_t count = indexBound(f, it->first, load->index);
   bool bounded = count && count <= 4096;
   std::vector<uint64_t> out;
   const Range* fr = img.unwindRange(jmp.addr);
@@ -211,6 +264,7 @@ void analyseStack(Function& f) {
           (g == 4 ? s.sp : s.bp) = v;
         }
       }
+      if (auto pad = f.pads.find(i.addr); pad != f.pads.end() && pad->second) join(pad->second, s);
       auto cat = i.d.meta.category;
       if (cat == ZYDIS_CATEGORY_RET) break;
       if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
@@ -227,11 +281,75 @@ void analyseStack(Function& f) {
   if (!escapes) f.privateStack = std::move(slots);
 }
 
+// Calls whose exceptions this function handles, from its exception table.
+class PadFinder {
+ public:
+  explicit PadFinder(const ElfImage& img) : img(img) {}
+  // Empty: exceptions pass through. 0: the table does not allow any here, the program ends.
+  std::optional<uint64_t> operator()(const Insn& call) {
+    uint64_t at = call.next() - 1;
+    const Range* r = img.unwindRange(at);
+    const Handlers* h = r ? img.handlers(r->start) : nullptr;
+    if (!h) return {};
+    auto [it, fresh] = tables.try_emplace(r->start);
+    if (fresh) it->second = img.callSites(*r, *h);
+    for (auto& s : it->second) if (s.calls.contains(at)) return s.pad ? std::optional(s.pad) : std::nullopt;
+    return 0;
+  }
+
+ private:
+  const ElfImage& img;
+  std::map<uint64_t, std::vector<CallSite>> tables;
+};
+
+// The number of a system call is nearly always a constant loaded just before.
+std::optional<uint32_t> systemCallNumber(const Function& f, uint64_t at) {
+  auto it = f.insns.find(at);
+  for (int n = 0; n < 12 && it != f.insns.begin(); n++) {
+    --it;
+    auto& i = it->second;
+    if (i.op[0].type != ZYDIS_OPERAND_TYPE_REGISTER || gprIndex(i.op[0].reg.value) != 0 || !(i.op[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+    if (i.d.mnemonic == ZYDIS_MNEMONIC_MOV && i.op[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) return uint32_t(i.op[1].imm.value.u);
+    return {};
+  }
+  return {};
+}
+
 bool isTailJump(const ElfImage& img, const Function& f, uint64_t t, const std::set<uint64_t>& inlined) {
   if (t == f.entry || inlined.count(t)) return false;
   if (img.functionRange(f.entry).contains(t)) return false;
   const Range* r = img.unwindRange(t);
   return !r || r->start == t;
+}
+
+bool endsPath(const Insn& i) {
+  auto cat = i.d.meta.category;
+  auto mn = i.d.mnemonic;
+  return cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || mn == ZYDIS_MNEMONIC_UD2 || mn == ZYDIS_MNEMONIC_HLT || mn == ZYDIS_MNEMONIC_INT3;
+}
+
+uint64_t skipPadding(const ElfImage& img, uint64_t a, uint64_t limit) {
+  for (Insn i; decode(img, a, limit, i) && i.d.mnemonic == ZYDIS_MNEMONIC_NOP;) a = i.next();
+  return a;
+}
+
+// Code of this function that nothing reaches, although it does not follow a
+// call. Only a jump to a computed address can lead there.
+std::vector<uint64_t> unreachedCode(const ElfImage& img, const Function& f, uint64_t at) {
+  Range r = img.functionRange(at);
+  std::vector<uint64_t> out;
+  for (auto it = f.insns.lower_bound(r.start); it != f.insns.end() && it->first < r.end; ++it) {
+    auto next = std::next(it);
+    uint64_t end = next == f.insns.end() ? r.end : std::min(r.end, next->first);
+    if (!endsPath(it->second)) continue;
+    uint64_t start = skipPadding(img, it->second.next(), end);
+    // Data between functions seldom reads as code up to the next jump.
+    Insn i;
+    uint64_t a = start;
+    while (a < end && decode(img, a, r.end, i) && !endsPath(i)) a = i.next();
+    if (start < end && (a >= end || endsPath(i))) out.push_back(start);
+  }
+  return out;
 }
 
 }  // namespace
@@ -241,30 +359,86 @@ Function buildCfg(const ElfImage& img, uint64_t entry, const std::set<uint64_t>&
   f.entry = entry;
   std::vector<uint64_t> work{entry};
   f.leaders.insert(entry);
+  PadFinder findPad(img);
   auto branch = [&](uint64_t t) {
     if (isTailJump(img, f, t, inlined)) { f.callees.insert(t); return; }
     f.leaders.insert(t);
     work.push_back(t);
   };
-  while (!work.empty()) {
+  std::vector<uint64_t> unknown;  // jumps through a register without a table
+  for (;;) {
+    if (work.empty()) {
+      // `goto *label` in C. Exception handlers and the places after setjmp are
+      // marked for indirect jumps too, but are not reached from here.
+      std::set<uint64_t> others;
+      for (auto& [call, pad] : f.pads) others.insert(pad);
+      for (uint64_t jump : unknown) {
+        auto targets = img.labels(img.functionRange(jump));
+        std::erase_if(targets, [&](uint64_t t) {
+          auto before = f.insns.lower_bound(t);
+          return others.count(t) || (before != f.insns.begin() && std::prev(before)->second.next() == t && std::prev(before)->second.d.mnemonic == ZYDIS_MNEMONIC_CALL);
+        });
+        for (uint64_t t : unreachedCode(img, f, jump)) targets.push_back(t);
+        for (uint64_t t : targets) {
+          auto& known = f.switches[jump];
+          if (std::find(known.begin(), known.end(), t) != known.end()) continue;
+          known.push_back(t);
+          f.leaders.insert(t);
+          f.openJumps.insert(jump);
+          work.push_back(t);
+        }
+      }
+      if (work.empty()) break;
+    }
     uint64_t a = work.back();
     work.pop_back();
     const Range* r = img.unwindRange(a);
     uint64_t limit = r ? r->end : img.codeRange(a).end;
+    bool afterCall = false;
     while (!f.insns.count(a)) {
       Insn i;
-      if (a >= limit) break;  // falls off after a call that does not return
+      if (a >= limit) {
+        // Hand-written code runs on into the next function. After a call the
+        // end means that the call does not return.
+        uint64_t to = skipPadding(img, a, img.codeRange(a).end);
+        if (afterCall || !img.isCode(to)) break;
+        if (to == a) { limit = img.functionRange(a).end; continue; }  // only the unwind entry ends here, as in clone
+        i.addr = a;
+        i.d.mnemonic = ZYDIS_MNEMONIC_JMP;
+        i.d.operand_count = i.d.operand_count_visible = 1;
+        i.d.meta.category = ZYDIS_CATEGORY_UNCOND_BR;
+        i.op = Insn::Operands::jump(int64_t(to - a));
+        f.insns.emplace(a, i);
+        f.leaders.insert(a);
+        branch(to);
+        break;
+      }
       if (!decode(img, a, limit, i)) { f.error = "undecodable bytes"; return f; }
       f.insns.emplace(a, i);
       if (f.insns.size() > kMaxInsns) { f.error = "function too large"; return f; }
       auto cat = i.d.meta.category;
       auto mn = i.d.mnemonic;
-      if (cat == ZYDIS_CATEGORY_RET || mn == ZYDIS_MNEMONIC_UD2 || mn == ZYDIS_MNEMONIC_HLT || mn == ZYDIS_MNEMONIC_INT3) break;
-      if (mn == ZYDIS_MNEMONIC_CALL) if (auto t = i.target()) f.callees.insert(*t);
+      if (endsPath(i) && cat != ZYDIS_CATEGORY_UNCOND_BR) break;
+      afterCall = mn == ZYDIS_MNEMONIC_CALL;
+      if (afterCall) {
+        if (auto t = i.target()) f.callees.insert(*t);
+        if (auto pad = findPad(i); pad && (!*pad || img.isCode(*pad))) {
+          f.pads[a] = *pad;
+          if (*pad) { f.leaders.insert(*pad); work.push_back(*pad); }
+        }
+      }
+      if (mn == ZYDIS_MNEMONIC_SYSCALL) {
+        auto nr = systemCallNumber(f, a);
+        if (nr == 56u || nr == 435u) {  // clone, clone3
+          f.insns.at(a).startsThread = true;
+          f.threadStarts.insert(i.next());
+        }
+      }
       if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
         if (auto t = i.target()) branch(*t);
         else {
           auto targets = readJumpTable(img, f, i);
+          if (targets.empty() && i.op[0].type == ZYDIS_OPERAND_TYPE_REGISTER) unknown.push_back(a);
           std::erase_if(targets, [&](uint64_t t) { return isTailJump(img, f, t, inlined); });
           for (auto t : targets) branch(t);
           if (!targets.empty()) f.switches[a] = targets;

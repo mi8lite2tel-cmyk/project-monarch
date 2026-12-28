@@ -31,11 +31,16 @@ struct LiftStats {
   }
 };
 
-struct LiftError : std::runtime_error { using runtime_error::runtime_error; };
+struct LiftError : std::runtime_error {
+  explicit LiftError(const std::string& what, uint64_t at = 0) : runtime_error(what), at(at) {}
+  uint64_t at;  // the instruction
+};
 
 std::string functionName(uint64_t addr);  // void(GuestState*), for callers that do not know the function
 std::string bodyName(uint64_t addr);      // native signature derived from its contract
 llvm::GlobalVariable* imageSymbol(llvm::Module&);
+llvm::GlobalVariable* moduleSymbol(llvm::Module&);                   // the MonarchModule of this file
+llvm::Constant* distance(llvm::Constant* to, llvm::Constant* from);  // 32 bits, resolved by the linker
 
 // Translates one function. Throws LiftError for instructions that are not supported yet.
 llvm::Function* liftFunction(llvm::Module&, const ElfImage&, const Function&, const Contracts&, const LiftOptions&, LiftStats&);

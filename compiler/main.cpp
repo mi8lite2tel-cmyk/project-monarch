@@ -10,7 +10,7 @@ using namespace monarch;
 
 static int usage() {
   fputs("usage: monarchc <x86-64 ELF> [-o DIR] [--target TRIPLE] [--cpu CPU] [--jobs N]\n"
-        "                [--memory=tso|relaxed] [--misaligned FILE] [--keep-flags] [--junk] [--dump-ir]\n"
+        "                [--memory=tso|relaxed] [--misaligned FILE] [--program] [--keep-flags] [--junk] [--dump-ir] [--print-hash]\n"
         "Without -o the file is only analysed and a coverage report is printed.\n", stderr);
   return 2;
 }
@@ -18,6 +18,7 @@ static int usage() {
 int main(int argc, char** argv) try {
   std::string input;
   BuildOptions o;
+  bool printHash = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : throw std::runtime_error(a + " needs a value"); };
@@ -32,6 +33,8 @@ int main(int argc, char** argv) try {
       if (!in) throw std::runtime_error("cannot open the misaligned profile");
       for (uint64_t off; in >> std::hex >> off;) o.lift.misaligned.insert(off);
     }
+    else if (a == "--print-hash") printHash = true;
+    else if (a == "--program") o.program = true;
     else if (a == "--keep-flags") o.lift.keepFlags = true;
     else if (a == "--junk") o.lift.junk = true;
     else if (a == "--dump-ir") o.dumpIr = true;
@@ -40,6 +43,7 @@ int main(int argc, char** argv) try {
   }
   if (input.empty()) return usage();
   ElfImage img(input);
+  if (printHash) { printf("%016llx\n", (unsigned long long)img.fileHash()); return 0; }
   auto r = build(img, o);
   auto pct = [](size_t a, size_t b) { return b ? 100.0 * a / b : 0.0; };
   printf("functions   %zu, translated %zu (%.2f%%)\n", r.functions, r.lifted, pct(r.lifted, r.functions));
@@ -50,13 +54,12 @@ int main(int argc, char** argv) try {
   printf("memory      %zu operands: %.1f%% ordered, %.1f%% private stack, %.1f%% constant\n", mem, pct(r.stats.heap, mem), pct(r.stats.stack, mem), pct(r.stats.constant, mem));
   if (r.stats.misaligned) printf("profile     %llu operands built for misaligned addresses\n", (unsigned long long)r.stats.misaligned);
   printf("jump tables %llu of %llu indirect jumps resolved, %llu import stubs\n", (unsigned long long)r.stats.resolvedJumps, (unsigned long long)r.stats.indirectJumps, (unsigned long long)r.stats.importStubs);
-  if (img.skippedRelocations) printf("warning     %zu thread-local, ifunc or copy relocations are not applied\n", img.skippedRelocations);
+  if (img.skippedRelocations && !o.program) printf("warning     %zu thread-local, ifunc or copy relocations are not applied\n", img.skippedRelocations);
   printf("time        %.1f s\n", r.seconds);
-  std::vector<std::pair<size_t, std::string>> f;
-  for (auto& [k, v] : r.failures) f.push_back({v, k});
-  std::sort(f.rbegin(), f.rend());
+  std::vector<std::pair<std::string, BuildReport::Failure>> f(r.failures.begin(), r.failures.end());
+  std::sort(f.begin(), f.end(), [](auto& a, auto& b) { return a.second.functions > b.second.functions; });
   if (!f.empty()) puts("only partly translated, by first unsupported instruction:");
-  for (size_t i = 0; i < f.size() && i < 25; i++) printf("  %6zu  %s\n", f[i].first, f[i].second.c_str());
+  for (size_t i = 0; i < f.size() && i < 25; i++) printf("  %6zu  %s, for example at 0x%llx\n", f[i].second.functions, f[i].first.c_str(), (unsigned long long)f[i].second.example);
   return 0;
 } catch (std::exception& e) {
   fprintf(stderr, "monarchc: %s\n", e.what());
