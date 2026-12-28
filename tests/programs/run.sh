@@ -16,11 +16,11 @@ done
 gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
 "$here/../common/build-runner.sh" monarch-run
 LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries version2/liblibrary.so > recompile.log
-export LD_LIBRARY_PATH="$PWD/version2"
+mkdir -p root/moved; cp version2/liblibrary.so root/moved  # the ARM run finds it through MONARCH_ROOT
 failed=0
 for p in exceptions threads system libraries; do
-  code=0; timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
-  arm=0; timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?
+  code=0; LD_LIBRARY_PATH=version2 timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
+  arm=0; LD_LIBRARY_PATH=/moved MONARCH_ROOT="$PWD/root" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?
   if [ "$code" = "$arm" ] && cmp -s "$p.expected" "$p.actual"; then
     echo "$p: all $(wc -l < "$p.expected") lines and exit code $code match"
   else

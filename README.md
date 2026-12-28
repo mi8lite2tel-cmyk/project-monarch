@@ -53,6 +53,8 @@ tools/recompile.py build/monarchc modules /usr/games/openttd
 QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./monarch-run modules /usr/games/openttd -v null:ticks=1000 -s null -m null -g
 ```
 
+On a system without x86-64 libraries, put them in a folder with the same paths below it and set `MONARCH_ROOT` to that folder.
+
 Code that uses misaligned addresses is slow until the compiler knows about it. Record such places in one run, then build those files again:
 
 ```sh

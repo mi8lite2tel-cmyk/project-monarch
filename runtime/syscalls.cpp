@@ -311,10 +311,14 @@ bool isOwnProgram(uint64_t path) {
   auto* p = reinterpret_cast<const char*>(path);
   return p && !strcmp(p, "/proc/self/exe") && !g_program.path.empty();
 }
-uint64_t realPath(uint64_t path) { return isOwnProgram(path) ? reinterpret_cast<uint64_t>(g_program.path.c_str()) : path; }
+uint64_t realPath(uint64_t path) {
+  if (isOwnProgram(path)) return reinterpret_cast<uint64_t>(g_program.path.c_str());
+  const char* moved = pathInRoot(reinterpret_cast<const char*>(path));
+  return moved ? reinterpret_cast<uint64_t>(moved) : path;
+}
 
 int64_t readLink(int64_t dir, uint64_t path, uint64_t out, uint64_t size) {
-  if (!isOwnProgram(path)) return hostCall(SYS_readlinkat, uint64_t(dir), path, out, size);
+  if (!isOwnProgram(path)) return hostCall(SYS_readlinkat, uint64_t(dir), realPath(path), out, size);
   uint64_t n = std::min<uint64_t>(size, g_program.path.size());
   memcpy(reinterpret_cast<void*>(out), g_program.path.data(), n);
   return int64_t(n);
@@ -417,12 +421,13 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_add_watch) SAME(inotify_rm_watch) SAME(mkdirat) SAME(mknodat) SAME(unlinkat) SAME(renameat)
     SAME(renameat2) SAME(linkat) SAME(symlinkat) SAME(faccessat) SAME(pselect6) SAME(ppoll) SAME(set_robust_list) SAME(get_robust_list) SAME(splice)
     SAME(tee) SAME(utimensat) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
-    SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(statx) SAME(membarrier) SAME(getxattr)
+    SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(membarrier) SAME(getxattr)
     SAME(lgetxattr) SAME(fgetxattr) SAME(listxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
 #undef SAME
     // Old calls that ARM64 only has in their newer form.
     case x86::open: return hostCall(SYS_openat, kHere, realPath(a), openFlags(b, true), c);
     case x86::creat: return hostCall(SYS_openat, kHere, a, O_CREAT | O_WRONLY | O_TRUNC, b);
+    case x86::statx: return hostCall(SYS_statx, a, realPath(b), c, d, e);
     case x86::openat: return hostCall(SYS_openat, a, realPath(b), openFlags(c, true), d);
     case x86::access: return hostCall(SYS_faccessat, kHere, realPath(a), b);
     case x86::pipe: return hostCall(SYS_pipe2, a, 0);

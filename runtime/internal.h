@@ -63,6 +63,10 @@ struct Program {
   uint64_t stack = 0;     // initial rsp
 };
 extern Program g_program;
+// Android has no x86 libraries where a Linux program looks for them. Absolute
+// paths that exist below the directory MONARCH_ROOT are taken from there.
+// Null: use the path as it is. The result lasts until the next call.
+const char* pathInRoot(const char* path);
 void loadProgram(const std::string& path, int argc, char** argv, char** envp);
 [[noreturn]] void runProgram();
 

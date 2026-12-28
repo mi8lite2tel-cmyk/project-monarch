@@ -8,6 +8,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -21,6 +22,14 @@
 namespace monarch_runtime {
 
 Program g_program;
+
+const char* pathInRoot(const char* path) {
+  static const char* const root = getenv("MONARCH_ROOT");
+  if (!root || !path || *path != '/') return nullptr;
+  static thread_local char full[PATH_MAX];
+  if (size_t(snprintf(full, sizeof full, "%s%s", root, path)) >= sizeof full) return nullptr;
+  return hostCall(SYS_faccessat, uint64_t(AT_FDCWD), reinterpret_cast<uint64_t>(full), F_OK) ? nullptr : full;
+}
 
 namespace {
 
@@ -102,7 +111,8 @@ void loadProgram(const std::string& path, int argc, char** argv, char** envp) {
   uint64_t entry = program.header.e_entry + program.bias, loaderBase = 0;
   g_program.entry = entry;
   if (!program.loader.empty()) {
-    Image loader = mapFile(program.loader);
+    const char* moved = pathInRoot(program.loader.c_str());
+    Image loader = mapFile(moved ? moved : program.loader);
     loaderBase = loader.bias;
     g_program.entry = loader.header.e_entry + loader.bias;
   }
