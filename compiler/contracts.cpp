@@ -317,7 +317,7 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
   Function& f = *u.f;
   struct Live { RegSet strong = 0, weak = 0; bool operator==(const Live&) const = default; };
   RegSet out = u.demand & ~u.preserved;
-  RegSet elide = u.saved & ~u.slotRead;
+  RegSet elide = u.c.proven ? u.saved & ~u.slotRead : 0;
   std::map<uint64_t, Live> at;
 
   auto merge = [](Live& a, const Live& b) { a.strong |= b.strong; a.weak |= b.weak; };
@@ -477,13 +477,33 @@ Contracts Analysis::run() {
     if (u.c.proven && !forward(u, true, now)) throw std::logic_error("contract analysis is not stable");
   }
 
+  // Split-off parts look like broken functions of their own. Once they belong to
+  // the functions that jump to them, nobody else needs them.
+  std::set<uint64_t> alive;
+  auto visit = [&](uint64_t a) { if (units.count(a) && alive.insert(a).second) work.insert(a); };
+  for (auto& [a, u] : units) if (u.c.proven || taken.count(a)) visit(a);
+  while (!work.empty()) {
+    uint64_t a = *work.begin();
+    work.erase(work.begin());
+    for (uint64_t t : units[a].f->callees) visit(t);
+  }
+  for (auto& [a, u] : units) { u.callers.clear(); u.c.called = false; }
+  for (uint64_t a : alive) link(a);
+
   RegSet outside = opt.observeAll ? ~0u : kReturnRegs | kCalleeSaved;
   for (auto& [a, u] : units) if (taken.count(a)) { u.c.addressTaken = true; u.demand = outside; }
-  // Nothing is known about what a function without a contract looks at later.
-  for (auto& [a, u] : units) if (!u.c.proven) for (uint64_t t : u.f->callees) if (known(t)) units[t].demand = ~0u;
+  // A function without a contract still shows what it reads after its calls,
+  // unless not even its code could be followed.
+  for (uint64_t a : alive) {
+    auto& u = units[a];
+    if (u.c.proven) continue;
+    u.preserved = 0;
+    u.demand = outside;
+    if (!u.f->error.empty()) for (uint64_t t : u.f->callees) if (known(t)) units[t].demand = ~0u;
+  }
   std::deque<uint64_t> queue;
   std::set<uint64_t> queued;
-  auto push = [&](uint64_t a) { if (units[a].c.proven && queued.insert(a).second) queue.push_back(a); };
+  auto push = [&](uint64_t a) { if (alive.count(a) && units[a].f->error.empty() && queued.insert(a).second) queue.push_back(a); };
   for (auto it = units.rbegin(); it != units.rend(); ++it) push(it->first);
   while (!queue.empty()) {
     uint64_t a = queue.front();
