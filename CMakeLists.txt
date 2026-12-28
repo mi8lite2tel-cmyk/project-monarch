@@ -42,6 +42,11 @@ if(QEMU_AARCH64 AND AARCH64_CXX)
   find_program(GLSLANG glslangValidator)
   if(GLSLANG AND EXISTS /usr/share/vulkan/registry/vk.xml AND EXISTS $ENV{QEMU_LD_PREFIX}/usr/share/vulkan/icd.d)  # an ARM64 system with a Vulkan driver
     add_test(NAME vulkan COMMAND ${CMAKE_SOURCE_DIR}/tests/vulkan/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/vulkan)
+    find_program(XVFB Xvfb)
+    find_program(VKCUBE vkcube)  # package vulkan-tools
+    if(XVFB AND VKCUBE)
+      add_test(NAME vulkan-hidden COMMAND ${CMAKE_SOURCE_DIR}/tests/vulkan/hidden.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/vulkan-hidden)
+    endif()
   endif()
   if(EXISTS /usr/games/supertuxkart)
     add_test(NAME supertuxkart COMMAND ${CMAKE_SOURCE_DIR}/tests/supertuxkart/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/supertuxkart)

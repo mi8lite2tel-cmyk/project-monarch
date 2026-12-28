@@ -54,8 +54,8 @@ class Surface final : public monarch_x11::Screen {
  public:
   void set(ANativeWindow* w) {
     std::lock_guard lock(busy_);
-    if (w) ANativeWindow_acquire(w);
-    if (window_ && !forVulkan_) ANativeWindow_release(window_);  // a driver may still use it
+    if (w) ANativeWindow_acquire(w), windows_++;
+    if (window_) ANativeWindow_release(window_);
     window_ = w;
     arrived_.notify_all();
   }
@@ -80,17 +80,23 @@ class Surface final : public monarch_x11::Screen {
     }
     ANativeWindow_unlockAndPost(window_);
   }
-  void* nativeWindow() override {
+  uint32_t nativeNumber() override {
+    std::lock_guard lock(busy_);
+    return window_ ? windows_ : 0;
+  }
+  Native nativeWindow(std::chrono::nanoseconds longest) override {
     std::unique_lock lock(busy_);
-    arrived_.wait(lock, [&] { return window_; });
+    if (!arrived_.wait_for(lock, longest, [&] { return window_; })) return {};
     forVulkan_ = true;
-    return window_;
+    ANativeWindow_acquire(window_);
+    return {window_, windows_};
   }
 
  private:
   std::mutex busy_;
   std::condition_variable arrived_;
   ANativeWindow* window_ = nullptr;
+  uint32_t windows_ = 0;  // so far
   bool forVulkan_ = false;
 };
 Surface g_surface;

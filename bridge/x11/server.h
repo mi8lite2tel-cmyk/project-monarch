@@ -2,6 +2,7 @@
 // their windows with it, so the game talks to this one over an ordinary X11
 // connection. Its own libX11 or libxcb stays as it is.
 #pragma once
+#include <chrono>
 #include <cstdint>
 
 namespace monarch_x11 {
@@ -13,8 +14,16 @@ class Screen {
   // One finished picture of the main window, 0x00RRGGBB, `stride` pixels to a line.
   // It is never larger than the screen. Called by the thread of the server.
   virtual void show(const uint32_t* pixels, int width, int height, int stride) = 0;
-  // The ANativeWindow that Vulkan draws into.
-  virtual void* nativeWindow() { return nullptr; }
+
+  // What Vulkan draws into. Android takes it away while the app is hidden and gives
+  // another one afterwards, so every window has a number.
+  struct Native {
+    void* window = nullptr;  // an ANativeWindow that the caller has to release; null in a test
+    uint32_t number = 0;     // 0: there is none
+  };
+  virtual uint32_t nativeNumber() = 0;
+  // Waits until there is one, but not longer than this.
+  virtual Native nativeWindow(std::chrono::nanoseconds longest) = 0;
 };
 
 struct Input {
@@ -39,6 +48,7 @@ void refresh();
 
 // For tests, "1280x720:<directory>": the screen is the file `screen` there, and
 // the pipe `input` takes lines like "motion 640 360", "move -5 0", "button 1 1", "key 30 0", "close 0 0".
+// "background 1 0" takes the window of Vulkan away and "background 0 0" gives a new one.
 void startInDirectory(const char* setting);
 
 }  // namespace monarch_x11

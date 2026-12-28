@@ -5,8 +5,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -35,12 +37,31 @@ class FileScreen final : public Screen {
     __atomic_fetch_add(&head_[2], 1, __ATOMIC_SEQ_CST);
   }
 
+  void hide(bool hidden) {
+    std::lock_guard lock(busy_);
+    if (hidden == !number_) return;
+    number_ = hidden ? 0 : ++windows_;
+    arrived_.notify_all();
+  }
+  uint32_t nativeNumber() override {
+    std::lock_guard lock(busy_);
+    return number_;
+  }
+  Native nativeWindow(std::chrono::nanoseconds longest) override {
+    std::unique_lock lock(busy_);
+    arrived_.wait_for(lock, longest, [&] { return number_ != 0; });
+    return {nullptr, number_};
+  }
+
  private:
   static constexpr size_t kHead = 16;  // width, height, count, 0
   uint32_t* head_;
+  std::mutex busy_;
+  std::condition_variable arrived_;
+  uint32_t number_ = 1, windows_ = 1;
 };
 
-void readInput(std::string path) {
+void readInput(FileScreen* screen, std::string path) {
   FILE* f = fopen(path.c_str(), "r+e");  // also open for writing: does not end when a writer leaves
   if (!f) return;
   char word[16];
@@ -52,6 +73,7 @@ void readInput(std::string path) {
     if (kind == "button") send({Input::Button, 0, 0, a, b != 0});
     if (kind == "key") send({Input::Key, 0, 0, a, b != 0});
     if (kind == "close") send({Input::Close});
+    if (kind == "background") screen->hide(a != 0);
   }
 }
 
@@ -62,9 +84,10 @@ void startInDirectory(const char* setting) {
   if (sscanf(setting, "%dx%d:%n", &width, &height, &at) != 2 || !at || width < 1 || height < 1 || width > 32767 || height > 32767)
     throw std::runtime_error("MONARCH_SCREEN has to look like 1280x720:<directory>");
   std::string directory = setting + at;
-  start(*new FileScreen(directory + "/screen", width, height), width, height);
+  auto* screen = new FileScreen(directory + "/screen", width, height);
+  start(*screen, width, height);
   if (mkfifo((directory + "/input").c_str(), 0600) && errno != EEXIST) throw std::runtime_error("cannot create " + directory + "/input");
-  std::thread(readInput, directory + "/input").detach();
+  std::thread(readInput, screen, directory + "/input").detach();
 }
 
 }  // namespace monarch_x11
