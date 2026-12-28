@@ -13,7 +13,7 @@ namespace monarch_runtime {
 // A thread of the x86 program. Every one runs on its own native thread.
 struct Thread {
   GuestState state;
-  uint64_t exitPlace[24];        // where the native thread continues after the x86 thread ends
+  uint64_t exitPlace[MONARCH_PLACE_WORDS];  // where the native thread continues after the x86 thread ends
   uint32_t* clearTid = nullptr;  // CLONE_CHILD_CLEARTID: zeroed and woken at the end
   bool isMain = false;
   stack_t altStack = {nullptr, SS_DISABLE, 0};
@@ -40,8 +40,7 @@ bool repairMisaligned(int signal, void* context);
 void reportFault(int signal, siginfo_t*, void* context);
 void installFaultHandler();
 
-// ---- setjmp places: 0-20 ARM registers, 21 signal depth, 22 GuestState
-constexpr int kPlaceDepth = 21, kPlaceState = 22;
+// ---- setjmp
 extern "C" [[noreturn]] void monarch_setjmp_resume(uint64_t* place);
 
 // System call without errno: returns -error like the kernel.

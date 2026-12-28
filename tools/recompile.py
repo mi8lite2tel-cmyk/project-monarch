@@ -5,8 +5,8 @@ Usage: recompile.py <monarchc> <output dir> <program> [more libraries...] [-- mo
        recompile.py --learn <output dir> <profile>
 
 The result is one ARM64 library per x86 file, named after the content of that
-file, so a file that did not change is not built again. Libraries that a program
-opens later by name have to be listed by hand.
+file, so a file that did not change is not built again until monarchc changes.
+Libraries that a program opens later by name have to be listed by hand.
 
 --learn makes the next build faster where the program used misaligned addresses
 (docs/architecture.md 6.4): build with MONARCH_KEEP_DEBUG=1, run the program with
@@ -83,7 +83,7 @@ def main():
     for f in sorted(dict.fromkeys(f for r in roots for f in [r, *libraries(r)]), key=lambda f: len(libraries(f))):
         name = names[f] = subprocess.run([monarchc, f, "--print-hash"], capture_output=True, text=True, check=True).stdout.strip()
         target = os.path.join(out, name + ".so")
-        if os.path.exists(target):
+        if os.path.exists(target) and os.path.getmtime(target) >= os.path.getmtime(monarchc):
             continue
         parts = target + ".parts"
         known = os.path.join(out, name + ".misaligned")

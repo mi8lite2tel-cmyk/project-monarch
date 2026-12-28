@@ -7,9 +7,12 @@
 #include <mutex>
 #include <pthread.h>
 #include <queue>
+#include <sched.h>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "watch.h"
 
 thread_local int counter = 100;
 thread_local std::string label = "fresh";
@@ -56,7 +59,23 @@ void* early(void* p) {
   pthread_exit(reinterpret_cast<void*>(77));
 }
 
+// A thread without the help of the C library: the system call is inside a function that uses rbx, rbp and r12-r15.
+void clones(void* p) {
+  alignas(16) static char stack[1 << 16];
+  auto* steps = static_cast<std::atomic<long>*>(p);
+  long mine = use_registers(3);
+  long number = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+  register long parent __asm__("rdx") = 0, child __asm__("r10") = 0, tls __asm__("r8") = 0;
+  __asm__ volatile("mov $56, %%eax\n syscall\n test %%rax, %%rax\n jnz 1f\n lock incq (%[steps])\n mov $60, %%eax\n xor %%edi, %%edi\n syscall\n 1:"
+                   : "+D"(number) : "S"(stack + sizeof stack), "r"(parent), "r"(child), "r"(tls), [steps] "r"(steps) : "rax", "rcx", "r11", "memory");
+  while (!steps->load()) {}
+  steps->fetch_add(mine != 0);
+}
+
 int main() {
+  std::atomic<long> steps{0};
+  int changed = watch(clones, &steps, 100);
+  printf("thread started below assembly: %ld, %d registers changed\n", steps.load(), changed);
   Channel c;
   std::atomic<long> total{0};
   std::vector<std::thread> pool;

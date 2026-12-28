@@ -102,6 +102,9 @@ uint64_t monarch_syscall(GuestState*, uint64_t number, uint64_t, uint64_t, uint6
 uint64_t monarch_clone(GuestState*, uint64_t resume);  // clone and clone3: arguments are in GuestState
 void monarch_setjmp_save(GuestState*, uint64_t env, uint32_t save_mask, uint64_t* place);
 uint32_t monarch_setjmp_enter(uint64_t* place);  // returns twice, the second time with 1
+// A place: 0-19 ARM registers, 21 signal depth, 22 GuestState, 24-29 what the callers of the function keep in GuestState.
+enum { MONARCH_PLACE_DEPTH = 21, MONARCH_PLACE_STATE = 22, MONARCH_PLACE_CALLERS = 24, MONARCH_PLACE_WORDS = 30 };
+void monarch_unwind_on(void* exception) __attribute__((noreturn));  // at the end of a landing pad that only puts registers back
 
 // x87, see x87.cpp. Stack positions are relative to the current top.
 enum { X87_CONTROL_RESET = 0x37f, MXCSR_RESET = 0x1f80 };

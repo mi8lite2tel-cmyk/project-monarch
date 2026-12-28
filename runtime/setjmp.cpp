@@ -77,19 +77,19 @@ void monarch_setjmp_save(GuestState* s, uint64_t env, uint32_t saveMask, uint64_
   e[7] = reinterpret_cast<uint64_t>(place);
   uint32_t saved = saveMask && hostCall(SYS_rt_sigprocmask, 0, 0, uint64_t(e + 9), 8) == 0;
   memcpy(e + 8, &saved, 4);
-  place[kPlaceDepth] = t_thread ? uint64_t(t_thread->signalDepth) : 0;
-  place[kPlaceState] = reinterpret_cast<uint64_t>(s);
+  place[MONARCH_PLACE_DEPTH] = t_thread ? uint64_t(t_thread->signalDepth) : 0;
+  place[MONARCH_PLACE_STATE] = reinterpret_cast<uint64_t>(s);
 }
 
 void monarch_lib_longjmp(GuestState* s) {
   auto* e = reinterpret_cast<uint64_t*>(s->gpr[G_RDI]);
   uint32_t value = uint32_t(s->gpr[G_RSI]);
   auto* place = reinterpret_cast<uint64_t*>(e[7]);
-  auto* to = reinterpret_cast<GuestState*>(place[kPlaceState]);  // differs from s inside a signal handler
+  auto* to = reinterpret_cast<GuestState*>(place[MONARCH_PLACE_STATE]);  // differs from s inside a signal handler
   for (int i = 0; i < 6; i++) to->gpr[kSaved[i]] = e[i];
   to->gpr[G_RSP] = rotate(e[6], 47) ^ secret(s);
   to->gpr[G_RAX] = value ? value : 1;
-  if (t_thread) t_thread->signalDepth = int(place[kPlaceDepth]);
+  if (t_thread) t_thread->signalDepth = int(place[MONARCH_PLACE_DEPTH]);
   monarch_setjmp_resume(place);
 }
 

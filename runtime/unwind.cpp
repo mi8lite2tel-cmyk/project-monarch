@@ -105,8 +105,9 @@ Landing findLanding(_Unwind_Context* c) {
   while (r.at < actions) {
     uint64_t start = r.pointer(encoding), size = r.pointer(encoding), pad = r.pointer(encoding), action = r.uleb();
     if (ip < function + start || ip >= function + start + size) continue;
-    if (!pad || !action || !types) return {};
-    // monarchc gives every landing pad exactly one clause: its call site.
+    if (pad && !action) return {pads + pad, nullptr};  // no handler, only something to put back
+    if (!pad || !types) return {};
+    // monarchc gives every other landing pad exactly one clause: its call site.
     Reader a{actions + action - 1};
     uint64_t type = a.uleb();  // a positive number below 64 looks the same signed and unsigned
     int width = (typeEncoding & 15) == 4 || (typeEncoding & 15) == 12 || (typeEncoding & 15) == 0 ? 8 : 4;
@@ -140,6 +141,11 @@ extern "C" {
 
 _Unwind_Reason_Code monarch_personality(int, _Unwind_Action actions, _Unwind_Exception_Class cls, _Unwind_Exception* x, _Unwind_Context* c) {
   auto on = findLanding(c);
+  if (on.pad && !on.site && !(actions & _UA_SEARCH_PHASE)) {
+    _Unwind_SetGR(c, __builtin_eh_return_data_regno(0), reinterpret_cast<uint64_t>(x));
+    _Unwind_SetIP(c, on.pad);
+    return _URC_INSTALL_CONTEXT;
+  }
   if (!on.site || cls != kClass) return _URC_CONTINUE_UNWIND;
   auto* e = reinterpret_cast<HostException*>(x);
   auto* site = on.site;
@@ -157,6 +163,8 @@ _Unwind_Reason_Code monarch_personality(int, _Unwind_Action actions, _Unwind_Exc
   if (actions & _UA_HANDLER_FRAME) release(e);  // caught: the unwinder does not look at it again
   return _URC_INSTALL_CONTEXT;
 }
+
+void monarch_unwind_on(void* x) { _Unwind_Resume(static_cast<_Unwind_Exception*>(x)); __builtin_unreachable(); }
 
 void monarch_lib_Unwind_RaiseException(GuestState* s) {
   auto* e = wrap(s);

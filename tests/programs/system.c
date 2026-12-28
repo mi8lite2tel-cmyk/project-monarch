@@ -19,6 +19,8 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#include "watch.h"
+
 static jmp_buf back;
 static sigjmp_buf from_signal;
 static volatile int hits;
@@ -54,6 +56,15 @@ __asm__(".text\n.Lhidden: lea 1(%rdi,%rdi,4), %eax\n ret");
 static int twice(int v) { return 2 * v; }
 static int thrice(int v) { return 3 * v; }
 
+// Like the loader of PNG pictures in SuperTuxKart: its caller got wrong registers.
+static void sets_place(void* p) {
+  int* n = p;
+  long left = use_registers(*n);
+  if (setjmp(back)) { *n += 100; return; }
+  if (*n & 1) longjmp(back, 1);
+  *n += left != 0;
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child program says %s\n", getenv("GREETING")); return 9; }
   int a = 11, b = 22, c = 33, d = 44, e = 55;
@@ -62,6 +73,7 @@ int main(int argc, char** argv) {
   if (rounds < 3) { rounds++; printf("setjmp gave %d\n", v); jump(rounds * 5, rounds * 10); }
   printf("after longjmp %d %d %d %d %d %d\n", a, b, c, d, e, rounds);
   if (setjmp(back) == 0) longjmp(back, 0); else puts("zero became one");
+  for (int n = 1; n < 3; n++) { int x = n, changed = watch(sets_place, &x, 1000 * n); printf("setjmp below: %d, %d registers changed\n", x, changed); }
 
   for (int i = 0; i < 4; i++) printf("step %d: %d %d %d\n", i, step(i, 100, twice), step(i, 100, thrice), step(i, 100, hidden));
   for (int i = 0; i < 4; i++) printf("route %d: %d\n", i, route(i, 100));

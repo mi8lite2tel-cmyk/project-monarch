@@ -148,6 +148,7 @@ class Lifter {
   // ---- control flow
   CallBase* callOut(FunctionCallee to, ArrayRef<Value*> args);
   BasicBlock* landing(uint64_t pad);
+  BasicBlock* leftByException();
   void callSetjmp(SaveMask mask);
   void systemCall();
   void trap(uint32_t kind);
@@ -197,6 +198,7 @@ class Lifter {
   Value* state = nullptr;
   const Insn* in = nullptr;
   Value* resumeStack = nullptr;  // rsp before the current call
+  BasicBlock* left = nullptr;    // see leftByException()
   DISubprogram* scope = nullptr;
   AllocaInst *gpr[16] = {}, *xmm[16] = {};
   bool usesGpr[16] = {}, usesXmm[16] = {};
@@ -518,6 +520,7 @@ void Lifter::forget(RegSet which) {
 
 // Arguments keep the System V order, so forwarded ones tend to stay in place.
 constexpr int kOrder[16] = {G_RDI, G_RSI, G_RDX, G_RCX, 8, 9, G_RSP, G_RAX, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15};
+constexpr int kKept[6] = {G_RBX, G_RBP, 12, 13, 14, 15};  // see leftByException()
 constexpr int kReturnOrder[16] = {G_RAX, G_RDX, G_RCX, G_RSI, G_RDI, 8, 9, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15, G_RSP};
 
 FunctionType* Lifter::bodyType(const Contract& k) {
@@ -626,9 +629,9 @@ void Lifter::leave() {
 // here, LLVM keeps the values its handler needs, like for ordinary C++.
 CallBase* Lifter::callOut(FunctionCallee to, ArrayRef<Value*> args) {
   auto pad = in && in->d.meta.category == ZYDIS_CATEGORY_CALL ? f.pads.find(in->addr) : f.pads.end();
-  if (pad == f.pads.end()) return b.CreateCall(to, args);
+  auto* unwind = pad != f.pads.end() ? landing(pad->second) : leftByException();
+  if (!unwind) return b.CreateCall(to, args);
   auto* next = BasicBlock::Create(c, "", fn);
-  auto* unwind = landing(pad->second);
   auto* call = b.CreateInvoke(to, next, unwind, args);
   b.SetInsertPoint(next);
   return call;
@@ -667,15 +670,48 @@ BasicBlock* Lifter::landing(uint64_t pad) {
   return bb;
 }
 
+// A function with a contract that preserves rbx, rbp and r12-r15 leaves them
+// alone in GuestState: a caller without a contract still has its own values there.
+// A function without a contract does write them, and puts them back when it
+// returns. An exception passes it by, so here it puts them back on the way.
+BasicBlock* Lifter::leftByException() {
+  if (own) return nullptr;
+  if (left) return left;
+  IRBuilderBase::InsertPointGuard guard(b);
+  b.SetInsertPoint(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+  SmallVector<std::pair<int, Value*>, 6> found;
+  for (int r : kKept) if (usesGpr[r]) found.push_back({r, b.CreateLoad(iN(64), field(offsetof(GuestState, gpr) + 8 * r))});
+  if (found.empty()) return nullptr;
+  if (!fn->hasPersonalityFn()) fn->setPersonalityFn(cast<Constant>(m.getOrInsertFunction("monarch_personality", FunctionType::get(b.getInt32Ty(), true)).getCallee()));
+  left = BasicBlock::Create(c, "left", fn);
+  b.SetInsertPoint(left);
+  auto* lp = b.CreateLandingPad(StructType::get(c, {b.getPtrTy(), b.getInt32Ty()}), 0);
+  lp->setCleanup(true);
+  for (auto& [r, v] : found) b.CreateStore(v, field(offsetof(GuestState, gpr) + 8 * r));
+  b.CreateCall(external("monarch_unwind_on", {b.getPtrTy()}), {b.CreateExtractValue(lp, 0)})->setDoesNotReturn();
+  b.CreateUnreachable();
+  return left;
+}
+
 // setjmp: the ARM stack position goes into this frame, the guest registers into
 // the x86 buffer. After longjmp everything is taken from GuestState, so nothing
-// depends on what LLVM kept in registers in between.
+// depends on what LLVM kept in registers in between. What the callers have in
+// GuestState (see above) waits in the frame.
 void Lifter::callSetjmp(SaveMask mask) {
   IRBuilder<> top(&fn->getEntryBlock(), fn->getEntryBlock().begin());
-  auto* place = top.CreateAlloca(ArrayType::get(iN(64), 24));
+  auto* place = top.CreateAlloca(ArrayType::get(iN(64), MONARCH_PLACE_WORDS));
   place->setAlignment(Align(16));
+  auto callers = [&](bool keep) {
+    if (!own) return;
+    int n = MONARCH_PLACE_CALLERS;
+    for (int r : kKept) {
+      Value *there = field(offsetof(GuestState, gpr) + 8 * r), *here = b.CreateConstInBoundsGEP1_64(iN(64), place, n++);
+      b.CreateStore(b.CreateLoad(iN(64), keep ? there : here), keep ? here : there);
+    }
+  };
   Value* wanted = mask == SaveMask::Argument ? b.CreateTrunc(gprRead(G_RSI), iN(32)) : b.getInt32(mask == SaveMask::Yes);
   Value* env = gprRead(G_RDI);
+  callers(true);
   spill(kCalleeSaved | gprBit(G_RSP));
   b.CreateCall(external("monarch_setjmp_save", {b.getPtrTy(), iN(64), iN(32), b.getPtrTy()}), {state, env, wanted, place});
   auto enter = external("monarch_setjmp_enter", {b.getPtrTy()}, iN(32));
@@ -693,14 +729,21 @@ void Lifter::callSetjmp(SaveMask mask) {
   reload(kCalleeSaved | gprBit(G_RSP) | gprBit(G_RAX));
   b.CreateBr(next);
   b.SetInsertPoint(next);
+  callers(false);
   cmp = {};
 }
 
 void Lifter::systemCall() {
   Value* r;
   if (in->startsThread) {  // the runtime copies all registers for the new thread
+    SmallVector<std::pair<Value*, Value*>, 6> callers;
+    if (own) for (int g : kKept) {
+      Value* there = field(offsetof(GuestState, gpr) + 8 * g);
+      callers.push_back({b.CreateLoad(iN(64), there), there});
+    }
     spill(0xffff);
     r = b.CreateCall(external("monarch_clone", {b.getPtrTy(), iN(64)}, iN(64)), {state, imageAddress(in->next())});
+    for (auto& [v, there] : callers) b.CreateStore(v, there);
   } else {
     SmallVector<Value*, 8> args{state};
     for (int g : {int(G_RAX), int(G_RDI), int(G_RSI), int(G_RDX), 10, 8, 9}) args.push_back(gprRead(g));
@@ -1826,6 +1869,11 @@ llvm::Function* Lifter::run() {
         break;
       }
       if (a != start) if (auto* next = go(a)) { b.CreateBr(next); break; }
+      if (i.d.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) {  // into another segment: only data that looks like code
+        if (!opt.holes) unsupported();
+        trap(TRAP_UNSUPPORTED);
+        break;
+      }
       if (cat == ZYDIS_CATEGORY_RET) {
         st.instructions++;
         if (own) { leave(); break; }

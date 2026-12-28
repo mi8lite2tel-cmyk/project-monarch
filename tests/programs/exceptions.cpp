@@ -10,6 +10,8 @@
 #include <typeinfo>
 #include <vector>
 
+#include "watch.h"
+
 struct Noisy {
   std::string name;
   explicit Noisy(std::string n) : name(std::move(n)) { printf("+%s ", name.c_str()); }
@@ -84,6 +86,10 @@ void nested() {
 
 struct Thrower { ~Thrower() noexcept(false) { if (!std::uncaught_exceptions()) throw 5; } };
 
+// The exception passes a function without a contract, then the caller of the handler looks at its registers.
+void throws(void* p) { if (use_registers(*static_cast<int*>(p))) throw *static_cast<int*>(p); }
+void catches(void* p) { try { watch(throws, p, 500); } catch (int v) { *static_cast<int*>(p) = v + 1; } }
+
 int main() {
   for (int k = 0; k < 8; k++) filterTest(k);
   printf("%.3f\n", keeps(3, 5, 7, 11, 13, 17, 1.5, 2.25));
@@ -91,6 +97,8 @@ int main() {
   try { Thrower t; } catch (int v) { printf("from destructor %d\n", v); }
   std::function<int(int)> f = [&](int n) -> int { if (n > 3) throw n; return f(n + 1); };
   try { f(0); } catch (int n) { printf("through std::function %d\n", n); }
+  int passed = 7, changed = watch(catches, &passed, 100);
+  printf("through assembly: %d, %d registers changed\n", passed, changed);
   std::exception_ptr kept;
   try { deep(0, 1); } catch (...) { kept = std::current_exception(); }
   try { std::rethrow_exception(kept); } catch (const std::exception& e) { printf("later: %s\n", e.what()); }

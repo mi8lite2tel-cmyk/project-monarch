@@ -43,7 +43,7 @@ struct Insn {
   struct Details {
     ZydisMnemonic mnemonic : 16;
     unsigned length : 8, operand_count : 8, operand_count_visible : 8, operand_width : 8, address_width : 8;
-    struct { ZydisInstructionCategory category; } meta;
+    struct { ZydisInstructionCategory category : 16; ZydisBranchType branch_type : 16; } meta;
     uint64_t attributes;
   };
   // Indexing past the last operand gives an unused one.

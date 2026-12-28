@@ -15,11 +15,11 @@ display=${TEST_DISPLAY:-:78}
 rm -rf ./screen; mkdir screen
 Xvfb "$display" -screen 0 640x480x24 -nolisten tcp > xvfb.txt 2>&1 & server=$!
 trap 'kill $server' EXIT
-sleep 1
+for try in $(seq 50); do [ -S "/tmp/.X11-unix/X${display#:}" ] && break; sleep 0.2; done
 env -i HOME="$PWD" MONARCH_SCREEN="640x480:$PWD/screen" MONARCH_SCREEN_DISPLAY="$display" QEMU_LD_PREFIX="${QEMU_LD_PREFIX:?}" \
   VK_DRIVER_FILES="$(echo "$QEMU_LD_PREFIX"/usr/share/vulkan/icd.d/lvp_icd*.json)" \
   "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "$(command -v vkcube)" --width 640 --height 480 > output.txt 2>&1 & cube=$!
-trap 'kill -KILL $cube; kill $server' EXIT
+trap 'kill -KILL $cube 2> /dev/null || true; kill $server' EXIT
 
 picture() { import -display "$display" -window root "$1.png"; }
 # turns <when>: the cube is there and moves

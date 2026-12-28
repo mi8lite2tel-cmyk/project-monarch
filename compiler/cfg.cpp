@@ -56,7 +56,7 @@ bool decode(const ElfImage& img, uint64_t a, uint64_t limit, Insn& out) {
   ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
   if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, img.bytes().data() + (a - img.base()), n, &d, op))) return false;
   out.addr = a;
-  out.d = {d.mnemonic, d.length, d.operand_count, d.operand_count_visible, d.operand_width, d.address_width, {d.meta.category}, d.attributes};
+  out.d = {d.mnemonic, d.length, d.operand_count, d.operand_count_visible, d.operand_width, d.address_width, {d.meta.category, d.meta.branch_type}, d.attributes};
   out.op = {op, d.operand_count};
   return true;
 }
