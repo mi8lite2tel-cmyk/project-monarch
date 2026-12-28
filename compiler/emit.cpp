@@ -204,7 +204,9 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   InitializeAllTargetInfos(); InitializeAllTargets(); InitializeAllTargetMCs(); InitializeAllAsmPrinters();
   if (!o.outputDir.empty()) if (auto ec = sys::fs::create_directories(o.outputDir)) throw std::runtime_error(ec.message());
 
-  // Function discovery: unwind entries, exported symbols, then every direct call target.
+  // Function discovery: unwind entries, exported symbols, then every direct call
+  // target, and addresses taken by the code itself. Assembly often has no unwind
+  // entries; where there is one, only its start is a function.
   std::set<uint64_t> seen;
   std::deque<uint64_t> queue;
   auto found = [&](uint64_t a) { if (img.isCode(a) && seen.insert(a).second) queue.push_back(a); };
@@ -212,14 +214,26 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   for (auto& [n, a] : img.symbols) found(a);
   for (uint64_t a : img.exported) found(a);
   for (auto& r : img.relocations) if (img.isCode(r.addend) && !img.unwindRange(r.addend)) found(r.addend);
+  std::set<uint64_t> byAddress;
   std::map<uint64_t, Function> all;
   while (!queue.empty()) {
     uint64_t a = queue.front();
     queue.pop_front();
     auto& f = all[a] = buildCfg(img, a);
-    for (uint64_t t : f.callees) found(t);
+    for (uint64_t t : f.callees) { found(t); byAddress.erase(t); }
     for (uint64_t t : f.threadStarts) found(t);
+    for (auto& [at, i] : f.insns) {
+      auto& o = i.op[1];
+      uint64_t t = 0;
+      if (i.d.mnemonic == ZYDIS_MNEMONIC_LEA && o.mem.base == ZYDIS_REGISTER_RIP) t = i.next() + o.mem.disp.value;
+      else if (img.fixed() && i.d.mnemonic == ZYDIS_MNEMONIC_MOV && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) t = o.imm.value.u;
+      if (!t || img.unwindRange(t) || seen.count(t)) continue;
+      found(t);
+      byAddress.insert(t);
+    }
   }
+  // Assembly keeps constants between its functions: those do not decode.
+  for (uint64_t a : byAddress) if (auto f = all.find(a); f != all.end() && f->second.errorAt) all.erase(f);
   BuildReport rep;
   rep.functions = all.size();
   unsigned jobs = o.jobs ? o.jobs : std::max(1u, std::thread::hardware_concurrency());

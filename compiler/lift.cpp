@@ -1771,7 +1771,7 @@ DISubprogram* Lifter::describe(llvm::Function* function) {
 }
 
 llvm::Function* Lifter::run() {
-  if (!f.error.empty()) throw LiftError(f.error);
+  if (!f.error.empty()) throw LiftError(f.error, f.errorAt);
   auto callee = own ? body(f.entry, *own) : m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
   fn = cast<llvm::Function>(callee.getCallee());
   fn->setVisibility(GlobalValue::HiddenVisibility);

@@ -6,19 +6,20 @@ Monarch recompiles Linux x86-64 games into native ARM64 code before they run, so
 
 [Описание на русском](README.ru.md) | [Architecture (Russian)](docs/architecture.md)
 
-**Status: early research.** The first game, OpenTTD, runs whole and draws its window, but only under QEMU and without sound. Nothing has run or been measured on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
+**Status: early research.** OpenTTD and the 3D game SuperTuxKart run whole and draw their windows, but only under QEMU and without sound. Nothing has run or been measured on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
 
 What works today, tested under QEMU:
 
 - OpenTTD 13.4 and all 75 libraries it loads, C library included, are recompiled from unmodified x86-64 files. After months of game time every savegame is byte-identical to the original's.
 - The recompiled OpenTTD opens its window on a virtual Linux screen through its own SDL2 and X11 libraries, recompiled too. It reacts to the mouse and the keyboard, and seven screenshots taken between clicks match the original's in every pixel.
 - A Vulkan bridge hands the calls of a recompiled program to the native ARM64 driver. A test picture matches the one of a native ARM64 program in every pixel, and the ready-made x86-64 program `vkcube` runs in a window.
+- SuperTuxKart 1.4, a 3D racing game, runs a race in a window through that bridge and answers to the keyboard. In the closest pair of screenshots 88% of the pixels match the original's to within 2 of 255; the rest is what the game picks at random or animates: rivals, rain, exhaust, sky. A whole race without graphics finishes too.
 - OpenTTD executes 1.5 to 1.6 times as many ARM64 instructions as the native ARM64 build of the same version. Box64 0.4.3 executes 2.1 to 4.6 times as many. Time on a phone has not been measured. [Details](docs/architecture.md)
 - C++ exceptions, threads, signals, `setjmp` and child processes behave as on a real x86 processor in the test programs.
 - Unmodified x86-64 builds of zlib and SQLite are recompiled as a whole and produce byte-identical output.
 - 1,795 instruction tests match a real x86 processor: SSE up to 4.1, and x87 arithmetic down to the last bit.
 - 100% of the functions in SuperTuxKart and OpenTTD and 99.8% in Brick Rigs translate.
-- The recompiled Brick Rigs file (104 MB, Unreal Engine 4.27) starts under QEMU. Without the game data and with stand-ins for Steam and APEX it runs 14,577 functions, stops at the missing data, and prints the same messages as the original. It has not drawn anything yet. SuperTuxKart has not been run.
+- The recompiled Brick Rigs file (104 MB, Unreal Engine 4.27) starts under QEMU. Without the game data and with stand-ins for Steam and APEX it runs 14,577 functions, stops at the missing data, and prints the same messages as the original. It has not drawn anything yet.
 
 ## How it works
 
@@ -67,7 +68,7 @@ tools/recompile.py --learn modules profile
 tools/recompile.py build/monarchc modules /usr/games/openttd
 ```
 
-With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames; with `xvfb` and `imagemagick` it compares the pictures as well. The first run takes about ten minutes.
+With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames; with `xvfb` and `imagemagick` it compares the pictures as well. The first run takes about ten minutes. With `supertuxkart` installed it also drives a race without graphics.
 
 Programs that draw with Vulkan need the bridge. `build-runner.sh` includes it when `libvulkan-dev` is installed; the program gets its own `libvulkan.so.1`:
 
@@ -75,6 +76,8 @@ Programs that draw with Vulkan need the bridge. `build-runner.sh` includes it wh
 bridge/build-guest.sh modules
 tools/recompile.py build/monarchc modules /usr/bin/vkcube "$PWD/modules/bridge/libvulkan.so.1"
 ```
+
+SuperTuxKart uses Vulkan with `--render-driver=vulkan` and needs an ARM64 system with a Vulkan driver in `QEMU_LD_PREFIX`. Without a graphics card a frame takes seconds under QEMU.
 
 ## What is in here
 

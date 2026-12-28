@@ -33,6 +33,27 @@ static void on_segv(int s) { siglongjmp(from_signal, s); }
 static void on_alarm(int s) { (void)s; hits += 100; }
 static int compare(const void* a, const void* b) { return *(const int*)a - *(const int*)b; }
 
+// A switch, and right after it a function pointer called as the last step. The
+// second jump has nothing to do with the table of the first.
+int step(int kind, int v, int (*last)(int));
+__asm__(".text\n.type step, @function\nstep: .cfi_startproc\n cmp $2, %edi\n ja 4f\n mov %edi, %edi\n lea 5f(%rip), %rcx\n movslq (%rcx,%rdi,4), %rax\n add %rcx, %rax\n jmp *%rax\n"
+        "1: add $7, %esi\n jmp 4f\n2: xor $21, %esi\n jmp 4f\n3: neg %esi\n4: mov %rdx, %rax\n mov %esi, %edi\n jmp *%rax\n.cfi_endproc\n.size step, . - step\n"
+        ".section .rodata\n.align 4\n5: .long 1b - 5b, 2b - 5b, 3b - 5b\n.text");
+// Two switches in a loop-like order: the table of the second one is chosen below
+// it, and the register that is checked is not the one that indexes. The word
+// after the table points into the middle of an instruction.
+int route(int kind, int v);
+__asm__(".text\n.type route, @function\nroute: .cfi_startproc\n cmp $2, %edi\n ja 8f\n mov %edi, %eax\n mov %edi, %edx\n lea 9f(%rip), %rcx\n movslq (%rcx,%rax,4), %rax\n add %rcx, %rax\n jmp *%rax\n"
+        "1: cmp $2, %edi\n ja 8f\n movslq (%rcx,%rdx,4), %rax\n add %rcx, %rax\n jmp *%rax\n"
+        "2: lea 10f(%rip), %rcx\n add $1, %esi\n jmp 1b\n3: lea 10f(%rip), %rcx\n sub $5, %esi\n jmp 1b\n"
+        "4: mov $0x06060606, %eax\n add %esi, %eax\n ret\n5: lea (%rsi,%rsi), %eax\n ret\n6: neg %esi\n8: mov %esi, %eax\n ret\n.cfi_endproc\n.size route, . - route\n"
+        ".section .rodata\n.align 4\n9: .long 2b - 9b, 3b - 9b, 2b - 9b\n10: .long 4b - 10b, 5b - 10b, 6b - 10b, 4b + 1 - 10b\n.text");
+// Known by its address only: no symbol, no unwind entry, no direct call.
+int hidden(int v) __asm__(".Lhidden");
+__asm__(".text\n.Lhidden: lea 1(%rdi,%rdi,4), %eax\n ret");
+static int twice(int v) { return 2 * v; }
+static int thrice(int v) { return 3 * v; }
+
 int main(int argc, char** argv) {
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child program says %s\n", getenv("GREETING")); return 9; }
   int a = 11, b = 22, c = 33, d = 44, e = 55;
@@ -41,6 +62,9 @@ int main(int argc, char** argv) {
   if (rounds < 3) { rounds++; printf("setjmp gave %d\n", v); jump(rounds * 5, rounds * 10); }
   printf("after longjmp %d %d %d %d %d %d\n", a, b, c, d, e, rounds);
   if (setjmp(back) == 0) longjmp(back, 0); else puts("zero became one");
+
+  for (int i = 0; i < 4; i++) printf("step %d: %d %d %d\n", i, step(i, 100, twice), step(i, 100, thrice), step(i, 100, hidden));
+  for (int i = 0; i < 4; i++) printf("route %d: %d\n", i, route(i, 100));
 
   struct sigaction sa = {0};
   sa.sa_sigaction = on_usr1;

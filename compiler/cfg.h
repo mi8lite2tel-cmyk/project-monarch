@@ -82,6 +82,7 @@ struct Function {
   std::set<uint64_t> callees;                           // direct calls and tail jumps
   std::set<uint64_t> threadStarts;                      // where threads created here begin
   std::string error;                                    // set when the code cannot be followed
+  uint64_t errorAt = 0;
 };
 
 // Follows control flow from `entry`, including compiler-split cold parts.
