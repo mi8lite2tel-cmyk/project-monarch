@@ -196,11 +196,21 @@ uint64_t setBreak(uint64_t want) {
 
 constexpr uint64_t kDenyWrite = 0x800;  // only the system loader sets it, for the first part of a library
 
+// For a library aligned to more than a page (old linkers used 2 MB) the loader of
+// glibc 2.35 and newer first reserves a larger area, puts the library at an aligned
+// place inside, goes on with the address that this second call returns, and gives
+// back what lies before and after. The library goes next to its ARM code here too,
+// so the first of these two calls frees the whole area and the second one nothing.
+struct Reservation { uint64_t start, size, before, after; };
+thread_local Reservation t_reservation;
+
 int64_t mapMemory(uint64_t addr, uint64_t size, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset) {
   flags &= ~uint64_t(0x40);  // MAP_32BIT
   // x86 code is data here: it is read by nobody but the program itself.
   prot &= ~uint64_t(PROT_EXEC);
-  if (!(flags & MAP_FIXED) && flags & kDenyWrite && offset == 0 && int(fd) >= 0) {
+  Reservation& area = t_reservation;
+  const bool reserved = flags & MAP_FIXED && !area.before && addr - area.start < area.size;
+  if ((!(flags & MAP_FIXED) || reserved) && flags & kDenyWrite && offset == 0 && int(fd) >= 0) {
     // The ARM code expects its x86 image at one place, right next to itself.
     char name[PATH_MAX], link[64];
     snprintf(link, sizeof link, "/proc/self/fd/%d", int(fd));
@@ -218,11 +228,24 @@ int64_t mapMemory(uint64_t addr, uint64_t size, uint64_t prot, uint64_t flags, u
     addr = m->base = reinterpret_cast<uint64_t>(m->image);
     addModule(m);
     flags |= MAP_FIXED;
+    if (reserved) {
+      area.before = addr - area.start;
+      area.after = area.start + area.size - ((addr + size + 4095) & ~uint64_t(4095));
+    }
   }
-  return hostCall(SYS_mmap, addr, size, prot, flags, fd, offset);
+  int64_t r = hostCall(SYS_mmap, addr, size, prot, flags, fd, offset);
+  if (r > 0 && prot == PROT_NONE && flags & kDenyWrite && flags & MAP_ANONYMOUS && !(flags & MAP_FIXED)) area = {uint64_t(r), size, 0, 0};
+  return r;
 }
 
 int64_t unmapMemory(uint64_t addr, uint64_t size) {
+  Reservation& area = t_reservation;
+  if (area.before && addr == area.start && size == area.before) return hostCall(SYS_munmap, area.start, area.size);
+  if (area.before && addr == area.start + area.size - area.after && size == area.after) {
+    area = {};
+    return 0;
+  }
+  if (addr == area.start && size == area.size) area = {};  // the library could not be loaded
   if (!findModule(addr)) return hostCall(SYS_munmap, addr, size);
   // The place belongs to the ARM library, which stays loaded.
   int64_t r = hostCall(SYS_mmap, addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, uint64_t(-1), 0);

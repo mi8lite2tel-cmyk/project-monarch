@@ -9,9 +9,9 @@ rm -rf "$work"; mkdir -p "$work"; cd "$work"
 g++ -std=c++20 -O2 -no-pie "$here/exceptions.cpp" -o exceptions  # one program with a fixed address
 g++ -std=c++20 -O2 "$here/threads.cpp" -o threads
 gcc -O2 "$here/system.c" -o system -lm
-for v in 1 2; do
+for v in 1 2; do  # aligned to 2 MB like the libraries of old linkers, which the loader maps in another way
   mkdir "version$v"
-  gcc -O2 -fPIC -shared -DVERSION=$v "$here/library.c" -o "version$v/liblibrary.so"
+  gcc -O2 -fPIC -shared -Wl,-z,max-page-size=0x200000 -DVERSION=$v "$here/library.c" -o "version$v/liblibrary.so"
 done
 gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
 "$here/../common/build-runner.sh" monarch-run
