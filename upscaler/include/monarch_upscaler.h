@@ -9,6 +9,12 @@
 
 namespace monarch {
 
+// How the history is read. The render resolution is a separate choice, see UpscalerFrame::render_size.
+enum class UpscalerPreset {
+  kPerformance,  // one read, the lost detail is restored from the new samples
+  kQuality,      // five reads, Catmull-Rom
+};
+
 struct UpscalerCreateInfo {
   VkPhysicalDevice physical_device = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -17,6 +23,7 @@ struct UpscalerCreateInfo {
   // Must be renderable with use_fragment. The compute path always writes VK_FORMAT_R16G16B16A16_SFLOAT.
   VkFormat output_format = VK_FORMAT_R16G16B16A16_SFLOAT;
   bool use_fragment = true;     // full-screen triangle instead of a compute dispatch for the large pass
+  UpscalerPreset preset = UpscalerPreset::kPerformance;
   uint32_t frames_in_flight = 3;
 };
 
