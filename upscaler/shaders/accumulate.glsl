@@ -10,12 +10,17 @@ layout(set = 0, binding = 2) uniform highp sampler2D in_motion;
 layout(set = 0, binding = 3) uniform highp sampler2D in_history;  // tone-mapped YCoCg, w = accumulated weight / kMaxWeight
 
 const float kMaxWeight = 16.0;
-const float kMaxMovingWeight = 2.5;
+const float kMaxMovingWeight = 2.0;
 const float kNoise = 4.0;
 const float kSharpen = 0.3;
+#ifdef MONARCH_QUALITY
+const float kDeblur = 1.0;  // Catmull-Rom leaves some blur too, but less
+#else
 const float kDeblur = 1.8;
+#endif
 
-// One frame of motion must not blur the history, or the blur adds up. There are two ways to avoid it.
+// Reading between pixels blurs the history a little, and over many frames the blur adds up. The presets
+// differ in how much of it they avoid; accumulate() restores the rest, which is why it needs to know the blur.
 #ifdef MONARCH_QUALITY
 // Catmull-Rom in five bilinear taps: a bilinear history gets blurrier with every frame of motion.
 mediump vec4 sample_history(vec2 uv, out mediump float blur) {
@@ -27,6 +32,7 @@ mediump vec4 sample_history(vec2 uv, out mediump float blur) {
   // A still picture lands on the pixels of the last one, where one tap gives the same answer as five.
   vec2 off = min(f, 1.0 - f);
   if (max(off.x, off.y) < 0.01) return textureLod(in_history, uv, 0.0);
+  blur = f.x * (1.0 - f.x) + f.y * (1.0 - f.y);
   vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
   vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
   vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
@@ -128,12 +134,10 @@ void accumulate(ivec2 pos, out vec3 color, out vec4 history) {
   mediump vec3 m1 = center + mean;
 
   if (old_weight > 0.0 && inside > 0.0) {
-#ifndef MONARCH_QUALITY
     // The lost detail comes from this frame's samples. Taking it from the history itself would sharpen
     // the same detail again every frame, and moving objects would fall apart. The local mean spans
     // render pixels, so the detail measured against it grows with the square of the scale.
     old.rgb += kDeblur / (scale * scale) * blur * (fresh - m1);
-#endif
     // Thin details fall between the samples of a single frame, so clamping them away on a still
     // picture causes flicker. Clamp hard only where something says the history may be wrong.
     float speed = length(guide.xy * params.display_size);
