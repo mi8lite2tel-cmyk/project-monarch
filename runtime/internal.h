@@ -12,10 +12,13 @@
 namespace monarch_runtime {
 
 // A thread of the x86 program. Every one runs on its own native thread.
+struct RobustList { uint64_t next; int64_t toLock; uint64_t pending; };  // struct robust_list_head of Linux
+
 struct Thread {
   GuestState state;
   uint64_t exitPlace[MONARCH_PLACE_WORDS];  // where the native thread continues after the x86 thread ends
   uint32_t* clearTid = nullptr;  // CLONE_CHILD_CLEARTID: zeroed and woken at the end
+  RobustList* locks = nullptr;  // set_robust_list: the locks to release if the thread ends with them
   bool isMain = false;
   stack_t altStack = {nullptr, SS_DISABLE, 0};
   uint8_t* signalStacks = nullptr;

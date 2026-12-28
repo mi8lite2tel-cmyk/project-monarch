@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <queue>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -72,7 +74,46 @@ void clones(void* p) {
   steps->fetch_add(mine != 0);
 }
 
+// Threads that end while they hold locks: the next owner has to hear about it.
+void abandonedLocks() {
+  struct { void* next; long toLock; void* pending; }* list = nullptr;
+  size_t size = 0;
+  long error = syscall(SYS_get_robust_list, 0, &list, &size);
+  printf("list of locks: %ld, %zu bytes, %s\n", error, size, list && list->next == list && list->toLock == -32 ? "empty" : "wrong");
+  pthread_mutexattr_t kind;
+  pthread_mutexattr_init(&kind);
+  pthread_mutexattr_setrobust(&kind, PTHREAD_MUTEX_ROBUST);
+  pthread_mutex_t locks[3];
+  for (auto& l : locks) pthread_mutex_init(&l, &kind);
+  std::atomic<int> state{0};
+  std::thread owner([&] {
+    for (auto& l : locks) pthread_mutex_lock(&l);
+    pthread_mutex_unlock(&locks[1]);
+    state = 1;
+    while (state != 2) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the other one waits in the kernel by now
+  });
+  while (state != 1) std::this_thread::yield();
+  std::thread waiter([&] {
+    state = 2;
+    int r = pthread_mutex_lock(&locks[0]);
+    printf("waited for a lock whose owner ended: %s\n", r == EOWNERDEAD ? "told so" : "not told");
+    pthread_mutex_consistent(&locks[0]);
+    pthread_mutex_unlock(&locks[0]);
+  });
+  owner.join(); waiter.join();
+  int second = pthread_mutex_lock(&locks[1]), third = pthread_mutex_trylock(&locks[2]);
+  printf("the unlocked one %d, the other one %s\n", second, third == EOWNERDEAD ? "told so" : "not told");
+  pthread_mutex_consistent(&locks[2]);
+  for (int i : {1, 2}) pthread_mutex_unlock(&locks[i]);
+  int again = 0;
+  for (auto& l : locks) again += pthread_mutex_lock(&l) == 0;
+  printf("%d of 3 can be used again\n", again);
+  for (auto& l : locks) pthread_mutex_unlock(&l);
+}
+
 int main() {
+  abandonedLocks();
   std::atomic<long> steps{0};
   int changed = watch(clones, &steps, 100);
   printf("thread started below assembly: %ld, %d registers changed\n", steps.load(), changed);

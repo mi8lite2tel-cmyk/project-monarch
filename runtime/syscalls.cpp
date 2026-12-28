@@ -85,6 +85,55 @@ void releaseThread(Thread& t) {
 
 namespace {
 
+// ---- locks of a thread that ended
+
+constexpr uint64_t kLocksSize = 24;
+
+// Android forbids both calls and QEMU does not have them, so the runtime keeps the
+// list. The system gets it as well: only it can act when the process is killed.
+int64_t setLocks(uint64_t list, uint64_t size) {
+  if (size != kLocksSize) return -EINVAL;
+  if (t_thread) t_thread->locks = reinterpret_cast<RobustList*>(list);
+  hostCall(SYS_set_robust_list, list, size);
+  return 0;
+}
+
+int64_t getLocks(int64_t tid, uint64_t list, uint64_t size) {
+  if (!t_thread || (tid && tid != hostCall(SYS_gettid))) return hostCall(SYS_get_robust_list, tid, list, size);
+  *reinterpret_cast<RobustList**>(list) = t_thread->locks;
+  *reinterpret_cast<uint64_t*>(size) = kLocksSize;
+  return 0;
+}
+
+// What Linux does at the end of a thread (exit_robust_list in kernel/futex): each lock
+// it still holds is marked, and one thread that waits for it goes on.
+void releaseLocks(Thread& t) {
+  RobustList* list = t.locks;
+  if (!list) return;
+  t.locks = nullptr;
+  hostCall(SYS_set_robust_list, 0, kLocksSize);  // its memory may be used for something else soon
+  uint32_t tid = uint32_t(hostCall(SYS_gettid));
+  auto release = [&](uint64_t entry, bool pending) {
+    bool inherits = entry & 1;  // the waiting threads of such a lock are woken by the system
+    auto* lock = reinterpret_cast<uint32_t*>((entry & ~uint64_t(1)) + uint64_t(list->toLock));
+    uint32_t v = __atomic_load_n(lock, __ATOMIC_SEQ_CST);
+    bool wake = pending && !inherits && !v;  // it was just unlocking
+    while ((v & FUTEX_TID_MASK) == tid) {
+      if (!__atomic_compare_exchange_n(lock, &v, (v & FUTEX_WAITERS) | FUTEX_OWNER_DIED, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+      wake = !inherits && (v & FUTEX_WAITERS);
+      break;
+    }
+    if (wake) hostCall(SYS_futex, reinterpret_cast<uint64_t>(lock), FUTEX_WAKE, 1);
+  };
+  uint64_t pending = list->pending;
+  int limit = 2048;  // as in Linux: a broken list may be a circle
+  for (uint64_t e = list->next, next; (e & ~uint64_t(1)) != reinterpret_cast<uint64_t>(list) && limit--; e = next) {
+    next = *reinterpret_cast<uint64_t*>(e & ~uint64_t(1));  // before the lock can change hands
+    if (e != pending) release(e, false);
+  }
+  if (pending) release(pending, true);
+}
+
 struct CloneArgs { uint64_t flags, pidfd, childTid, parentTid, exitSignal, stack, stackSize, tls; };
 
 struct ThreadStart {
@@ -108,6 +157,7 @@ void* threadMain(void* p) {
   hostCall(SYS_futex, reinterpret_cast<uint64_t>(&start->tid), FUTEX_WAKE_PRIVATE, 1);  // `start` is gone after this
   // An x86 thread ends with a system call somewhere below; it returns here.
   if (!monarch_setjmp_enter(t->exitPlace)) monarch_dispatch(&t->state, resume);
+  releaseLocks(*t);
   uint32_t* clear = t->clearTid;
   leaveThread(*t);
   releaseThread(*t);
@@ -161,7 +211,10 @@ int64_t startProcess(GuestState* s, const CloneArgs& a, uint64_t resume) {
   }
   if (gate[0] >= 0) close(gate[0]);
   if (a.flags & CLONE_CHILD_SETTID) *reinterpret_cast<uint32_t*>(a.childTid) = uint32_t(getpid());
-  if (t_thread) t_thread->clearTid = a.flags & CLONE_CHILD_CLEARTID ? reinterpret_cast<uint32_t*>(a.childTid) : nullptr;
+  if (t_thread) {
+    t_thread->clearTid = a.flags & CLONE_CHILD_CLEARTID ? reinterpret_cast<uint32_t*>(a.childTid) : nullptr;
+    t_thread->locks = nullptr;
+  }
   if (!a.stack) return 0;
   s->gpr[G_RSP] = a.stack + a.stackSize;
   s->gpr[G_RAX] = 0;
@@ -559,7 +612,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(gettid) SAME(tkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
     SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_getres) SAME(clock_nanosleep) SAME(ioprio_get)
     SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_add_watch) SAME(inotify_rm_watch) SAME(mkdirat) SAME(mknodat) SAME(unlinkat) SAME(renameat)
-    SAME(renameat2) SAME(linkat) SAME(symlinkat) SAME(faccessat) SAME(pselect6) SAME(ppoll) SAME(set_robust_list) SAME(get_robust_list) SAME(splice)
+    SAME(renameat2) SAME(linkat) SAME(symlinkat) SAME(faccessat) SAME(pselect6) SAME(ppoll) SAME(splice)
     SAME(tee) SAME(utimensat) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
     SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(membarrier) SAME(getxattr)
     SAME(lgetxattr) SAME(fgetxattr) SAME(listxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
@@ -628,6 +681,8 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::mmap: return mapMemory(a, b, c, d, e, f);
     case x86::munmap: return unmapMemory(a, b);
     case x86::mprotect: return hostCall(SYS_mprotect, a, b, c & ~uint64_t(PROT_EXEC));
+    case x86::set_robust_list: return setLocks(a, b);
+    case x86::get_robust_list: return getLocks(int64_t(a), b, c);
     case x86::set_tid_address: if (t_thread) t_thread->clearTid = reinterpret_cast<uint32_t*>(a); return hostCall(SYS_gettid);
     case x86::rt_sigaction: return setAction(a, b, c, d);
     case x86::rt_sigprocmask: return setMask(a, b, c, d);
@@ -639,6 +694,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::exit_group:
       writeProfile();
       if (g_onExit) g_onExit(int(a));
+      if (t_thread) releaseLocks(*t_thread);  // those of other threads only the system can release
       for (;;) hostCall(SYS_exit_group, a);
     case x86::tgkill:
       writeProfile();  // a program that crashed ends itself this way
