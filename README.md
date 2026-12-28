@@ -107,6 +107,14 @@ ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/openttd.sh build/monarc
 ANDROID_NDK=/path/to/ndk tests/app/run.sh openttd.apk app-test   # tries it on Linux
 ```
 
+The phone can also translate the game itself. For that `monarchc` is built as a library for Android, together with LLVM, which takes about an hour once. The app then contains only x86-64 files and translates them when it starts for the first time:
+
+```sh
+android/translator.sh /path/to/llvm-20.1.2 /path/to/zydis-4.0.0 translator libmonarchc.so   # needs ANDROID_NDK
+tests/android/install.sh build/monarchc translator check /usr/bin/true   # makes the same files as the PC
+android/openttd.sh libmonarchc.so app openttd.apk
+```
+
 What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.txt`.
 
 ## What is in here

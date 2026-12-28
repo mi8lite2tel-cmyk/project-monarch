@@ -11,6 +11,7 @@ import sys
 
 app = sys.argv[1]
 core = app + "/lib/arm64-v8a/libmonarch.so"
+translator = glob.glob(app + "/lib/arm64-v8a/libmonarchc.so")  # makes the modules on the phone
 modules = sorted(glob.glob(app + "/assets/game/modules/*.so"))
 
 
@@ -40,7 +41,7 @@ def problems(library):
         yield "has no section header for its dynamic section"
 
 
-bad = {f: list(problems(f)) for f in [core, *modules]}
+bad = {f: list(problems(f)) for f in [core, *translator, *modules]}
 runtime = names("--defined-only", core)
 for f in modules:
     if missing := sorted(names("-u", f) - runtime):
@@ -48,11 +49,14 @@ for f in modules:
     if "(NEEDED)" in run("readelf", "-dW", f):
         bad[f].append("asks for another library")
 allowed = {"libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so"}
-if others := set(re.findall(r"\(NEEDED\).*\[(.*)\]", run("readelf", "-dW", core))) - allowed:
-    bad[core].append("asks for " + ", ".join(sorted(others)))
+for f in [core, *translator]:
+    if others := set(re.findall(r"\(NEEDED\).*\[(.*)\]", run("readelf", "-dW", f))) - allowed:
+        bad[f].append("asks for " + ", ".join(sorted(others)))
+if translator and names("--defined-only", translator[0]) != {"monarch_translate"}:
+    bad[translator[0]].append("shows more or less than its one function")
 for f, why in bad.items():
     if why:
         print(f"{f[len(app) + 1:]} {'; '.join(why)}")
-if any(bad.values()) or not modules:
+if any(bad.values()) or not modules + translator:
     sys.exit("Android's loader would refuse the app")
-print(f"{len(modules) + 1} libraries fit Android's loader")
+print(f"{len(bad)} libraries fit Android's loader")

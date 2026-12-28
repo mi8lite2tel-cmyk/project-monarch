@@ -5,7 +5,8 @@
 #   start     what to run (see startGame in main.cpp)
 #   root/     the x86-64 program and its libraries, where a Linux system has them
 #   modules/  what tools/recompile.py made of them
-# and whatever else the game needs. The keystore, password "android", is made if
+# and whatever else the game needs. With TRANSLATOR=<libmonarchc.so> (translator.sh) the app
+# makes modules/ on the phone when it starts for the first time, of what `start` names. The keystore, password "android", is made if
 # it does not exist. Android only updates an app that is signed with the same one.
 # Needs aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
 set -eu
@@ -26,7 +27,14 @@ fi
 "$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror "$@" -o "$work/apk/lib/arm64-v8a/libmonarch.so" \
   -static-libstdc++ -Wl,-z,global -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl
 
-(cd "$game" && find . -type f ! -name '*.contracts' ! -name '*.log' ! -name '*.misaligned' | sed 's|^\./||' | sort) > "$work/names"
+if [ -n "${TRANSLATOR:-}" ]; then
+  cp "$TRANSLATOR" "$work/apk/lib/arm64-v8a/libmonarchc.so"
+  cp "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a "$game/builtins.a"
+  unused='modules/*.so'
+else
+  unused='*.misaligned'
+fi
+(cd "$game" && find . -type f ! -name '*.contracts' ! -name '*.log' ! -path "./$unused" | sed 's|^\./||' | sort) > "$work/names"
 (cd "$game" && xargs -d '\n' cp -L --parents -t "$work/apk/assets/game" < "$work/names")
 (cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names") > "$work/apk/assets/game/files"
 

@@ -37,7 +37,9 @@
 #include "../bridge/gamepad/gamepad.h"
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
+#include "java.h"
 #include "touch.h"
+#include "translate.h"
 
 using monarch_x11::Input;
 
@@ -297,7 +299,8 @@ std::string replaced(std::string s, const std::vector<std::pair<std::string, std
 struct Start { AAssetManager* assets; std::string files; };
 
 // Lines of `game/start`: "height 720", "set NAME=value", "run <program>", "with <argument>",
-// "once <file of the game> <place in the home folder>" for settings that a player may change later.
+// "once <file of the game> <place in the home folder>" for settings that a player may change later,
+// "translate <program>" if modules/ does not come ready with the app.
 void startGame(const Start& s) {
   const std::string game = s.files + "/game", home = s.files + "/home";
   const int64_t began = now();
@@ -305,10 +308,12 @@ void startGame(const Start& s) {
   mkdir(home.c_str(), 0700);
   fprintf(stderr, "monarch: files are ready after %lld ms\n", static_cast<long long>(now() - began));
 
-  std::vector<std::string> lines, arguments, environment{"HOME=" + home, "TMPDIR=" + home, "LANG=C", "DISPLAY=:0", "PATH=/usr/bin:/bin",
+  std::vector<std::string> lines, arguments, translated, environment{"HOME=" + home, "TMPDIR=" + home, "LANG=C", "DISPLAY=:0", "PATH=/usr/bin:/bin",
                                                              std::string("SDL_JOYSTICK_DEVICE=") + monarch_gamepad::kPath};
   std::istringstream text(readAsset(s.assets, "game/start"));
   for (std::string line; std::getline(text, line);) lines.push_back(line);
+  for (auto& l : lines) if (l.starts_with("translate ")) translated.push_back(replaced(l.substr(10), {{"{game}", game}}));
+  if (!translated.empty()) monarch_app::translate(translated, game);
   int width, height, wanted = 720;
   g_surface.size(width, height);
   for (auto& l : lines) if (l.starts_with("height ")) wanted = atoi(l.c_str() + 7);
@@ -380,8 +385,6 @@ void redirectOutput(const std::string& logs) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
 }
 
-jobject call(JNIEnv* e, jobject o, const char* name, const char* signature) { return e->CallObjectMethod(o, e->GetMethodID(e->GetObjectClass(o), name, signature)); }
-
 // The size that places of fingers refer to. A window whose buffers have a size of their own only tells that one.
 void measure(ANativeActivity* a) {
   JNIEnv* e = a->env;
@@ -394,29 +397,28 @@ void measure(ANativeActivity* a) {
 // Lets the player send a text with another app.
 void share(ANativeActivity* a, const char* title, const std::string& text) {
   JNIEnv* e = a->env;
+  jobject intent = create(e, "android/content/Intent", "(Ljava/lang/String;)V", e->NewStringUTF("android.intent.action.SEND"));
+  call(e, intent, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", e->NewStringUTF("text/plain"));
+  call(e, intent, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", e->NewStringUTF("android.intent.extra.TEXT"), e->NewStringUTF(text.c_str()));
   jclass type = e->FindClass("android/content/Intent");
-  jobject intent = e->NewObject(type, e->GetMethodID(type, "<init>", "(Ljava/lang/String;)V"), e->NewStringUTF("android.intent.action.SEND"));
-  e->CallObjectMethod(intent, e->GetMethodID(type, "setType", "(Ljava/lang/String;)Landroid/content/Intent;"), e->NewStringUTF("text/plain"));
-  e->CallObjectMethod(intent, e->GetMethodID(type, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"), e->NewStringUTF("android.intent.extra.TEXT"), e->NewStringUTF(text.c_str()));
   jobject chooser = e->CallStaticObjectMethod(type, e->GetStaticMethodID(type, "createChooser", "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"), intent, e->NewStringUTF(title));
-  e->CallVoidMethod(a->clazz, e->GetMethodID(e->GetObjectClass(a->clazz), "startActivity", "(Landroid/content/Intent;)V"), chooser);
-  if (e->ExceptionCheck()) { e->ExceptionDescribe(); e->ExceptionClear(); }
+  callVoid(e, a->clazz, "startActivity", "(Landroid/content/Intent;)V", chooser);
+  forgetExceptions(e);
 }
 
 // Hides the bars of the system and uses the screen around the camera too.
 void useWholeScreen(ANativeActivity* a) {
   JNIEnv* e = a->env;
-  auto callVoid = [&](jobject o, const char* name, const char* signature, auto... v) { e->CallVoidMethod(o, e->GetMethodID(e->GetObjectClass(o), name, signature), v...); };
   jobject window = call(e, a->clazz, "getWindow", "()Landroid/view/Window;");
   jobject attributes = call(e, window, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;");
   e->SetIntField(attributes, e->GetFieldID(e->GetObjectClass(attributes), "layoutInDisplayCutoutMode", "I"), 1);  // LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-  callVoid(window, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", attributes);
+  callVoid(e, window, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", attributes);
   if (jobject bars = call(e, window, "getInsetsController", "()Landroid/view/WindowInsetsController;")) {
     jclass type = e->FindClass("android/view/WindowInsets$Type");
-    callVoid(bars, "setSystemBarsBehavior", "(I)V", 2);  // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    callVoid(bars, "hide", "(I)V", e->CallStaticIntMethod(type, e->GetStaticMethodID(type, "systemBars", "()I")));
+    callVoid(e, bars, "setSystemBarsBehavior", "(I)V", 2);  // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    callVoid(e, bars, "hide", "(I)V", e->CallStaticIntMethod(type, e->GetStaticMethodID(type, "systemBars", "()I")));
   }
-  if (e->ExceptionCheck()) { e->ExceptionDescribe(); e->ExceptionClear(); }
+  forgetExceptions(e);
 }
 
 }  // namespace
@@ -469,4 +471,5 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   redirectOutput(logs);
   monarch_runtime::g_onExit = [](int code) { fprintf(stderr, "%s%d\n", kEnded, code); };
   g_hands.attach(ALooper_forThread());
+  monarch_app::attach(activity, ALooper_forThread());
 }

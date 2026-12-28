@@ -213,6 +213,8 @@ static JNINativeInterface javaFunctions() {
   f.NewStringUTF = [](JNIEnv*, const char* s) { fprintf(stderr, "text for Java: %.200s\n", s); return static_cast<jstring>(anything()); };
   f.NewObjectV = [](JNIEnv*, jclass, jmethodID, va_list) { return anything(); };
   f.CallStaticObjectMethodV = [](JNIEnv*, jclass, jmethodID, va_list) { return anything(); };
+  f.NewGlobalRef = [](JNIEnv*, jobject o) { return o; };
+  f.DeleteGlobalRef = [](JNIEnv*, jobject) {};
   f.ExceptionCheck = [](JNIEnv*) { return jboolean(0); };
   return f;
 }
