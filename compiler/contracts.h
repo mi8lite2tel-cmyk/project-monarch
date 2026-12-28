@@ -38,6 +38,7 @@ struct RegEffect { RegSet strong = 0, weak = 0, def = 0; };
 RegEffect effectOf(const Insn&);
 
 struct ContractOptions {
+  unsigned jobs = 1;
   Specials specials;
   bool observeAll = false;  // unknown callers look at every register (instruction tests)
   std::map<uint64_t, bool> usesReturnAddress;  // slots of imported functions, where this is known

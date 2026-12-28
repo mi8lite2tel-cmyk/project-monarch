@@ -19,8 +19,9 @@ constexpr const char* kUnwinder[] = {
 // pointer and jumps to an address from the buffer.
 enum class Role { None, Setjmp, Longjmp };
 
-Role roleOf(const Function& f) {
-  if (f.insns.size() > 400) return Role::None;
+Role roleOf(Function& f, const ElfImage& img) {
+  if (f.size() > 400) return Role::None;
+  Unpacked code(f, img);
   uint32_t stored = 0, loaded = 0;
   bool callerStack = false, setsStack = false, jumps = false;
   auto index = [](const Operand& o) { return o.type == ZYDIS_OPERAND_TYPE_REGISTER && o.size == 64 ? int(o.reg.value) - ZYDIS_REGISTER_RAX : -1; };
@@ -48,12 +49,12 @@ std::optional<SaveMask> setjmpByName(const std::string& versioned) {
 
 }  // namespace
 
-Specials findSpecials(const ElfImage& img, const std::map<uint64_t, Function>& all) {
+Specials findSpecials(const ElfImage& img, std::map<uint64_t, Function>& all) {
   Specials s;
   for (const char* n : kUnwinder)
     if (auto it = img.symbols.find(n); it != img.symbols.end()) s.replaced[it->second] = std::string("monarch_lib") + n;
   for (auto& [a, f] : all) {
-    auto role = roleOf(f);
+    auto role = roleOf(f, img);
     if (role == Role::Longjmp) s.replaced[a] = "monarch_lib_longjmp";
     if (role == Role::Setjmp) { s.setjmp[a] = SaveMask::Argument; s.replaced[a] = "monarch_lib_setjmp"; }
   }
@@ -61,7 +62,8 @@ Specials findSpecials(const ElfImage& img, const std::map<uint64_t, Function>& a
   // `setjmp` and `_setjmp` load the mask argument and jump on; import stubs
   // only jump on.
   for (auto& [a, f] : all) {
-    if (f.insns.size() > 4 || s.setjmp.count(a)) continue;
+    if (f.size() > 4 || s.setjmp.count(a)) continue;
+    Unpacked code(f, img);
     std::optional<SaveMask> mask;
     for (auto& [at, i] : f.insns) {
       if (i.d.mnemonic == M(XOR) && i.op[0].reg.value == ZYDIS_REGISTER_ESI && i.op[1].reg.value == ZYDIS_REGISTER_ESI) mask = SaveMask::No;

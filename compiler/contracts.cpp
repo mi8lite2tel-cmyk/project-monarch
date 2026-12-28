@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <deque>
+#include <list>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 
 namespace monarch {
 namespace {
@@ -37,10 +40,40 @@ struct State {
   bool operator==(const State&) const = default;
 };
 
-enum class Exit { None, Return, Jump };
+// What a function does with registers, as liveness() needs it: far smaller than
+// its instructions, and read many times. Each block lists its steps from the
+// end to the start.
+struct Flow {
+  static constexpr uint32_t kNone = ~0u;
+  enum class Kind : uint8_t {
+    Plain,    // registers used, perhaps used, and written by instructions in a row
+    Save,     // the same for one instruction that saves register `reg` in the frame
+    Restore,  // or loads it back
+    Call,     // `used` by the call, `unit` that is called, `block` that handles its exceptions
+    Next,     // goes on in `block`
+    Leave,    // jumps to `unit`
+    Return,
+  };
+  struct Step {
+    RegSet used = 0;
+    union { RegSet weak = 0; uint32_t unit; };
+    union { RegSet def = 0; uint32_t block; };
+    Kind kind = Kind::Plain;
+    uint8_t reg = 0;
+  };
+  std::vector<Step> steps;
+  std::vector<uint32_t> blocks;  // where the steps of each block end, blocks from the last to the first
+  uint32_t entry = 0;
+  std::vector<uint32_t> tails;   // units that jumps lead to
+  bool tailsToUnknown = false;   // jumps to code without a contract
+  bool tailsToReader = false;    // jumps to another file, to a function that looks at its return address
+};
 
 struct Unit {
-  Function* f = nullptr;
+  Function* f = nullptr;                   // its instructions: see Analysis::code()
+  std::optional<std::list<Unit*>::iterator> recent;
+  uint32_t index = 0;                      // in Analysis::byIndex
+  Flow flow;
   Contract c;
   RegSet preserved = kCalleeSaved;         // see run()
   RegSet inStrong = 0, inWeak = 0;         // grow until stable
@@ -72,11 +105,14 @@ class Analysis {
     auto it = call.target() ? units.find(*call.target()) : units.end();
     return it != units.end() && !it->second.returns;
   }
-  bool canReturn(const Function& f) const;
+  // The function with its instructions. Those used longest ago are packed again.
+  Function& code(Unit& u);
+  bool canReturn(Unit& u);
   void findNoReturn();
   bool forward(Unit& u, bool record, RegSet& preserved);
   bool step(Unit& u, State& s, const Insn& i, bool record);
   void leave(Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok);
+  void summarise(Unit& u);
   void liveness(Unit& u, std::set<uint64_t>& changedCallees, bool& selfChanged);
 
   const ElfImage& img;
@@ -84,9 +120,34 @@ class Analysis {
   const std::set<uint64_t>& unsupported;
   const ContractOptions& opt;
   std::map<uint64_t, Unit> units;
+  std::vector<Unit*> byIndex;
   std::set<uint64_t> taken;
+  std::list<Unit*> recent;      // functions with their instructions, the latest first
+  size_t held = 0;              // instructions in them
+  bool shared = false;          // several threads are at work, each unpacks its own functions
   std::set<uint64_t> toInline;  // jump targets reached with a live frame: split-off parts of the function
 };
+
+Function& Analysis::code(Unit& u) {
+  constexpr size_t kHeld = size_t(1) << 20;  // 300 MB
+  if (shared) return *u.f;
+  if (u.recent) {
+    recent.splice(recent.begin(), recent, *u.recent);
+    return *u.f;
+  }
+  u.f->unpack(img);
+  recent.push_front(&u);
+  u.recent = recent.begin();
+  held += u.f->size();
+  while (held > kHeld && recent.size() > 1) {
+    Unit& last = *recent.back();
+    recent.pop_back();
+    last.recent.reset();
+    held -= last.f->size();
+    last.f->pack();
+  }
+  return *u.f;
+}
 
 // ---- who can be called from code we do not see
 
@@ -96,6 +157,7 @@ void Analysis::findAddressTaken() {
   for (uint64_t a : img.exported) mark(a);
   for (auto& [a, f] : fns) {
     for (uint64_t t : f.threadStarts) mark(t);
+    Unpacked open(f, img);
     for (auto& [at, i] : f.insns) {
       if (i.d.meta.category == ZYDIS_CATEGORY_CALL || i.d.meta.category == ZYDIS_CATEGORY_COND_BR) continue;
       for (int k = 0; k < i.d.operand_count_visible; k++) {
@@ -114,8 +176,9 @@ void Analysis::findAddressTaken() {
 // Compilers put a call of such a function where the stack is not what the code
 // after it expects, because that code is never reached from there.
 
-bool Analysis::canReturn(const Function& f) const {
-  if (!f.error.empty() || opt.specials.replaced.count(f.entry)) return true;
+bool Analysis::canReturn(Unit& u) {
+  if (!u.f->error.empty() || opt.specials.replaced.count(u.f->entry)) return true;
+  const Function& f = code(u);
   std::set<uint64_t> seen;
   std::vector<uint64_t> work{f.entry};
   // Whether a jump to `t` leaves the function for code that can return.
@@ -155,7 +218,7 @@ void Analysis::findNoReturn() {
   while (!work.empty()) {
     auto& u = units[*work.begin()];
     work.erase(work.begin());
-    if (!u.returns || canReturn(*u.f)) continue;
+    if (!u.returns || canReturn(u)) continue;
     u.returns = false;
     work.insert(u.callers.begin(), u.callers.end());
   }
@@ -285,7 +348,7 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
 void Analysis::leave(Unit& u, const State& s, std::optional<uint64_t> tail, RegSet& preserved, bool& ok) {
   if (s.reg[RSP] != Value{Value::Stack, 0}) {
     ok = false;
-    if (tail && *tail != u.f->entry) toInline.insert(*tail);
+    if (tail && *tail != u.f->entry && !shared) toInline.insert(*tail);
     return;
   }
   if (!s.returnAddress) { ok = false; return; }
@@ -294,7 +357,7 @@ void Analysis::leave(Unit& u, const State& s, std::optional<uint64_t> tail, RegS
 
 // Returns false when the stack cannot be followed on some path.
 bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
-  Function& f = *u.f;
+  const Function& f = code(u);
   std::map<uint64_t, State> in;
   State first;
   for (int r = 0; r < 16; r++) first.reg[r] = {Value::Entry, r};
@@ -379,89 +442,149 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
 
 // ---- backward: which registers are needed
 
+void Analysis::summarise(Unit& u) {
+  const Function& f = code(u);
+  Flow& flow = u.flow;
+  using Kind = Flow::Kind;
+  auto unitAt = [&](const Unit* g) { return g ? g->index : Flow::kNone; };
+
+  if (auto first = f.insns.begin(); first != f.insns.end()) {
+    if (first->second.d.mnemonic == M(ENDBR64) && f.insns.size() == 2) ++first;
+    if (first->second.d.mnemonic == M(JMP)) u.c.importSlot = first->second.slot();
+  }
+  for (auto& [at, i] : f.insns) {
+    auto cat = i.d.meta.category;
+    if (cat != ZYDIS_CATEGORY_UNCOND_BR && cat != ZYDIS_CATEGORY_COND_BR) continue;
+    auto t = i.target();
+    if (t && f.insns.count(*t)) continue;
+    uint64_t slot = t ? 0 : i.slot();
+    if (auto own = opt.ownSlots.find(slot); slot && own != opt.ownSlots.end()) t = own->second;
+    if (auto import = opt.usesReturnAddress.find(slot); slot && import != opt.usesReturnAddress.end()) flow.tailsToReader |= import->second;
+    else if (const Unit* g = t ? known(*t) : nullptr) flow.tails.push_back(g->index);
+    else if (!f.switches.count(at) || f.openJumps.count(at)) flow.tailsToUnknown = true;
+  }
+  if (!f.error.empty()) return;
+
+  std::map<uint64_t, uint32_t> blockAt;
+  for (auto l = f.leaders.rbegin(); l != f.leaders.rend(); ++l) if (f.insns.count(*l)) blockAt.emplace(*l, uint32_t(blockAt.size()));
+  auto block = [&](uint64_t a) { auto b = blockAt.find(a); return b == blockAt.end() ? Flow::kNone : b->second; };
+  const RegSet elided = u.c.proven ? u.saved & ~u.slotRead : 0;
+  auto add = [&](Kind kind) -> Flow::Step& { flow.steps.emplace_back().kind = kind; return flow.steps.back(); };
+  auto next = [&](uint64_t a) { if (uint32_t b = block(a); b != Flow::kNone) add(Kind::Next).block = b; };
+  std::vector<const Insn*> body;
+  for (auto l = f.leaders.rbegin(); l != f.leaders.rend(); ++l) {
+    body.clear();
+    for (auto it = f.insns.find(*l); it != f.insns.end(); it = f.insns.find(it->second.next())) {
+      body.push_back(&it->second);
+      auto cat = it->second.d.meta.category;
+      auto mn = it->second.d.mnemonic;
+      if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || mn == M(UD2) || mn == M(HLT) || mn == M(INT3)) break;
+      if (f.leaders.count(it->second.next())) break;
+    }
+    if (body.empty()) continue;
+    const Insn& last = *body.back();
+    auto cat = last.d.meta.category;
+    size_t n = body.size() - 1;
+    if (cat == ZYDIS_CATEGORY_RET) add(Kind::Return);
+    else if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
+      auto to = [&](uint64_t t) { if (f.insns.count(t)) next(t); else add(Kind::Leave).unit = unitAt(known(t)); };
+      if (auto t = last.target()) to(*t);
+      else {
+        if (auto sw = f.switches.find(last.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
+        if (!f.switches.count(last.addr) || f.openJumps.count(last.addr)) add(Kind::Leave).unit = Flow::kNone;
+        add(Kind::Plain).used = effectOf(last).strong;
+      }
+      if (cat == ZYDIS_CATEGORY_COND_BR) next(last.next());
+    } else {
+      next(last.next());
+      n++;
+    }
+    bool joined = false;  // the last step is one of plain instructions and takes more
+    while (n-- > 0) {
+      const Insn& i = *body[n];
+      auto e = effectOf(i);
+      if (i.d.mnemonic == M(CALL)) {
+        auto pad = f.pads.find(i.addr);
+        auto& s = add(Kind::Call);
+        s.used = e.strong | gprBit(RSP);
+        s.unit = unitAt(callee(i));
+        s.block = pad != f.pads.end() && pad->second ? block(pad->second) : Flow::kNone;
+        joined = false;
+        continue;
+      }
+      auto save = u.saves.find(i.addr), restore = u.restores.find(i.addr);
+      int saved = save != u.saves.end() && (elided & gprBit(save->second)) ? save->second : -1;
+      int restored = restore != u.restores.end() && (elided & gprBit(restore->second)) ? restore->second : -1;
+      if (saved < 0 && restored < 0 && joined) {
+        auto& s = flow.steps.back();
+        s.used = (s.used & ~e.def) | e.strong;
+        s.weak = (s.weak & ~e.def) | e.weak;
+        s.def |= e.def;
+        continue;
+      }
+      auto& s = add(saved >= 0 ? Kind::Save : restored >= 0 ? Kind::Restore : Kind::Plain);
+      s.used = e.strong;
+      s.weak = e.weak;
+      s.def = e.def;
+      s.reg = uint8_t(std::max({saved, restored, 0}));
+      joined = s.kind == Kind::Plain;
+    }
+    flow.blocks.push_back(uint32_t(flow.steps.size()));
+  }
+  flow.entry = block(f.entry);
+  flow.steps.shrink_to_fit();
+}
+
 void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged) {
-  Function& f = *u.f;
+  const Flow& flow = u.flow;
   struct Live { RegSet strong = 0, weak = 0; bool operator==(const Live&) const = default; };
   RegSet out = u.demand & ~u.preserved;
   RegSet elide = u.c.proven ? u.saved & ~u.slotRead : 0;
-  std::map<uint64_t, Live> at;
+  std::vector<Live> at(flow.blocks.size());
 
   auto merge = [](Live& a, const Live& b) { a.strong |= b.strong; a.weak |= b.weak; };
-  auto callTo = [&](const Unit* g, Live after, bool tail) {
-    if (!g && opt.observeAll) return Live{~0u, 0};
-    if (!g) {
+  auto callTo = [&](uint32_t unit, Live after, bool tail) {
+    if (unit == Flow::kNone && opt.observeAll) return Live{~0u, 0};
+    if (unit == Flow::kNone) {
       after.strong = (after.strong & kCalleeSaved) | gprBit(RSP);
       after.weak = (after.weak & kCalleeSaved) | kArgumentRegs;
       return after;
     }
     RegSet want = tail ? out : after.strong | (after.weak & kReturnRegs);
-    auto& to = units[g->f->entry];
-    if (want & ~to.demand) { to.demand |= want; changed.insert(g->f->entry); }
+    Unit& to = *byIndex[unit];
+    if (want & ~to.demand) { to.demand |= want; changed.insert(to.f->entry); }
     // An argument that nobody set is not an argument: variadic functions store
     // all of them. So these uses do not oblige an earlier callee to return them.
-    after.strong = (after.strong & g->preserved) | (g->inStrong & ~kArgumentRegs);
-    after.weak = (after.weak & g->preserved) | g->inWeak | (g->inStrong & kArgumentRegs);
+    after.strong = (after.strong & to.preserved) | (to.inStrong & ~kArgumentRegs);
+    after.weak = (after.weak & to.preserved) | to.inWeak | (to.inStrong & kArgumentRegs);
     return after;
   };
   auto pass = [&](RegSet& spoiled) {
-    bool again = true;
-    while (again) {
+    for (bool again = true; again;) {
       again = false;
-      for (auto l = f.leaders.rbegin(); l != f.leaders.rend(); ++l) {
-        auto it = f.insns.find(*l);
-        if (it == f.insns.end()) continue;
-        std::vector<const Insn*> body;
-        while (it != f.insns.end()) {
-          body.push_back(&it->second);
-          auto cat = it->second.d.meta.category;
-          auto mn = it->second.d.mnemonic;
-          if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || mn == M(UD2) || mn == M(HLT) || mn == M(INT3)) break;
-          uint64_t n = it->second.next();
-          if (f.leaders.count(n)) break;
-          it = f.insns.find(n);
-        }
+      const Flow::Step* s = flow.steps.data();
+      for (size_t b = 0; b < flow.blocks.size(); b++) {
         Live live;
-        const Insn& last = *body.back();
-        auto cat = last.d.meta.category;
-        bool ends = false;
-        if (cat == ZYDIS_CATEGORY_RET) { live.strong = out; ends = true; }
-        else if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
-          ends = true;
-          auto to = [&](uint64_t t) {
-            if (f.insns.count(t)) merge(live, at[t]);
-            else merge(live, callTo(known(t), Live{out, 0}, true));
-          };
-          if (auto t = last.target()) to(*t);
-          else {
-            if (auto sw = f.switches.find(last.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
-            if (!f.switches.count(last.addr) || f.openJumps.count(last.addr)) merge(live, callTo(nullptr, Live{out, 0}, true));
-            auto e = effectOf(last);
-            live.strong |= e.strong;
+        for (auto* end = flow.steps.data() + flow.blocks[b]; s != end; s++) {
+          RegSet used = s->used, weak = s->weak;
+          switch (s->kind) {
+            case Flow::Kind::Return: live.strong = out; continue;
+            case Flow::Kind::Next: merge(live, at[s->block]); continue;
+            case Flow::Kind::Leave: merge(live, callTo(s->unit, Live{out, 0}, true)); continue;
+            case Flow::Kind::Call:
+              live = callTo(s->unit, live, false);
+              if (s->block != Flow::kNone) merge(live, {at[s->block].strong & kCalleeSaved, at[s->block].weak & kCalleeSaved});
+              live.strong |= used;
+              continue;
+            case Flow::Kind::Restore: if (elide & (live.strong | live.weak) & gprBit(s->reg)) spoiled |= gprBit(s->reg); break;
+            case Flow::Kind::Save: if (elide & gprBit(s->reg)) { used &= ~gprBit(s->reg); weak &= ~gprBit(s->reg); } break;
+            case Flow::Kind::Plain: break;
           }
-          if (cat == ZYDIS_CATEGORY_COND_BR && f.insns.count(last.next())) merge(live, at[last.next()]);
-        } else if (f.insns.count(last.next())) {
-          live = at[last.next()];
+          live.strong = (live.strong & ~s->def) | used;
+          live.weak = (live.weak & ~s->def) | weak;
         }
-        for (size_t k = body.size() - (ends ? 1 : 0); k-- > 0;) {
-          const Insn& i = *body[k];
-          auto e = effectOf(i);
-          if (i.d.mnemonic == M(CALL)) {
-            live = callTo(callee(i), live, false);
-            if (auto pad = f.pads.find(i.addr); pad != f.pads.end() && pad->second) {
-              Live e = at[pad->second];
-              merge(live, {e.strong & kCalleeSaved, e.weak & kCalleeSaved});
-            }
-            live.strong |= e.strong | gprBit(RSP);
-            continue;
-          }
-          if (auto r = u.restores.find(i.addr); r != u.restores.end() && (elide & gprBit(r->second)) && ((live.strong | live.weak) & gprBit(r->second))) spoiled |= gprBit(r->second);
-          if (auto s = u.saves.find(i.addr); s != u.saves.end() && (elide & gprBit(s->second))) { e.strong &= ~gprBit(s->second); e.weak &= ~gprBit(s->second); }
-          live.strong = (live.strong & ~e.def) | e.strong;
-          live.weak = (live.weak & ~e.def) | e.weak;
-        }
-        Live old = at[*l];
-        merge(live, old);
-        if (!(live == old)) { at[*l] = live; again = true; }
+        merge(live, at[b]);
+        if (!(live == at[b])) { at[b] = live; again = true; }
       }
     }
   };
@@ -472,11 +595,11 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
     pass(spoiled);
     if (!spoiled) break;
     elide &= ~spoiled;
-    at.clear();
+    at.assign(at.size(), {});
   }
   // Every save must have been dropped or kept as a whole; a save through rbp or
   // rsp arithmetic still needs the frame itself.
-  Live e = at[f.entry];
+  Live e = at[flow.entry];
   if ((e.strong & ~u.inStrong) || (e.weak & ~u.inWeak)) {
     u.inStrong |= e.strong;
     u.inWeak |= e.weak;
@@ -494,6 +617,8 @@ Contracts Analysis::run() {
     auto& u = units[a];
     u.f = &f;
     u.c.proven = !unsupported.count(a) && f.error.empty() && !opt.specials.replaced.count(a);
+    u.index = uint32_t(byIndex.size());
+    byIndex.push_back(&u);
   }
   for (auto& [a, f] : fns) link(a);
   findAddressTaken();
@@ -517,7 +642,9 @@ Contracts Analysis::run() {
       size_t n = inlined[a].size();
       inlined[a].insert(toInline.begin(), toInline.end());
       if (inlined[a].size() > n) {
+        held -= u.f->size();
         *u.f = buildCfg(img, a, inlined[a]);
+        held += u.f->size();
         link(a);
         if (u.f->error.empty()) { work.insert(a); continue; }
       }
@@ -539,10 +666,25 @@ Contracts Analysis::run() {
     u.preserved |= now;
     for (uint64_t c : u.callers) work.insert(c);
   }
-  for (auto& [a, u] : units) {
-    RegSet now;
-    if (u.c.proven && !forward(u, true, now)) throw std::logic_error("contract analysis is not stable");
-  }
+  // Now nothing changes any more, and every function can be looked at by itself.
+  for (Unit* u : recent) { u->f->pack(); u->recent.reset(); }
+  recent.clear();
+  shared = true;
+  std::atomic<size_t> next{0};
+  std::atomic<bool> stable{true};
+  std::vector<std::thread> pool;
+  for (unsigned i = 0; i < std::max(1u, opt.jobs); i++)
+    pool.emplace_back([&] {
+      for (size_t n; (n = next++) < byIndex.size();) {
+        Unit& u = *byIndex[n];
+        Unpacked open(*u.f, img);
+        RegSet now;
+        if (u.c.proven && !forward(u, true, now)) stable = false;
+        summarise(u);
+      }
+    });
+  for (auto& t : pool) t.join();
+  if (!stable) throw std::logic_error("contract analysis is not stable");
 
   // Split-off parts look like broken functions of their own. Once they belong to
   // the functions that jump to them, nobody else needs them.
@@ -584,34 +726,18 @@ Contracts Analysis::run() {
   }
   Contracts out;
   out.specials = opt.specials;
-  for (auto& [a, u] : units) {
-    auto& ins = u.f->insns;
-    const Insn* first = ins.empty() ? nullptr : &ins.begin()->second;
-    if (first && first->d.mnemonic == M(ENDBR64) && ins.size() == 2) first = &std::next(ins.begin())->second;
-    if (first && first->d.mnemonic == M(JMP)) u.c.importSlot = first->slot();
-    if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
-  }
+  for (auto& [a, u] : units) if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
   // A return address is only written for functions that look at it, directly or
   // through a tail jump.
   for (bool again = true; again;) {
     again = false;
     for (auto& [a, u] : units) {
       if (!u.c.proven || u.c.usesReturnAddress) continue;
-      for (auto& [at, i] : u.f->insns) {
-        auto cat = i.d.meta.category;
-        if (cat != ZYDIS_CATEGORY_UNCOND_BR && cat != ZYDIS_CATEGORY_COND_BR) continue;
-        auto t = i.target();
-        if (t && u.f->insns.count(*t)) continue;
-        uint64_t slot = t ? 0 : i.slot();
-        if (auto own = opt.ownSlots.find(slot); slot && own != opt.ownSlots.end()) t = own->second;
-        const Unit* g = t ? known(*t) : nullptr;
-        if (auto import = opt.usesReturnAddress.find(slot); slot && import != opt.usesReturnAddress.end()) {
-          if (!import->second) continue;
-        } else if (g ? !g->c.usesReturnAddress : !out.returnAddressMatters || (u.f->switches.count(at) && !u.f->openJumps.count(at))) continue;
-        u.c.usesReturnAddress = again = true;
-        if (u.c.addressTaken) out.returnAddressMatters = true;
-        break;
-      }
+      bool uses = u.flow.tailsToReader || (u.flow.tailsToUnknown && out.returnAddressMatters);
+      for (uint32_t t : u.flow.tails) uses |= byIndex[t]->c.usesReturnAddress;
+      if (!uses) continue;
+      u.c.usesReturnAddress = again = true;
+      if (u.c.addressTaken) out.returnAddressMatters = true;
     }
   }
   for (auto& [a, u] : units) {

@@ -27,6 +27,6 @@ struct Specials {
   }
 };
 
-Specials findSpecials(const ElfImage&, const std::map<uint64_t, Function>&);
+Specials findSpecials(const ElfImage&, std::map<uint64_t, Function>&);
 
 }  // namespace monarch

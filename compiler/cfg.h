@@ -72,7 +72,7 @@ struct Insn {
 
 struct Function {
   uint64_t entry = 0;
-  std::map<uint64_t, Insn> insns;
+  std::map<uint64_t, Insn> insns;                       // empty while the function is packed
   std::set<uint64_t> leaders;                           // first instruction of each basic block
   std::map<uint64_t, std::vector<uint64_t>> switches;   // indirect jump -> known targets
   std::set<uint64_t> openJumps;                         // switches whose list is a guess: the jump may also leave the function
@@ -83,6 +83,30 @@ struct Function {
   std::set<uint64_t> threadStarts;                      // where threads created here begin
   std::string error;                                    // set when the code cannot be followed
   uint64_t errorAt = 0;
+
+  // All instructions of a large game take four gigabytes, more than a phone can
+  // spare. pack() keeps only where they lie, and unpack() decodes them again.
+  void pack();
+  void unpack(const ElfImage&);
+  size_t size() const { return insns.empty() ? packedSize : insns.size(); }
+
+ private:
+  std::vector<Range> runs;    // instructions that follow one another
+  std::vector<Insn> special;  // those that decoding alone does not give back
+  size_t packedSize = 0;
+};
+
+// Unpacks a function for as long as this object lives.
+class Unpacked {
+ public:
+  Unpacked(Function& f, const ElfImage& img) : f(f), pack(f.insns.empty()) { f.unpack(img); }
+  ~Unpacked() { if (pack) f.pack(); }
+  Unpacked(const Unpacked&) = delete;
+  Unpacked& operator=(const Unpacked&) = delete;
+
+ private:
+  Function& f;
+  bool pack;
 };
 
 // Follows control flow from `entry`, including compiler-split cold parts.

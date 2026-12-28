@@ -4,6 +4,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <utility>
 
 namespace monarch {
@@ -434,6 +435,30 @@ std::vector<uint64_t> unreachedCode(const ElfImage& img, const Function& f, uint
 }
 
 }  // namespace
+
+void Function::pack() {
+  if (runs.empty() && special.empty()) {
+    packedSize = insns.size();
+    for (auto& [a, i] : insns) {
+      if (!i.d.length || i.startsThread) special.push_back(i);
+      if (!i.d.length) continue;  // a jump that stands for running on into the next function
+      if (runs.empty() || runs.back().end != a) runs.push_back({a, a});
+      runs.back().end = i.next();
+    }
+  }
+  insns.clear();
+}
+
+void Function::unpack(const ElfImage& img) {
+  if (!insns.empty()) return;
+  Insn i;
+  for (auto& r : runs)
+    for (uint64_t a = r.start; a < r.end; a = i.next()) {
+      if (!decode(img, a, r.end, i)) throw std::logic_error("packed code does not decode");
+      insns.emplace_hint(insns.end(), a, i);
+    }
+  for (auto& s : special) insns[s.addr] = s;
+}
 
 Function buildCfg(const ElfImage& img, uint64_t entry, const std::set<uint64_t>& inlined) {
   Function f;

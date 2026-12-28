@@ -13,6 +13,8 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 
+#include <malloc.h>
+
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -232,6 +234,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
       found(t);
       byAddress.insert(t);
     }
+    f.pack();
   }
   // Assembly keeps constants between its functions: those do not decode.
   for (uint64_t a : byAddress) if (auto f = all.find(a); f != all.end() && f->second.errorAt) all.erase(f);
@@ -269,6 +272,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
     Module m("probe", c);
     for (size_t i = n * kChunk; i < std::min(order.size(), (n + 1) * kChunk); i++) {
       LiftStats ignored;
+      Unpacked code(all.at(order[i]), img);
       try {
         liftFunction(m, img, all.at(order[i]), none, o.lift, ignored);
       } catch (LiftError& e) {
@@ -283,6 +287,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
 
   // Pass 2: whole-program analysis of how functions use registers.
   ContractOptions co;
+  co.jobs = jobs;
   co.observeAll = o.lift.keepFlags;
   co.specials = findSpecials(img, all);
   auto offers = readOffers(o.needs);
@@ -320,6 +325,11 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   if (rep.proven) { rep.averageIn /= rep.proven; rep.averageOut /= rep.proven; }
   rep.entries = entries.size();
 
+  // The analysis leaves many small holes. The code generator needs the room.
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+
   // Pass 3: generate code.
   size_t chunks = (emitted.size() + kChunk - 1) / kChunk;
   parallel(chunks + 1, [&](size_t n) {
@@ -338,6 +348,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
         LiftStats one;
         LiftOptions lo = o.lift;
         lo.holes = true;  // also for split-off parts that the analysis merged into this function
+        Unpacked code(all.at(a), img);
         try {
           liftFunction(m, img, all.at(a), contracts, lo, one);
         } catch (LiftError&) {
