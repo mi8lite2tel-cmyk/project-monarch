@@ -65,9 +65,41 @@ struct DispatchCache {
   struct { uint64_t target; GuestFunction fn; } line[kLines];
 };
 
+__attribute__((noinline)) void dispatchSlowly(GuestState* s, uint64_t target) {
+  GuestFunction fn = nullptr;
+  {
+    std::shared_lock lock(g_lock);
+    if (const Loaded* l = lookup(target)) {
+      fn = l->find(target - l->module->base);
+      if (!fn) fail("jump to unknown code", target);
+    }
+  }
+  if (fn) {
+    if (!s->dispatch_cache) s->dispatch_cache = reinterpret_cast<uint64_t>(calloc(1, sizeof(DispatchCache)));
+    if (auto* cache = reinterpret_cast<DispatchCache*>(s->dispatch_cache)) {
+      // A signal handler may use the cache in the middle of this.
+      auto& line = cache->line[target / 16 % DispatchCache::kLines];
+      line.target = 0;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      line.fn = fn;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      line.target = target;
+    }
+    return fn(s);
+  }
+  uint64_t slot = target - reinterpret_cast<uint64_t>(g_imports.data());
+  if (slot >= g_imports.size() * sizeof(ImportSlot) || slot % sizeof(ImportSlot)) fail("jump outside the program", target);
+  auto& im = g_imports[slot / sizeof(ImportSlot)];
+  if (!im.fn) { fprintf(stderr, "monarch: import %s has no native version\n", im.name); abort(); }
+  im.fn(s);
+  // A native function returns like x86 `ret`: it takes the return address off the guest stack.
+  memcpy(&s->rip, reinterpret_cast<void*>(s->gpr[G_RSP]), 8);
+  s->gpr[G_RSP] += 8;
+}
+
 // LDAPR and STLR fault on addresses that x86 accepts (docs 6.4).
 constexpr size_t kSites = 8192;
-std::atomic<uint64_t> g_sites[kSites];       // distinct ARM instructions that were repaired
+struct { std::atomic<uint64_t> pc, count; std::atomic<uint32_t> op; } g_sites[kSites];  // ARM instructions that were repaired
 
 void onFault(int sig, siginfo_t* info, void* context) {
   if (repairMisaligned(sig, context)) return;
@@ -164,7 +196,11 @@ bool repairMisaligned(int, void* context) {
   g_unaligned.fetch_add(1, std::memory_order_relaxed);
   for (size_t i = (m.pc >> 2) * 2654435761u % kSites, n = 0; n < kSites; i = (i + 1) % kSites, n++) {
     uint64_t seen = 0;
-    if (g_sites[i].compare_exchange_strong(seen, m.pc, std::memory_order_relaxed) || seen == m.pc) break;
+    if (g_sites[i].pc.compare_exchange_strong(seen, m.pc, std::memory_order_relaxed) || seen == m.pc) {
+      g_sites[i].op.store(op, std::memory_order_relaxed);
+      g_sites[i].count.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
   }
   m.pc += 4;
   return true;
@@ -237,12 +273,13 @@ void monarch_init(MonarchModule* m, const MonarchNative* natives, size_t count) 
   }
 }
 
-// Written as link-time addresses, the form addr2line expects.
+// One line per ARM instruction: link-time address (first, for addr2line), load or store and
+// number of bytes, number of repairs, file.
 void monarch_write_misaligned(const char* path) {
   FILE* f = fopen(path, "w");
   if (!f) return;
   for (auto& s : g_sites) {
-    uint64_t pc = s.load(std::memory_order_relaxed);
+    uint64_t pc = s.pc.load(std::memory_order_relaxed);
     if (!pc) continue;
     Dl_info info{};
     uint64_t bias = 0;
@@ -252,36 +289,20 @@ void monarch_write_misaligned(const char* path) {
       bias = reinterpret_cast<uint64_t>(eh);
       for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { bias -= ph[i].p_vaddr; break; }
     }
-    fprintf(f, "%llx\n", (unsigned long long)(pc - bias));
+    uint32_t op = s.op.load(std::memory_order_relaxed);
+    fprintf(f, "%llx %c%u %llu %s\n", (unsigned long long)(pc - bias), (op & 0x3ffffc00) == 0x089ffc00 ? 's' : 'l', 1u << (op >> 30), (unsigned long long)s.count.load(std::memory_order_relaxed), info.dli_fname ? info.dli_fname : "?");
   }
   fclose(f);
 }
 
+// The common case is a few instructions and a jump, without a stack frame.
 void monarch_dispatch(GuestState* s, uint64_t target) {
   auto* cache = reinterpret_cast<DispatchCache*>(s->dispatch_cache);
-  size_t n = target / 16 % DispatchCache::kLines;
-  if (cache && cache->line[n].target == target) return cache->line[n].fn(s);
-  GuestFunction fn = nullptr;
-  {
-    std::shared_lock lock(g_lock);
-    if (const Loaded* l = lookup(target)) {
-      fn = l->find(target - l->module->base);
-      if (!fn) fail("jump to unknown code", target);
-    }
+  if (__builtin_expect(cache != nullptr, 1)) {
+    auto& line = cache->line[target / 16 % DispatchCache::kLines];
+    if (__builtin_expect(line.target == target, 1)) return line.fn(s);
   }
-  if (fn) {
-    if (!cache) s->dispatch_cache = reinterpret_cast<uint64_t>(cache = static_cast<DispatchCache*>(calloc(1, sizeof(DispatchCache))));
-    if (cache) cache->line[n] = {target, fn};
-    return fn(s);
-  }
-  uint64_t slot = target - reinterpret_cast<uint64_t>(g_imports.data());
-  if (slot >= g_imports.size() * sizeof(ImportSlot) || slot % sizeof(ImportSlot)) fail("jump outside the program", target);
-  auto& im = g_imports[slot / sizeof(ImportSlot)];
-  if (!im.fn) { fprintf(stderr, "monarch: import %s has no native version\n", im.name); abort(); }
-  im.fn(s);
-  // A native function returns like x86 `ret`: it takes the return address off the guest stack.
-  memcpy(&s->rip, reinterpret_cast<void*>(s->gpr[G_RSP]), 8);
-  s->gpr[G_RSP] += 8;
+  dispatchSlowly(s, target);
 }
 
 void monarch_fallback(GuestState*, uint64_t target) { fail("code that monarchc could not translate", target); }

@@ -481,7 +481,9 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::fork: case x86::vfork: return startProcess(s, {SIGCHLD, 0, 0, 0, 0, 0, 0, 0}, 0);
     case x86::execve: return hostCall(SYS_execve, realPath(a), b, c);
     case x86::exit: endThread(a);
-    case x86::exit_group: for (;;) hostCall(SYS_exit_group, a);
+    case x86::exit_group:
+      if (const char* file = getenv("MONARCH_PROFILE")) monarch_write_misaligned(file);
+      for (;;) hostCall(SYS_exit_group, a);
     case x86::rseq: return -ENOSYS;  // glibc then does without it
   }
   if (nr >= 424 && nr != x86::clone3) return hostCall(long(nr), a, b, c, d, e, f);  // newer calls have one number everywhere

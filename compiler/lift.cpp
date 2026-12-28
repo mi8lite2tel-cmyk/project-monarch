@@ -113,7 +113,7 @@ class Lifter {
   Value* address(const Operand& o, bool withSegment = true);
   MemClass classOf(const Operand& o);
   Value* load(Value* addr, Type* t, MemClass cl);
-  bool misaligned() const { return opt.misaligned.count(in->addr - img.base()); }
+  bool misaligned(char kind, int bytes);
   void store(Value* addr, Value* v, MemClass cl);
   MemClass pushClass() { return f.frameEscapes ? MemClass::Heap : MemClass::Stack; }
   void push(Value* v, MemClass cl);
@@ -156,6 +156,7 @@ class Lifter {
   void callUnknown(Value* target, std::optional<uint64_t> address, Value* back);
   void leave();
   void emitEntry(llvm::Function* bodyFn);
+  DISubprogram* describe(llvm::Function*);
   void call(const Insn& i);
   void leaveTo(uint64_t target);
   void leaveIndirect(Value* target);
@@ -308,11 +309,17 @@ MemClass Lifter::classOf(const Operand& o) {
 // x86 ordering, see docs/architecture.md 6.2. Scalars become LDAPR/STLR,
 // vectors a plain access with the weakest sufficient barrier. So do scalars the
 // profile has seen with misaligned addresses: LDAPR and STLR would fault there.
+bool Lifter::misaligned(char kind, int bytes) {
+  bool yes = opt.misaligned.count(in->addr - img.base()) || opt.misalignedKinds.count({f.entry, kind + std::to_string(bytes)});
+  st.misaligned += yes;
+  return yes;
+}
+
 Value* Lifter::load(Value* addr, Type* t, MemClass cl) {
   int bits = t->getPrimitiveSizeInBits();
   Value* p = b.CreateIntToPtr(addr, b.getPtrTy());
   if (!opt.tso || cl != MemClass::Heap) return b.CreateAlignedLoad(t, p, Align(1));
-  if (bits <= 64 && !misaligned()) {
+  if (bits <= 64 && !misaligned('l', bits / 8)) {
     auto* l = b.CreateAlignedLoad(iN(bits), p, Align(bits / 8));
     l->setAtomic(AtomicOrdering::Acquire);
     return b.CreateBitCast(l, t);
@@ -326,7 +333,7 @@ void Lifter::store(Value* addr, Value* v, MemClass cl) {
   int bits = v->getType()->getPrimitiveSizeInBits();
   Value* p = b.CreateIntToPtr(addr, b.getPtrTy());
   if (!opt.tso || cl != MemClass::Heap) { b.CreateAlignedStore(v, p, Align(1)); return; }
-  if (bits <= 64 && !misaligned()) {
+  if (bits <= 64 && !misaligned('s', bits / 8)) {
     b.CreateAlignedStore(b.CreateBitCast(v, iN(bits)), p, Align(bits / 8))->setAtomic(AtomicOrdering::Release);
     return;
   }
@@ -721,7 +728,7 @@ void Lifter::emitEntry(llvm::Function* bodyFn) {
   e->setVisibility(GlobalValue::HiddenVisibility);
   e->setUWTableKind(UWTableKind::Sync);
   b.SetInsertPoint(BasicBlock::Create(c, "", e));
-  b.SetCurrentDebugLocation(DebugLoc());
+  describe(e);  // the body is often inlined here and would lose its line numbers
   Value* s = e->getArg(0);
   auto at = [&](size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, off); };
   auto g = [&](int r) { return at(offsetof(GuestState, gpr) + 8 * r); };
@@ -1671,11 +1678,26 @@ void Lifter::instruction(const Insn& i) {
     for (int n = 0; n < i.d.operand_count_visible; n++)
       if (i.op[n].type == ZYDIS_OPERAND_TYPE_MEMORY) {
         auto cl = classOf(i.op[n]);
-        if (cl == MemClass::Heap && misaligned()) st.misaligned++;
         (cl == MemClass::Heap ? st.heap : cl == MemClass::Stack ? st.stack : st.constant)++;
       }
   if (strings() || sseMove() || sseFloat() || sseInteger() || integer() || shifts() || sse4() || x87()) return;
   unsupported();
+}
+
+// The "line number" of every ARM instruction is the image offset of the x86
+// instruction it came from. Profiles, crash reports and debuggers rely on it.
+DISubprogram* Lifter::describe(llvm::Function* function) {
+  DICompileUnit* cu = m.debug_compile_units().empty() ? nullptr : *m.debug_compile_units_begin();
+  DIBuilder di(m, true, cu);
+  if (!cu) {
+    m.addModuleFlag(Module::Warning, "Debug Info Version", DEBUG_METADATA_VERSION);
+    cu = di.createCompileUnit(dwarf::DW_LANG_C, di.createFile("x86", "."), "monarchc", true, "", 0, "", DICompileUnit::LineTablesOnly);
+  }
+  auto* sp = di.createFunction(cu->getFile(), function->getName(), "", cu->getFile(), unsigned(f.entry - img.base()), di.createSubroutineType({}), 0, DINode::FlagZero, DISubprogram::SPFlagDefinition);
+  function->setSubprogram(sp);
+  b.SetCurrentDebugLocation(DILocation::get(c, unsigned(f.entry - img.base()), 0, sp));
+  di.finalizeSubprogram(sp);
+  return sp;
 }
 
 llvm::Function* Lifter::run() {
@@ -1691,18 +1713,7 @@ llvm::Function* Lifter::run() {
   collectRegisters();
   if (!all.functions.empty()) for (int r = 0; r < 16; r++) usesGpr[r] = usesXmm[r] = true;
 
-  // The "line number" of every ARM instruction is the image offset of the x86
-  // instruction it came from. Profiles, crash reports and debuggers rely on it.
-  DICompileUnit* cu = m.debug_compile_units().empty() ? nullptr : *m.debug_compile_units_begin();
-  DIBuilder di(m, true, cu);
-  if (!cu) {
-    m.addModuleFlag(Module::Warning, "Debug Info Version", DEBUG_METADATA_VERSION);
-    cu = di.createCompileUnit(dwarf::DW_LANG_C, di.createFile("x86", "."), "monarchc", true, "", 0, "", DICompileUnit::LineTablesOnly);
-  }
-  scope = di.createFunction(cu->getFile(), fn->getName(), "", cu->getFile(), unsigned(f.entry - img.base()), di.createSubroutineType({}), 0, DINode::FlagZero, DISubprogram::SPFlagDefinition);
-  fn->setSubprogram(scope);
-  b.SetCurrentDebugLocation(DILocation::get(c, unsigned(f.entry - img.base()), 0, scope));
-  di.finalizeSubprogram(scope);
+  scope = describe(fn);
 
   auto* entry = BasicBlock::Create(c, "entry", fn);
   b.SetInsertPoint(entry);

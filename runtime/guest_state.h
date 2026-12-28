@@ -116,7 +116,7 @@ void monarch_init(MonarchModule*, const MonarchNative* natives, size_t count);  
 uint64_t monarch_call(GuestState*, uint64_t target, int argc, const uint64_t* argv);
 // Number of misaligned ordered accesses that had to be repaired so far.
 uint64_t monarch_unaligned_count(void);
-// Writes the code addresses of those accesses for tools/misaligned-profile.sh.
+// Writes where those accesses were for tools/misaligned_profile.py.
 void monarch_write_misaligned(const char* path);
 #ifdef __cplusplus
 }

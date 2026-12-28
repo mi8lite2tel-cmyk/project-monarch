@@ -26,5 +26,5 @@ check relaxed --memory=relaxed
 check junk --memory=relaxed --junk
 check tso --memory=tso
 # Second build of the ordered version, using what the first run learned.
-"$here/../../tools/misaligned-profile.sh" arm-tso tso.addresses > misaligned.txt
+"$here/../../tools/misaligned_profile.py" arm-tso tso.addresses > misaligned.txt
 check profiled --memory=tso --misaligned misaligned.txt

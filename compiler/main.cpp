@@ -28,10 +28,15 @@ int main(int argc, char** argv) try {
     else if (a == "--jobs") o.jobs = std::stoul(value());
     else if (a == "--memory=tso") o.lift.tso = true;
     else if (a == "--memory=relaxed") o.lift.tso = false;
-    else if (a == "--misaligned") {  // written by tools/misaligned-profile.sh
+    else if (a == "--misaligned") {  // written by tools/misaligned_profile.py
       std::ifstream in(value());
       if (!in) throw std::runtime_error("cannot open the misaligned profile");
-      for (uint64_t off; in >> std::hex >> off;) o.lift.misaligned.insert(off);
+      // Either the image offset of an instruction, or an address and a kind of access: "1234 l4".
+      for (std::string line; std::getline(in, line);) {
+        size_t end;
+        uint64_t a = std::stoull(line, &end, 16);
+        if (end == line.size()) o.lift.misaligned.insert(a); else o.lift.misalignedKinds.insert({a, line.substr(end + 1)});
+      }
     }
     else if (a == "--print-hash") printHash = true;
     else if (a == "--program") o.program = true;
