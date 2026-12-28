@@ -66,6 +66,15 @@ enum : uint32_t { kVulkanBridge = 1, kSoundBridge, kBridgeCount };
 extern Bridge g_bridges[kBridgeCount];  // null: not part of this build
 // Makes the program's connections to an X server (bridge/x11). Null: they go to the system's.
 extern int (*g_connectToDisplay)();
+// A device file that only the program sees (bridge/gamepad). Null: there is none.
+struct Device {
+  const char* path;
+  uint64_t number;                                   // what stat() says as st_rdev
+  int (*open)(int flags);                            // a descriptor or -errno
+  bool (*owns)(int fd);                              // whether the descriptor came from open()
+  int64_t (*control)(uint32_t request, void* argument);  // ioctl(): the result or -errno
+};
+extern const Device* g_gamepad;
 // Runs a function of the program on the current thread, on the stack below `stack`.
 uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t* argv);
 

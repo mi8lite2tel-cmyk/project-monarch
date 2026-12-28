@@ -41,12 +41,12 @@ void Touch::down(int finger, int x, int y, int64_t now) {
   if (fingers_.size() == 1) {
     is_ = Is::Undecided;
     start_ = {x, y};
-    pointer(start_);
+    place(start_);
   } else if (fingers_.size() == 2 && is_ == Is::Undecided) {
     is_ = Is::TwoUndecided;
     start_ = middle();
     startSpread_ = spread();
-    pointer(start_);
+    place(start_);
   } else {
     release(now);
     is_ = Is::Over;
@@ -66,7 +66,7 @@ void Touch::changed(int64_t now) {
   switch (is_) {
     case Is::Undecided:
       if (!moved) return;
-      press(1, now);  // where the finger came down
+      if (!looksAround_()) press(1, now);  // where the finger came down
       is_ = Is::Dragging;
       [[fallthrough]];
     case Is::Dragging: pointer(p); return;

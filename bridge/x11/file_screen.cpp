@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 
+#include "../gamepad/gamepad.h"
 #include "server.h"
 
 namespace monarch_x11 {
@@ -69,10 +70,12 @@ void readInput(FileScreen* screen, std::string path) {
   while (fscanf(f, "%15s %d %d", word, &a, &b) == 3) {
     std::string kind = word;
     if (kind == "motion") send({Input::Motion, a, b});
+    if (kind == "place") send({Input::Place, a, b});
     if (kind == "move") send({Input::Move, a, b});
     if (kind == "button") send({Input::Button, 0, 0, a, b != 0});
     if (kind == "key") send({Input::Key, 0, 0, a, b != 0});
     if (kind == "close") send({Input::Close});
+    if (kind == "pad") monarch_gamepad::send({{a, b}});
     if (kind == "background") screen->hide(a != 0);
   }
 }

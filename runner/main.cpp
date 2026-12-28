@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <exception>
 
+#include "../bridge/gamepad/gamepad.h"
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
 
@@ -17,6 +18,8 @@ int main(int argc, char** argv) try {
     monarch_x11::startInDirectory(screen);
     monarch_runtime::g_connectToDisplay = monarch_x11::connect;
     setenv("DISPLAY", ":0", 1);
+    monarch_gamepad::plugIn();
+    setenv("SDL_JOYSTICK_DEVICE", monarch_gamepad::kPath, 0);
   }
   monarch_runtime::setModuleDirectory(argv[1]);
   monarch_runtime::loadProgram(argv[2], argc - 2, argv + 2, environ);

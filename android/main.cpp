@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "../bridge/sound/ring.h"
+#include "../bridge/gamepad/gamepad.h"
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
 #include "touch.h"
@@ -123,7 +124,11 @@ class Hands {
 
   bool take(const AInputEvent* e) {
     if (!g_running) return false;
-    bool taken = AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY ? key(e) : (AInputEvent_getSource(e) & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE ? mouse(e) : fingers(e);
+    const int32_t source = AInputEvent_getSource(e);
+    auto from = [&](int32_t s) { return (source & s) == s; };
+    bool taken;
+    if (AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY) taken = padButton(e) || key(e);
+    else taken = from(AINPUT_SOURCE_JOYSTICK) ? padSticks(e) : from(AINPUT_SOURCE_MOUSE) ? mouse(e) : fingers(e);
     arm();
     return taken;
   }
@@ -151,6 +156,45 @@ class Hands {
     }
     if (code <= 0 || action == AKEY_EVENT_ACTION_MULTIPLE) return false;
     monarch_x11::send({Input::Key, 0, 0, code, action == AKEY_EVENT_ACTION_DOWN});
+    return true;
+  }
+
+  // Android has given the buttons of every gamepad the same names, so the game sees one kind.
+  bool padButton(const AInputEvent* e) {
+    const int32_t button = AKeyEvent_getKeyCode(e), action = AKeyEvent_getAction(e);
+    if (action == AKEY_EVENT_ACTION_MULTIPLE) return false;
+    const int down = action == AKEY_EVENT_ACTION_DOWN;
+    if ((AInputEvent_getSource(e) & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD) {
+      switch (button) {
+        case AKEYCODE_DPAD_LEFT: return monarch_gamepad::send({{ABS_HAT0X, -down}}), true;
+        case AKEYCODE_DPAD_RIGHT: return monarch_gamepad::send({{ABS_HAT0X, down}}), true;
+        case AKEYCODE_DPAD_UP: return monarch_gamepad::send({{ABS_HAT0Y, -down}}), true;
+        case AKEYCODE_DPAD_DOWN: return monarch_gamepad::send({{ABS_HAT0Y, down}}), true;
+      }
+    }
+    static constexpr struct { int32_t android; int code, value; } kButtons[] = {
+        {AKEYCODE_BUTTON_A, BTN_A, 1}, {AKEYCODE_BUTTON_B, BTN_B, 1}, {AKEYCODE_BUTTON_X, BTN_X, 1}, {AKEYCODE_BUTTON_Y, BTN_Y, 1},
+        {AKEYCODE_BUTTON_L1, BTN_TL, 1}, {AKEYCODE_BUTTON_R1, BTN_TR, 1}, {AKEYCODE_BUTTON_L2, ABS_Z, 255}, {AKEYCODE_BUTTON_R2, ABS_RZ, 255},
+        {AKEYCODE_BUTTON_THUMBL, BTN_THUMBL, 1}, {AKEYCODE_BUTTON_THUMBR, BTN_THUMBR, 1},
+        {AKEYCODE_BUTTON_SELECT, BTN_SELECT, 1}, {AKEYCODE_BUTTON_START, BTN_START, 1}, {AKEYCODE_BUTTON_MODE, BTN_MODE, 1}};
+    for (auto& b : kButtons) {
+      if (b.android != button) continue;
+      // The movement of a trigger comes as an axis too, and more exactly.
+      if (b.value == 1 || !triggers_) monarch_gamepad::send({{b.code, down * b.value}});
+      return true;
+    }
+    return false;
+  }
+
+  bool padSticks(const AInputEvent* e) {
+    auto axis = [&](int32_t a) { return AMotionEvent_getAxisValue(e, a, 0); };
+    auto stick = [&](int32_t a) { return int(axis(a) * 32767); };
+    auto trigger = [&](int32_t a, int32_t other) { return int(std::max(axis(a), axis(other)) * 255); };
+    const int left = trigger(AMOTION_EVENT_AXIS_LTRIGGER, AMOTION_EVENT_AXIS_BRAKE), right = trigger(AMOTION_EVENT_AXIS_RTRIGGER, AMOTION_EVENT_AXIS_GAS);
+    monarch_gamepad::send({{ABS_X, stick(AMOTION_EVENT_AXIS_X)}, {ABS_Y, stick(AMOTION_EVENT_AXIS_Y)}, {ABS_RX, stick(AMOTION_EVENT_AXIS_Z)}, {ABS_RY, stick(AMOTION_EVENT_AXIS_RZ)},
+                           {ABS_HAT0X, int(axis(AMOTION_EVENT_AXIS_HAT_X))}, {ABS_HAT0Y, int(axis(AMOTION_EVENT_AXIS_HAT_Y))}});
+    if (left || right) triggers_ = true;
+    if (triggers_) monarch_gamepad::send({{ABS_Z, left}, {ABS_RZ, right}});
     return true;
   }
 
@@ -191,9 +235,10 @@ class Hands {
     return true;
   }
 
-  Touch touch_{monarch_x11::send, 12};
+  Touch touch_{monarch_x11::send, 12, monarch_x11::looksAround};
   int timer_ = -1, width_ = 1, height_ = 1;
   int32_t buttons_ = 0;
+  bool triggers_ = false;  // the gamepad tells how far they are pressed
 };
 Hands g_hands;
 
@@ -260,7 +305,8 @@ void startGame(const Start& s) {
   mkdir(home.c_str(), 0700);
   fprintf(stderr, "monarch: files are ready after %lld ms\n", static_cast<long long>(now() - began));
 
-  std::vector<std::string> lines, arguments, environment{"HOME=" + home, "TMPDIR=" + home, "LANG=C", "DISPLAY=:0", "PATH=/usr/bin:/bin"};
+  std::vector<std::string> lines, arguments, environment{"HOME=" + home, "TMPDIR=" + home, "LANG=C", "DISPLAY=:0", "PATH=/usr/bin:/bin",
+                                                             std::string("SDL_JOYSTICK_DEVICE=") + monarch_gamepad::kPath};
   std::istringstream text(readAsset(s.assets, "game/start"));
   for (std::string line; std::getline(text, line);) lines.push_back(line);
   int width, height, wanted = 720;
@@ -285,6 +331,7 @@ void startGame(const Start& s) {
 
   monarch_x11::start(g_surface, width, height);
   monarch_runtime::g_connectToDisplay = monarch_x11::connect;
+  monarch_gamepad::plugIn();
   g_running = true;
   setenv("MONARCH_ROOT", (game + "/root").c_str(), 1);
   if (chdir(home.c_str())) throw std::runtime_error("cannot enter " + home);

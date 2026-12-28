@@ -78,7 +78,7 @@ static std::map<int, Watch> g_watches;
 ALooper* ALooper_forThread() { return reinterpret_cast<ALooper*>(&g_watches); }
 int ALooper_addFd(ALooper*, int fd, int, int, ALooper_callbackFunc call, void* data) { return g_watches[fd] = {call, data}, 1; }
 
-struct AInputEvent { int type, source, action, code, x, y; int64_t time; };
+struct AInputEvent { int type, source, action, code, x, y; int64_t time; std::map<int, float> axes = {}; };
 struct AInputQueue { std::deque<AInputEvent> events; ALooper_callbackFunc call; void* data; int finished; };
 static AInputQueue g_queue;
 void AInputQueue_attachLooper(AInputQueue* q, ALooper*, int, ALooper_callbackFunc call, void* data) { q->call = call; q->data = data; }
@@ -93,14 +93,17 @@ int32_t AInputEvent_getType(const AInputEvent* e) { return e->type; }
 int32_t AInputEvent_getSource(const AInputEvent* e) { return e->source; }
 int32_t AKeyEvent_getAction(const AInputEvent* e) { return e->action; }
 int32_t AKeyEvent_getScanCode(const AInputEvent* e) { return e->code; }
-int32_t AKeyEvent_getKeyCode(const AInputEvent*) { return 0; }
+int32_t AKeyEvent_getKeyCode(const AInputEvent* e) { return e->source == AINPUT_SOURCE_GAMEPAD ? e->code : 0; }
 int32_t AMotionEvent_getAction(const AInputEvent* e) { return e->action; }
 int32_t AMotionEvent_getButtonState(const AInputEvent*) { return 0; }
 size_t AMotionEvent_getPointerCount(const AInputEvent*) { return 1; }
 int32_t AMotionEvent_getPointerId(const AInputEvent*, size_t) { return 0; }
 float AMotionEvent_getX(const AInputEvent* e, size_t) { return float(e->x); }
 float AMotionEvent_getY(const AInputEvent* e, size_t) { return float(e->y); }
-float AMotionEvent_getAxisValue(const AInputEvent*, int32_t, size_t) { return 0; }
+float AMotionEvent_getAxisValue(const AInputEvent* e, int32_t axis, size_t) {
+  auto a = e->axes.find(axis);
+  return a == e->axes.end() ? 0 : a->second;
+}
 int64_t AMotionEvent_getEventTime(const AInputEvent* e) { return e->time; }
 
 void ANativeActivity_setWindowFlags(ANativeActivity*, uint32_t, uint32_t) {}
@@ -138,8 +141,11 @@ static JNINativeInterface javaFunctions() {
 }
 
 // "motion x y", "button 1 down", "key code down" in pixels of the picture become fingers and keys of the phone.
+// "padkey code down" and "padaxis axis thousandths" are for a gamepad, with the numbers of Android.
 static void act(const char* line) {
   static int x, y;
+  static bool touched;
+  static std::map<int, float> axes;
   char kind[16];
   int a, b;
   if (sscanf(line, "%15s %d %d", kind, &a, &b) != 3) return;
@@ -147,8 +153,11 @@ static void act(const char* line) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   const int64_t now = int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
   if (!strcmp(kind, "motion")) x = a * g_window.width / g_window.bufferWidth, y = b * g_window.height / g_window.bufferHeight;
-  if (!strcmp(kind, "button")) g_queue.events.push_back({AINPUT_EVENT_TYPE_MOTION, AINPUT_SOURCE_TOUCHSCREEN, b ? AMOTION_EVENT_ACTION_DOWN : AMOTION_EVENT_ACTION_UP, 0, x, y, now});
+  if (!strcmp(kind, "motion") && touched) g_queue.events.push_back({AINPUT_EVENT_TYPE_MOTION, AINPUT_SOURCE_TOUCHSCREEN, AMOTION_EVENT_ACTION_MOVE, 0, x, y, now});
+  if (!strcmp(kind, "button")) touched = b, g_queue.events.push_back({AINPUT_EVENT_TYPE_MOTION, AINPUT_SOURCE_TOUCHSCREEN, b ? AMOTION_EVENT_ACTION_DOWN : AMOTION_EVENT_ACTION_UP, 0, x, y, now});
   if (!strcmp(kind, "key")) g_queue.events.push_back({AINPUT_EVENT_TYPE_KEY, AINPUT_SOURCE_KEYBOARD, b ? AKEY_EVENT_ACTION_DOWN : AKEY_EVENT_ACTION_UP, a, 0, 0, now});
+  if (!strcmp(kind, "padkey")) g_queue.events.push_back({AINPUT_EVENT_TYPE_KEY, AINPUT_SOURCE_GAMEPAD, b ? AKEY_EVENT_ACTION_DOWN : AKEY_EVENT_ACTION_UP, a, 0, 0, now});
+  if (!strcmp(kind, "padaxis")) axes[a] = float(b) / 1000, g_queue.events.push_back({AINPUT_EVENT_TYPE_MOTION, AINPUT_SOURCE_JOYSTICK, AMOTION_EVENT_ACTION_MOVE, 0, 0, 0, now, axes});
 }
 
 int main(int argc, char** argv) {

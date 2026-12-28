@@ -39,6 +39,15 @@ if(QEMU_AARCH64 AND AARCH64_CXX)
   if(EXISTS /usr/include/alsa/asoundlib.h)  # package libasound2-dev
     add_test(NAME sound COMMAND ${CMAKE_SOURCE_DIR}/tests/sound/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/sound)
   endif()
+  find_program(SDL2_CONFIG sdl2-config)  # package libsdl2-dev
+  if(SDL2_CONFIG)
+    add_test(NAME input COMMAND ${CMAKE_SOURCE_DIR}/tests/input/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/input)
+    set_tests_properties(input PROPERTIES ENVIRONMENT "SDL2_CONFIG=${SDL2_CONFIG}")
+    if(DEFINED ENV{ANDROID_NDK})
+      add_test(NAME input-app COMMAND ${CMAKE_SOURCE_DIR}/tests/input/app.sh ${CMAKE_BINARY_DIR}/input)
+      set_tests_properties(input-app PROPERTIES DEPENDS input)
+    endif()
+  endif()
   find_program(GLSLANG glslangValidator)
   if(GLSLANG AND EXISTS /usr/share/vulkan/registry/vk.xml AND EXISTS $ENV{QEMU_LD_PREFIX}/usr/share/vulkan/icd.d)  # an ARM64 system with a Vulkan driver
     add_test(NAME vulkan COMMAND ${CMAKE_SOURCE_DIR}/tests/vulkan/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/vulkan)

@@ -11,7 +11,7 @@ static int g_failed = 0;
 
 static void send(const Input& i) {
   if (!g_sent.empty()) g_sent += ' ';
-  if (i.kind == Input::Motion) g_sent += std::to_string(i.x) + "," + std::to_string(i.y);
+  if (i.kind == Input::Motion || i.kind == Input::Place) g_sent += std::to_string(i.x) + "," + std::to_string(i.y);
   else g_sent += (i.down ? "+" : "-") + std::to_string(i.code);
 }
 
@@ -26,7 +26,8 @@ static void until(Touch& t, int64_t now) {
 }
 
 int main() {
-  Touch t(send, 10);
+  bool looks = false;
+  Touch t(send, 10, [&] { return looks; });
 
   t.down(0, 100, 50, 0); t.up(0, 30);
   expect("tap: pressed at once", "100,50 +1");
@@ -58,6 +59,14 @@ int main() {
   g_sent.clear();
   t.down(0, 7, 7, 9000); t.up(0, 9100); until(t, 9300);
   expect("tap after a cancelled one", "7,7 +1 -1");
+
+  looks = true;
+  t.down(0, 10, 10, 10000); t.move(0, 40, 10, 10020); t.move(0, 60, 20, 10030); t.up(0, 10200);
+  expect("turning the camera", "10,10 40,10 60,20");
+  t.down(0, 10, 10, 11000); until(t, 11200); t.move(0, 40, 10, 11210); t.up(0, 11300);
+  expect("turning the camera with the button held", "10,10 +1 40,10 -1");
+  t.down(0, 10, 10, 12000); t.up(0, 12050); until(t, 12200);
+  expect("tap while the camera follows the mouse", "10,10 +1 -1");
 
   if (!g_failed) puts("touch: all gestures send what they should");
   return g_failed;

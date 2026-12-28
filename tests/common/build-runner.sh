@@ -4,7 +4,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}
-set -- "$1" "$root"/runner/main.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/*.cpp "$root"/bridge/sound/host.cpp
+set -- "$1" "$root"/runner/main.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/*.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
 if [ -e "$xml" ]; then
   parts=$(mktemp -d); trap 'rm -r "$parts"' EXIT
   "$root/bridge/vulkan/generate.py" "$xml" "$parts"

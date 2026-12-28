@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,7 @@ enum Error : uint8_t { BadValue = 2, BadWindow = 3, BadAtom = 5, BadMatch = 8, B
 enum Atom : uint32_t { None = 0, ATOM = 4, CARDINAL = 6, WINDOW = 33 };
 constexpr uint8_t kBigRequests = 133;
 constexpr int kMinKey = 8, kMaxKey = 255;
+constexpr int kNever = 30;  // a finger moves up to 24 times during a picture of a slow game
 
 // ---- keyboard: a US layout, keysyms without and with Shift for every Linux key
 
@@ -169,6 +171,7 @@ class Server {
     Rect v = view();
     width = v.width; height = v.height;
   }
+  bool turnsCamera() const { return looking; }
   bool size(uint32_t id, int& width, int& height) {
     std::lock_guard lock(busy);
     Window* w = find(id);
@@ -206,6 +209,9 @@ class Server {
   Window *root, *under = nullptr, *focus = nullptr, *shown = nullptr;  // shown: the main window
   struct { Window* window = nullptr; Client* client = nullptr; uint32_t mask = 0; bool ownerEvents = false, implicit = false; } grab;
   int pointerX = 0, pointerY = 0;
+  int inputX = 0, inputY = 0;  // where the last Motion or Place was
+  int unanswered = kNever;     // movements since the program put the pointer back while it held it
+  std::atomic<bool> looking = false;
   uint16_t state = 0;  // modifiers and buttons that are held
   uint8_t held[32] = {};
   std::vector<uint32_t> frame;
@@ -523,9 +529,18 @@ class Server {
     cross();
     point(MotionMask | (state & 0x1f00 ? ButtonMotionMask | (state & 0x1f00) : 0), MotionNotify, 0, state);
   }
+  bool looksAround() { return looking = grab.client && !grab.implicit && unanswered < kNever; }
   void take(const Input& i) {
     switch (i.kind) {
-      case Input::Motion: { Rect v = view(); move(v.x + i.x, v.y + i.y); break; }
+      case Input::Motion: case Input::Place: {
+        const int byX = i.x - inputX, byY = i.y - inputY;
+        inputX = i.x; inputY = i.y;
+        Rect v = view();
+        if (!looksAround()) move(v.x + i.x, v.y + i.y);
+        else if (i.kind == Input::Motion) move(pointerX + byX, pointerY + byY);
+        if (unanswered < kNever) unanswered++;
+        break;
+      }
       case Input::Move: move(pointerX + i.x, pointerY + i.y); break;
       case Input::Button: {
         if (i.code < 1 || i.code > 9) break;
@@ -796,9 +811,10 @@ class Server {
         return;
       }
       case 26:  // GrabPointer
+        if (grab.client != &c || grab.implicit) unanswered = kNever;
         grab.window = w; grab.client = &c; grab.mask = r.u16(); grab.ownerEvents = data; grab.implicit = false;
         return reply(c, 0, {});
-      case 27: if (grab.client == &c) { grab = {}; cross(); } return;
+      case 27: if (grab.client == &c) { grab = {}; looksAround(); cross(); } return;
       case 31: return reply(c, 0, {});  // GrabKeyboard: the focus has it anyway
       case 38: {  // QueryPointer
         int x = 0, y = 0;
@@ -821,6 +837,8 @@ class Server {
         int x = r.s16(), y = r.s16();
         if (to) toRoot(to, x, y);
         else { x += pointerX; y += pointerY; }
+        if (grab.client == &c && !grab.implicit) unanswered = 0;
+        looksAround();
         return move(x, y);
       }
       case 42: { uint32_t id = r.u32(); return setFocus(find(id)); }
@@ -979,6 +997,7 @@ int connect() {
 void send(const Input& input) { if (g_server) g_server->enqueue(&input, -1); }
 Screen& screen() { return g_server->screen; }
 void pictureSize(int& width, int& height) { g_server->pictureSize(width, height); }
+bool looksAround() { return g_server && g_server->turnsCamera(); }
 void refresh() { if (g_server) g_server->enqueue(nullptr, -1); }
 bool windowSize(uint32_t window, int& width, int& height) { return g_server && g_server->size(window, width, height); }
 

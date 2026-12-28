@@ -1,0 +1,55 @@
+gamepads: 1
+known as "X360 Controller", 045e:028e
+relative mode: on
+the mouse went 0 0
+the mouse went -1000 440
+the mouse went 80 -40
+a down
+a up
+b down
+b up
+x down
+x up
+y down
+y up
+leftshoulder down
+leftshoulder up
+rightshoulder down
+rightshoulder up
+back down
+back up
+start down
+start up
+leftstick down
+leftstick up
+rightstick down
+rightstick up
+guide down
+guide up
+leftx 0
+leftx -32768
+leftx 0
+lefty 0
+lefty 16384
+lefty 0
+rightx 0
+rightx 32767
+rightx 0
+righty 0
+righty -20000
+righty 0
+lefttrigger 0
+lefttrigger 32767
+lefttrigger 0
+righttrigger 0
+righttrigger 6553
+righttrigger 0
+dpleft down
+dpleft up
+dpright down
+dpright up
+dpup down
+dpdown down
+dpup up
+dpdown up
+end

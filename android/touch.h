@@ -1,6 +1,7 @@
 // Fingers as a mouse, for games that know nothing else:
 //   tap                     click
-//   one finger moves        drag with the left button
+//   one finger moves        drag with the left button; in a 3D game that turns the camera
+//                           with the mouse only the movement, and the button if the finger rested first
 //   two fingers tap         right click
 //   two fingers move        drag with the right button (many games scroll that way)
 //   two fingers spread      wheel
@@ -16,7 +17,8 @@ class Touch {
  public:
   using Send = std::function<void(const monarch_x11::Input&)>;
   // `slop`: how far a finger may slip and still count as resting, in pixels of the game.
-  Touch(Send send, int slop) : send_(std::move(send)), slop_(slop) {}
+  // `looksAround`: whether the game turns its camera with the mouse at the moment.
+  Touch(Send send, int slop, std::function<bool()> looksAround) : send_(std::move(send)), slop_(slop), looksAround_(std::move(looksAround)) {}
 
   // Times are in milliseconds.
   void down(int finger, int x, int y, int64_t now);
@@ -35,6 +37,7 @@ class Touch {
 
   Point middle() const;
   double spread() const;
+  void place(Point p) { send_({monarch_x11::Input::Place, p.x, p.y}); }
   void pointer(Point p) { send_({monarch_x11::Input::Motion, p.x, p.y}); }
   void button(int code, bool down) { send_({monarch_x11::Input::Button, 0, 0, code, down}); }
   void press(int code, int64_t now);
@@ -43,6 +46,7 @@ class Touch {
 
   Send send_;
   int slop_;
+  std::function<bool()> looksAround_;
   std::map<int, Point> fingers_;
   Is is_ = Is::Free;
   Point start_ = {};

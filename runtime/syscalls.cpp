@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <linux/ioctl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -41,6 +43,7 @@ void writeProfile() {
 
 Bridge g_bridges[kBridgeCount];
 int (*g_connectToDisplay)() = nullptr;
+const Device* g_gamepad = nullptr;
 void (*g_onExit)(int) = nullptr;
 
 // The code that is running keeps its registers in the processor or on the ARM
@@ -190,7 +193,13 @@ int64_t mapMemory(uint64_t addr, uint64_t size, uint64_t prot, uint64_t flags, u
     ssize_t n = readlink(link, name, sizeof name - 1);
     name[std::max<ssize_t>(n, 0)] = 0;
     MonarchModule* m = moduleForFile(int(fd), name);
-    if (!m) { fprintf(stderr, "monarch: %s has not been recompiled\n", name); return -ENOEXEC; }
+    if (!m) {
+      static std::string last;  // some programs try the same file again and again
+      static std::mutex busy;
+      std::lock_guard lock(busy);
+      if (last != name) fprintf(stderr, "monarch: %s has not been recompiled\n", (last = name).c_str());
+      return -ENOEXEC;
+    }
     if (size > m->image_size) return -ENOMEM;
     addr = m->base = reinterpret_cast<uint64_t>(m->image);
     addModule(m);
@@ -319,7 +328,18 @@ int64_t fileStatus(int64_t result, const struct stat& st, uint64_t out) {
   return result;
 }
 
+bool isGamepad(uint64_t path) { return g_gamepad && path && !strcmp(reinterpret_cast<const char*>(path), g_gamepad->path); }
+
+int64_t statGamepad(uint64_t out) {
+  struct stat st{};
+  st.st_nlink = 1;
+  st.st_mode = S_IFCHR | 0660;
+  st.st_rdev = g_gamepad->number;
+  return fileStatus(0, st, out);
+}
+
 int64_t statAt(int64_t dir, uint64_t path, uint64_t out, uint64_t flags) {
+  if (isGamepad(path)) return statGamepad(out);
   struct stat st;
   return fileStatus(hostCall(SYS_newfstatat, uint64_t(dir), path, reinterpret_cast<uint64_t>(&st), flags), st, out);
 }
@@ -332,6 +352,16 @@ uint64_t realPath(uint64_t path) {
   if (isOwnProgram(path)) return reinterpret_cast<uint64_t>(g_program.path.c_str());
   const char* moved = pathInRoot(reinterpret_cast<const char*>(path));
   return moved ? reinterpret_cast<uint64_t>(moved) : path;
+}
+
+int64_t openAt(uint64_t dir, uint64_t path, uint64_t flags, uint64_t mode) {
+  if (isGamepad(path)) return g_gamepad->open(int(openFlags(flags, true)));
+  return hostCall(SYS_openat, dir, realPath(path), openFlags(flags, true), mode);
+}
+
+int64_t deviceControl(uint64_t fd, uint64_t request, uint64_t argument) {
+  if (g_gamepad && _IOC_TYPE(request) == 'E' && g_gamepad->owns(int(fd))) return g_gamepad->control(uint32_t(request), reinterpret_cast<void*>(argument));
+  return hostCall(SYS_ioctl, fd, request, argument);
 }
 
 int64_t readLink(int64_t dir, uint64_t path, uint64_t out, uint64_t size) {
@@ -449,7 +479,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
 #define SAME(n) case x86::n: return hostCall(SYS_##n, a, b, c, d, e, f);
   switch (nr) {
     // Equal except for the number.
-    SAME(read) SAME(write) SAME(close) SAME(lseek) SAME(ioctl) SAME(pread64) SAME(pwrite64) SAME(readv) SAME(writev) SAME(preadv) SAME(pwritev)
+    SAME(read) SAME(write) SAME(close) SAME(lseek) SAME(pread64) SAME(pwrite64) SAME(readv) SAME(writev) SAME(preadv) SAME(pwritev)
     SAME(preadv2) SAME(pwritev2) SAME(sched_yield) SAME(mremap) SAME(msync) SAME(mincore) SAME(madvise) SAME(shmget) SAME(shmat) SAME(shmctl) SAME(shmdt)
     SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket)
     SAME(accept) SAME(accept4) SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown) SAME(bind)
@@ -473,12 +503,13 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::clock_gettime: return clock_gettime(clockid_t(a), reinterpret_cast<timespec*>(b)) ? -errno : 0;
     case x86::gettimeofday: return gettimeofday(reinterpret_cast<timeval*>(a), reinterpret_cast<struct timezone*>(b)) ? -errno : 0;
     // Old calls that ARM64 only has in their newer form.
-    case x86::open: return hostCall(SYS_openat, kHere, realPath(a), openFlags(b, true), c);
+    case x86::open: return openAt(kHere, a, b, c);
     case x86::creat: return hostCall(SYS_openat, kHere, a, O_CREAT | O_WRONLY | O_TRUNC, b);
     case x86::statx: return hostCall(SYS_statx, a, realPath(b), c, d, e);
+    case x86::ioctl: return deviceControl(a, b, c);
     case x86::connect: return connectTo(a, b, c);
-    case x86::openat: return hostCall(SYS_openat, a, realPath(b), openFlags(c, true), d);
-    case x86::access: return hostCall(SYS_faccessat, kHere, realPath(a), b);
+    case x86::openat: return openAt(a, b, c, d);
+    case x86::access: return isGamepad(a) ? 0 : hostCall(SYS_faccessat, kHere, realPath(a), b);
     case x86::pipe: return hostCall(SYS_pipe2, a, 0);
     case x86::dup2: return a == b ? (hostCall(SYS_fcntl, a, F_GETFD) < 0 ? -EBADF : int64_t(b)) : hostCall(SYS_dup3, a, b, 0);
     case x86::rename: return hostCall(SYS_renameat, kHere, a, kHere, b);

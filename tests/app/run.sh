@@ -4,12 +4,9 @@
 # the picture, taps "New Game" and looks for the answer.
 # Usage: ANDROID_NDK=<folder> run.sh <app made by android/openttd.sh> <work dir>
 set -eu
-here=$(cd "$(dirname "$0")" && pwd); root=$here/../..
+here=$(cd "$(dirname "$0")" && pwd)
 apk=$(realpath "$1"); mkdir -p "$2"; cd "$2"
-headers=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/sysroot/usr/include)
-mkdir -p include; ln -sfn "$headers/android" include/android; ln -sf "$headers/jni.h" include/jni.h
-aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -include "$here/ndk_on_linux.h" -idirafter include "$here/phone.cpp" \
-  "$root"/android/*.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/server.cpp "$root"/bridge/sound/host.cpp -o phone -rdynamic -static-libstdc++ -ldl
+"$here/build-phone.sh" phone
 rm -rf ./assets ./data ./lib; mkdir data; unzip -q "$apk" 'assets/*' 'lib/*'
 python3 "$here/loader.py" .
 env -i MONARCH_SOUND="$PWD/sound.raw" QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}" "${QEMU:-qemu-aarch64-static}" ./phone "$PWD/assets" "$PWD/data" 3200 1440 > output.txt 2>&1 & phone=$!

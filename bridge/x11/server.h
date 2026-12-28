@@ -27,8 +27,8 @@ class Screen {
 };
 
 struct Input {
-  enum Kind { Motion, Move, Button, Key, Close } kind;
-  int x = 0, y = 0;   // Motion: place in the main window; Move: how far
+  enum Kind { Motion, Place, Move, Button, Key, Close } kind;
+  int x = 0, y = 0;   // Motion, Place: where in the main window; Move: how far
   int code = 0;       // Button: 1 left, 2 middle, 3 right, 4 and 5 wheel; Key: number from linux/input-event-codes.h
   bool down = false;
 };
@@ -43,11 +43,16 @@ bool windowSize(uint32_t window, int& width, int& height);
 Screen& screen();
 // The size of the picture: that of the main window, or of the whole screen without one.
 void pictureSize(int& width, int& height);
+// The program holds the pointer and puts it back after every movement, as 3D games do to
+// turn the camera. Then only the way of a Motion counts, and Place, which is where a
+// finger came down, moves nothing.
+bool looksAround();
 // Shows the last picture again, for example because the surface of the app is a new one.
 void refresh();
 
 // For tests, "1280x720:<directory>": the screen is the file `screen` there, and
-// the pipe `input` takes lines like "motion 640 360", "move -5 0", "button 1 1", "key 30 0", "close 0 0".
+// the pipe `input` takes lines like "motion 640 360", "place 640 360", "move -5 0", "button 1 1", "key 30 0", "close 0 0".
+// "pad 304 1" is for the gamepad (bridge/gamepad): a code and its value.
 // "background 1 0" takes the window of Vulkan away and "background 0 0" gives a new one.
 void startInDirectory(const char* setting);
 
