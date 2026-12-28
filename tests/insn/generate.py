@@ -69,7 +69,8 @@ for w, (a, c, r9) in R.items():
 
 for op in ("movzx eax, cl", "movzx eax, ch", "movzx ax, cl", "movsx eax, cx", "movsx rax, cl", "movsxd rax, ecx", "movzx r9d, word ptr [r15+3]",
            "movsx rdx, byte ptr [r15+9]", "mov ah, cl", "mov al, bh", "mov ax, cx", "mov eax, ecx", "lea rdx, [r15]\n mov byte ptr [rdx+1], ah", "mov r9, 0x123456789abcdef0",
-           "mov qword ptr [r15+8], -5", "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", "push rcx\n pop rdx", "push -9\n pop rax", "push qword ptr [r15]\n pop qword ptr [r15+40]",
+           "mov qword ptr [r15+8], -5", "lahf", "sahf\n lahf", "pushfq\n pop rax", "std\n pushfq\n cld\n pop rax", "and ecx, 0x8d5\n push rcx\n popfq", "pushfq\n pop rax\n mov rdx, rax\n xor rax, 0x200000\n push rax\n popfq\n pushfq\n pop rax\n push rdx\n popfq\n xor rax, rdx",
+           "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", "push rcx\n pop rdx", "push -9\n pop rax", "push qword ptr [r15]\n pop qword ptr [r15+40]",
            "lea rsi, [rsp-32]\n mov [rsi], rcx\n mov rdx, [rsp-32]", "push rbp\n mov rbp, rsp\n sub rsp, 32\n mov [rbp-8], rcx\n mov rax, [rbp-8]\n leave",
            "and ecx, 15\n mov rax, [r15+rcx*8]", "and ecx, 15\n mov [r15+rcx*4+16], edx"):
     case(op)

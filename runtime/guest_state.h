@@ -20,6 +20,8 @@ enum {
   FLAG_SF = 1 << 7,
   FLAG_DF = 1 << 10,
   FLAG_OF = 1 << 11,
+  FLAG_AC = 1 << 18,
+  FLAG_ID = 1 << 21,
 };
 
 typedef struct GuestState {
@@ -34,7 +36,8 @@ typedef struct GuestState {
   uint8_t xmm[16][16] __attribute__((aligned(16)));
   uint8_t ymm_hi[16][16];
   uint8_t st[8][16];                               // x87 registers, st(i) is st[(x87_top + i) % 8]
-  uint16_t x87_control, x87_status, x87_top, pad;  // control is stored XOR its reset value, so zero is valid
+  uint16_t x87_control, x87_status, x87_top;       // control is stored XOR its reset value, so zero is valid
+  uint16_t system_flags;                           // AC and ID from the upper half of EFLAGS: programs change them to recognise the processor
 } __attribute__((aligned(64))) GuestState;
 
 #ifdef __cplusplus

@@ -100,6 +100,8 @@ class Lifter {
   Value* missing(Type* t);
   Value* loadFlagsWord();
   void storeFlagsWord();
+  Value* flagsWord();
+  void setFlags(Value* word, int which);
   Value* gprRead(int i) { return b.CreateLoad(iN(64), gpr[i]); }
   void gprWrite(int i, Value* v) { b.CreateStore(v, gpr[i]); }
   Value* readReg(ZydisRegister r);
@@ -223,11 +225,18 @@ void Lifter::collectRegisters() {
 
 Value* Lifter::loadFlagsWord() { return b.CreateLoad(iN(32), field(offsetof(GuestState, flags))); }
 
-void Lifter::storeFlagsWord() {
+Value* Lifter::flagsWord() {
   Value* w = b.getInt32(0);
   for (auto [fl, bit] : {std::pair{cf, FLAG_CF}, {pf, FLAG_PF}, {af, FLAG_AF}, {zf, FLAG_ZF}, {sf, FLAG_SF}, {of, FLAG_OF}})
     w = b.CreateOr(w, b.CreateSelect(getFlag(fl), b.getInt32(bit), b.getInt32(0)));
-  b.CreateStore(w, field(offsetof(GuestState, flags)));
+  return w;
+}
+
+void Lifter::storeFlagsWord() { b.CreateStore(flagsWord(), field(offsetof(GuestState, flags))); }
+
+void Lifter::setFlags(Value* w, int which) {
+  for (auto [fl, bit] : {std::pair{cf, FLAG_CF}, {pf, FLAG_PF}, {af, FLAG_AF}, {zf, FLAG_ZF}, {sf, FLAG_SF}, {of, FLAG_OF}})
+    if (which & bit) setFlag(fl, b.CreateIsNotNull(b.CreateAnd(w, bit)));
 }
 
 void Lifter::spill(RegSet which) {
@@ -243,11 +252,7 @@ void Lifter::reload(RegSet which) {
     if (usesGpr[i] && which & gprBit(i)) gprWrite(i, b.CreateLoad(iN(64), field(offsetof(GuestState, gpr) + 8 * i)));
     if (usesXmm[i] && which & xmmBit(i)) b.CreateStore(b.CreateAlignedLoad(vecTy(iN(64)), field(offsetof(GuestState, xmm) + 16 * i), Align(16)), xmm[i]);
   }
-  if (opt.keepFlags) {
-    Value* w = loadFlagsWord();
-    for (auto [fl, bit] : {std::pair{cf, FLAG_CF}, {pf, FLAG_PF}, {af, FLAG_AF}, {zf, FLAG_ZF}, {sf, FLAG_SF}, {of, FLAG_OF}})
-      setFlag(fl, b.CreateIsNotNull(b.CreateAnd(w, bit)));
-  }
+  if (opt.keepFlags) setFlags(loadFlagsWord(), ~0);
 }
 
 Value* Lifter::readReg(ZydisRegister r) {
@@ -1048,6 +1053,21 @@ bool Lifter::integer() {
       return true;
     }
     case M(SYSCALL): systemCall(); return true;
+    case M(LAHF): writeReg(ZYDIS_REGISTER_AH, b.CreateTrunc(b.CreateOr(b.CreateAnd(flagsWord(), 0xff), 2), iN(8))); return true;
+    case M(SAHF): setFlags(b.CreateZExt(readReg(ZYDIS_REGISTER_AH), iN(32)), 0xff); return true;
+    case M(PUSHFQ): {
+      auto* system = b.CreateZExt(b.CreateAlignedLoad(iN(16), field(offsetof(GuestState, system_flags)), Align(2)), iN(32));
+      // Bit 1 is always set, and so is IF (bit 9) in a program.
+      push(b.CreateZExt(b.CreateOr(b.CreateOr(flagsWord(), 0x202 | (backward ? FLAG_DF : 0)), b.CreateShl(system, 16)), iN(64)), pushClass());
+      return true;
+    }
+    case M(POPFQ): {
+      Value* w = b.CreateTrunc(pop(iN(64), pushClass()), iN(32));
+      setFlags(w, ~0);
+      b.CreateAlignedStore(b.CreateTrunc(b.CreateLShr(b.CreateAnd(w, FLAG_AC | FLAG_ID), 16), iN(16)), field(offsetof(GuestState, system_flags)), Align(2));
+      backward = false;  // code that restores flags with the direction flag set is not supported
+      return true;
+    }
     case M(CLC): setFlag(cf, b.getFalse()); return true;
     case M(STC): setFlag(cf, b.getTrue()); return true;
     case M(CMC): setFlag(cf, b.CreateNot(getFlag(cf))); return true;

@@ -164,6 +164,12 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
     if (r >= 0 && r != RSP) save(sp.n, r); else overwrite(sp.n, 8);
     return true;
   }
+  if (mn == M(PUSHFQ) || mn == M(POPFQ)) {
+    if (sp.kind != Value::Stack) return true;
+    if (mn == M(PUSHFQ)) overwrite(sp.n -= 8, 8);
+    else { readAsData(sp.n, 8); sp.n += 8; }
+    return true;
+  }
   if (mn == M(POP)) {
     int r = reg64(i.op[0]);
     if (i.op[0].size != 64 || r == RSP) return false;

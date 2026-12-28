@@ -6,11 +6,12 @@ Monarch recompiles Linux x86-64 games into native ARM64 code before they run, so
 
 [Описание на русском](README.ru.md) | [Architecture (Russian)](docs/architecture.md)
 
-**Status: early research.** The first game, OpenTTD, runs whole, but only without a window and under QEMU. Nothing has run or been measured on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
+**Status: early research.** The first game, OpenTTD, runs whole and draws its window, but only under QEMU and without sound. Nothing has run or been measured on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
 
 What works today, tested under QEMU:
 
 - OpenTTD 13.4 and all 75 libraries it loads, C library included, are recompiled from unmodified x86-64 files. After months of game time every savegame is byte-identical to the original's.
+- The recompiled OpenTTD opens its window on a virtual Linux screen through its own SDL2 and X11 libraries, recompiled too. It reacts to the mouse and the keyboard, and seven screenshots taken between clicks match the original's in every pixel.
 - OpenTTD executes 1.5 to 1.6 times as many ARM64 instructions as the native ARM64 build of the same version. Box64 0.4.3 executes 2.1 to 4.6 times as many. Time on a phone has not been measured. [Details](docs/architecture.md)
 - C++ exceptions, threads, signals, `setjmp` and child processes behave as on a real x86 processor in the test programs.
 - Unmodified x86-64 builds of zlib and SQLite are recompiled as a whole and produce byte-identical output.
@@ -64,7 +65,7 @@ tools/recompile.py --learn modules profile
 tools/recompile.py build/monarchc modules /usr/games/openttd
 ```
 
-With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames. The first run takes about ten minutes.
+With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames; with `xvfb` and `imagemagick` it compares the pictures as well. The first run takes about ten minutes.
 
 ## What is in here
 

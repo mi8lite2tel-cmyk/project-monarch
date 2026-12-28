@@ -32,6 +32,13 @@ if(QEMU_AARCH64 AND AARCH64_CXX)
   add_test(NAME programs COMMAND ${CMAKE_SOURCE_DIR}/tests/programs/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/programs)
   if(EXISTS /usr/games/openttd AND EXISTS /usr/share/games/openttd/baseset/opengfx)  # packages openttd and openttd-opengfx
     add_test(NAME openttd COMMAND ${CMAKE_SOURCE_DIR}/tests/openttd/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/openttd)
+    find_program(XVFB Xvfb)
+    find_program(COMPARE compare)  # ImageMagick
+    if(XVFB AND COMPARE)
+      add_test(NAME openttd-window COMMAND ${CMAKE_SOURCE_DIR}/tests/openttd/window.sh ${CMAKE_BINARY_DIR}/openttd)
+      set_tests_properties(openttd PROPERTIES FIXTURES_SETUP openttd)
+      set_tests_properties(openttd-window PROPERTIES FIXTURES_REQUIRED openttd)
+    endif()
   endif()
   foreach(lib zlib:libz.so.1 sqlite:libsqlite3.so.0)
     string(REPLACE ":" ";" lib ${lib})

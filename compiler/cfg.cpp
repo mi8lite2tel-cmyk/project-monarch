@@ -242,6 +242,8 @@ void analyseStack(Function& f) {
       auto imm = [&] { return i.op[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? i.op[1].imm.value.s : kUnknown; };
       auto add = [&](int64_t v, int64_t d) { return v == kUnknown || d == kUnknown ? kUnknown : v + d; };
       if (mn == ZYDIS_MNEMONIC_PUSH) s.sp = add(s.sp, -int64_t(i.op[0].size == 16 ? 2 : 8));
+      else if (mn == ZYDIS_MNEMONIC_PUSHFQ) s.sp = add(s.sp, -8);
+      else if (mn == ZYDIS_MNEMONIC_POPFQ) s.sp = add(s.sp, 8);
       else if (mn == ZYDIS_MNEMONIC_POP) {
         s.sp = add(s.sp, i.op[0].size == 16 ? 2 : 8);
         if (gprIndex(i.op[0].reg.value) == 5) s.bp = kUnknown;
