@@ -89,6 +89,7 @@ ElfImage::ElfImage(const std::string& path) {
         int kind = ELF64_ST_TYPE(y.st_info);
         if ((kind == STT_FUNC || kind == STT_GNU_IFUNC) && y.st_shndx != SHN_UNDEF && isCode(y.st_value)) {
           symbols[f.str(strs.sh_offset + y.st_name)] = y.st_value;
+          if (kind == STT_GNU_IFUNC) resolvers.insert(y.st_value);
           if (s.sh_type == SHT_DYNSYM) exported.push_back(y.st_value);
         }
       }

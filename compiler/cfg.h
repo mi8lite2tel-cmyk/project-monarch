@@ -64,6 +64,10 @@ struct Insn {
   uint64_t next() const { return addr + d.length; }
   // Target of a direct branch or call.
   std::optional<uint64_t> target() const;
+  // Where an indirect branch or call reads its target, if that address is fixed; else 0.
+  uint64_t slot() const {
+    return op[0].type == ZYDIS_OPERAND_TYPE_MEMORY && op[0].mem.base == ZYDIS_REGISTER_RIP ? next() + op[0].mem.disp.value : 0;
+  }
 };
 
 struct Function {

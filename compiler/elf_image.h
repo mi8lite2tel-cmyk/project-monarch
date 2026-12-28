@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,7 @@ class ElfImage {
   std::vector<uint64_t> exported;           // entry point and dynamic symbols, callable from outside
   size_t skippedRelocations = 0;            // thread-local, ifunc and copy entries: only the system loader applies them
   std::map<std::string, uint64_t> symbols;  // defined functions
+  std::set<uint64_t> resolvers;             // those that return the address of the function to call (ifunc)
 
   template <class T> bool read(uint64_t a, T& out) const {
     if (a < base_ || a - base_ > image_.size() || image_.size() - (a - base_) < sizeof(T)) return false;

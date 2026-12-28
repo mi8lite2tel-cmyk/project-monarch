@@ -521,8 +521,7 @@ Contracts Analysis::run() {
     auto& ins = u.f->insns;
     const Insn* first = ins.empty() ? nullptr : &ins.begin()->second;
     if (first && first->d.mnemonic == M(ENDBR64) && ins.size() == 2) first = &std::next(ins.begin())->second;
-    if (first && first->d.mnemonic == M(JMP) && first->op[0].type == ZYDIS_OPERAND_TYPE_MEMORY && first->op[0].mem.base == ZYDIS_REGISTER_RIP)
-      u.c.importSlot = first->next() + first->op[0].mem.disp.value;
+    if (first && first->d.mnemonic == M(JMP)) u.c.importSlot = first->slot();
     if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
   }
   // A return address is only written for functions that look at it, directly or
@@ -536,8 +535,12 @@ Contracts Analysis::run() {
         if (cat != ZYDIS_CATEGORY_UNCOND_BR && cat != ZYDIS_CATEGORY_COND_BR) continue;
         auto t = i.target();
         if (t && u.f->insns.count(*t)) continue;
+        uint64_t slot = t ? 0 : i.slot();
+        if (auto own = opt.ownSlots.find(slot); slot && own != opt.ownSlots.end()) t = own->second;
         const Unit* g = t ? known(*t) : nullptr;
-        if (g ? !g->c.usesReturnAddress : !out.returnAddressMatters || (u.f->switches.count(at) && !u.f->openJumps.count(at))) continue;
+        if (auto import = opt.usesReturnAddress.find(slot); slot && import != opt.usesReturnAddress.end()) {
+          if (!import->second) continue;
+        } else if (g ? !g->c.usesReturnAddress : !out.returnAddressMatters || (u.f->switches.count(at) && !u.f->openJumps.count(at))) continue;
         u.c.usesReturnAddress = again = true;
         if (u.c.addressTaken) out.returnAddressMatters = true;
         break;

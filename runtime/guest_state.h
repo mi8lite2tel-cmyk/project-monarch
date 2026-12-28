@@ -49,9 +49,15 @@ typedef struct { uint32_t offset; int32_t entry; } MonarchFunction;
 typedef struct { uint64_t offset, addend; } MonarchRelocation;       // image[offset] = image + addend
 typedef struct { uint64_t offset; const char* name; uint64_t addend; } MonarchImport;
 
+// A function other files may call with its own contract: `in` and `out` are the
+// registers it takes and returns (compiler/contracts.h) and fix its ARM signature.
+typedef struct { uint32_t offset; int32_t body; uint32_t in, out; } MonarchOffer;
+// What the runtime approved for one slot of imported functions.
+typedef struct { uint64_t target; const void* body; } MonarchBinding;
+
 // What monarchc emits for one x86 file. The compiler builds it field by field in
 // emit.cpp, so both must change together.
-enum { MONARCH_ABI = 1 };
+enum { MONARCH_ABI = 2 };
 typedef struct {
   uint32_t abi, needs_file;          // needs_file: `image` is empty and the x86 file has to be mapped there
   uint64_t file_hash;                // see file_hash.h
@@ -63,6 +69,8 @@ typedef struct {
   uint64_t relocation_count;
   const MonarchImport* imports;
   uint64_t import_count;
+  const MonarchOffer* offers;        // sorted by offset
+  uint64_t offer_count;
   uint64_t base;                     // set by the runtime: x86 address of the image
 } MonarchModule;
 
@@ -74,6 +82,8 @@ typedef struct {
 
 // Runtime entry points called by recompiled code.
 void monarch_dispatch(GuestState*, uint64_t target);
+// monarch_dispatch for a slot that expects the contract `in | out << 32`.
+void monarch_import(GuestState*, uint64_t target, const MonarchBinding** slot, uint64_t contract);
 void monarch_fallback(GuestState*, uint64_t target);  // code monarchc could not lift
 void monarch_return_mismatch(GuestState*, uint64_t expected) __attribute__((noreturn));
 void monarch_trap(GuestState*, uint64_t rip, uint32_t kind) __attribute__((noreturn));

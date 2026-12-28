@@ -9,10 +9,16 @@ rm -rf "$work"; mkdir -p "$work"; cd "$work"
 g++ -std=c++20 -O2 -no-pie "$here/exceptions.cpp" -o exceptions  # one program with a fixed address
 g++ -std=c++20 -O2 "$here/threads.cpp" -o threads
 gcc -O2 "$here/system.c" -o system -lm
+for v in 1 2; do
+  mkdir "version$v"
+  gcc -O2 -fPIC -shared -DVERSION=$v "$here/library.c" -o "version$v/liblibrary.so"
+done
+gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
 "$here/../common/build-runner.sh" monarch-run
-"$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system > recompile.log
+LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries version2/liblibrary.so > recompile.log
+export LD_LIBRARY_PATH="$PWD/version2"
 failed=0
-for p in exceptions threads system; do
+for p in exceptions threads system libraries; do
   code=0; timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
   arm=0; timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?
   if [ "$code" = "$arm" ] && cmp -s "$p.expected" "$p.actual"; then

@@ -13,6 +13,9 @@ struct BuildOptions {
   // Leave the x86 file out of the result: the system loader of the program maps
   // it and applies its relocations, see runtime/program.cpp.
   bool program = false;
+  // Contracts of the libraries this file needs, in the order the system loader
+  // searches them. Every build writes one to <outputDir>/contracts.txt.
+  std::vector<std::string> needs;
   std::string triple = "aarch64-linux-android30";
   std::string cpu = "cortex-x1";
   unsigned jobs = 0;
@@ -22,6 +25,7 @@ struct BuildOptions {
 struct BuildReport {
   size_t functions = 0, lifted = 0, objects = 0;
   size_t proven = 0, dropped = 0, entries = 0;  // see contracts.h
+  size_t imports = 0, expected = 0;             // imported functions, and those whose contract is known
   double averageIn = 0, averageOut = 0;
   LiftStats stats;
   struct Failure { size_t functions = 0; uint64_t example = 0; };

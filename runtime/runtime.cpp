@@ -305,6 +305,35 @@ void monarch_dispatch(GuestState* s, uint64_t target) {
   dispatchSlowly(s, target);
 }
 
+// Later calls through this slot go straight to the function if it has the
+// contract that the calling file was built with. The first target may still be
+// the resolver of the system loader, so a few targets are tried.
+void monarch_import(GuestState* s, uint64_t target, const MonarchBinding** slot, uint64_t contract) {
+  constexpr uint64_t kNever = ~uint64_t(0);
+  auto& place = *reinterpret_cast<std::atomic<const MonarchBinding*>*>(slot);
+  auto* now = place.load(std::memory_order_acquire);
+  // An unapproved binding remembers how often it was tried in `body`.
+  auto tries = now->target == kNever ? reinterpret_cast<uintptr_t>(now->body) : kNever;
+  if (tries < 4) {
+    const MonarchOffer* found = nullptr;
+    {
+      std::shared_lock lock(g_lock);
+      if (const Loaded* l = lookup(target)) {
+        uint64_t offset = target - l->module->base;
+        auto *first = l->module->offers, *last = first + l->module->offer_count;
+        auto* o = std::lower_bound(first, last, offset, [](const MonarchOffer& o, uint64_t v) { return o.offset < v; });
+        if (o != last && o->offset == offset && (o->in | uint64_t(o->out) << 32) == contract) found = o;
+      }
+    }
+    if (auto* next = static_cast<MonarchBinding*>(malloc(sizeof(MonarchBinding)))) {
+      if (found) *next = {target, reinterpret_cast<const char*>(&found->body) + found->body};
+      else *next = {kNever, reinterpret_cast<const void*>(tries + 1)};
+      if (!place.compare_exchange_strong(now, next, std::memory_order_release, std::memory_order_relaxed)) free(next);
+    }
+  }
+  monarch_dispatch(s, target);
+}
+
 void monarch_fallback(GuestState*, uint64_t target) { fail("code that monarchc could not translate", target); }
 void monarch_return_mismatch(GuestState* s, uint64_t) { fail("unexpected return address", s->rip); }
 void monarch_trap(GuestState*, uint64_t at, uint32_t kind) {

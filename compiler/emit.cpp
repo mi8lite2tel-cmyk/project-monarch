@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -88,7 +89,7 @@ void emitReplacement(Module& m, uint64_t addr, const std::string& routine) {
   b.CreateRetVoid();
 }
 
-void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions, bool program) {
+void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions, const Contracts& contracts, bool program) {
   auto& c = m.getContext();
   IRBuilder<> b(c);
   auto *i32 = b.getInt32Ty(), *i64 = b.getInt64Ty();
@@ -112,7 +113,7 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
   image->setVisibility(GlobalValue::HiddenVisibility);
   image->setAlignment(Align(kPage));
 
-  auto* type = StructType::get(c, {i32, i32, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, i64});
+  auto* type = StructType::get(c, {i32, i32, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64});
   auto* module = new GlobalVariable(m, type, false, GlobalValue::ExternalLinkage, nullptr, "monarch_module");
   module->setVisibility(GlobalValue::HiddenVisibility);
 
@@ -129,6 +130,21 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
     rows.push_back(ConstantStruct::get(entryType, {b.getInt32(uint32_t(a - img.base())), distance(fn, ConstantExpr::getInBoundsGetElementPtr(entriesType, entries, at))}));
   }
   entries->setInitializer(ConstantArray::get(entriesType, rows));
+  std::vector<uint64_t> offered;
+  for (uint64_t a : functions) if (auto* k = contracts.proven(a); k && k->offered) offered.push_back(a);
+  auto* offerType = StructType::get(c, {i32, i32, i32, i32});
+  auto* offersType = ArrayType::get(offerType, offered.size());
+  auto* offers = new GlobalVariable(m, offersType, true, GlobalValue::InternalLinkage, nullptr, "");
+  rows.clear();
+  for (uint64_t a : offered) {
+    // The type does not matter here, only the address is used.
+    auto* fn = cast<llvm::Function>(m.getOrInsertFunction(bodyName(a), sig).getCallee());
+    fn->setVisibility(GlobalValue::HiddenVisibility);
+    Constant* at[] = {b.getInt64(0), b.getInt64(rows.size()), b.getInt32(1)};
+    auto* k = contracts.proven(a);
+    rows.push_back(ConstantStruct::get(offerType, {b.getInt32(uint32_t(a - img.base())), distance(fn, ConstantExpr::getInBoundsGetElementPtr(offersType, offers, at)), b.getInt32(k->in), b.getInt32(k->out)}));
+  }
+  offers->setInitializer(ConstantArray::get(offersType, rows));
   auto* relocationType = StructType::get(c, {i64, i64});
   auto* importType = StructType::get(c, {i64, ptr, i64});
   if (!program) {
@@ -137,10 +153,48 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
   }
   module->setInitializer(ConstantStruct::get(type, {
       b.getInt32(MONARCH_ABI), b.getInt32(program), b.getInt64(img.fileHash()), image, b.getInt64(size), b.getInt64(img.base()),
-      entries, b.getInt64(rows.size()), table(relocationType, relocations), b.getInt64(relocations.size()),
-      table(importType, imports), b.getInt64(imports.size()), b.getInt64(0)}));
+      entries, b.getInt64(functions.size()), table(relocationType, relocations), b.getInt64(relocations.size()),
+      table(importType, imports), b.getInt64(imports.size()), offers, b.getInt64(offered.size()), b.getInt64(0)}));
   // The only symbol a shared module exports.
   if (program) new GlobalVariable(m, ptr, true, GlobalValue::ExternalLinkage, module, "monarch_export");
+}
+
+// ---- contracts of functions that other files call
+
+struct Offer { RegSet in = 0, out = 0; bool usesReturnAddress = false; };
+
+// First file wins, like in the search of the system loader.
+std::map<std::string, Offer> readOffers(const std::vector<std::string>& files) {
+  std::map<std::string, Offer> all;
+  for (auto& f : files) {
+    std::ifstream in(f);
+    if (!in) throw std::runtime_error("cannot open " + f);
+    std::string name;
+    for (Offer o; in >> name >> std::hex >> o.in >> o.out >> o.usesReturnAddress;) all.insert({name, o});
+  }
+  return all;
+}
+
+// One line per exported function: name, registers in and out, whether it looks
+// at its return address. Without a contract nothing is known, so it might.
+void writeOffers(const ElfImage& img, const Contracts& contracts, const std::string& path) {
+  std::ofstream out(path);
+  for (auto& [name, a] : img.symbols) {
+    auto k = contracts.functions.find(a);
+    if (k == contracts.functions.end() || img.resolvers.count(a)) continue;
+    out << name << std::hex;
+    if (k->second.offered) out << ' ' << k->second.in << ' ' << k->second.out << " 0\n"; else out << " 0 0 1\n";
+  }
+  if (!out) throw std::runtime_error("cannot write " + path);
+}
+
+Contract expected(RegSet in, RegSet out) {
+  Contract k;
+  k.proven = true;
+  k.in = in;
+  k.out = out;
+  k.writes = ~(kReturnRegs | kCalleeSaved) | out;
+  return k;
 }
 
 }  // namespace
@@ -216,7 +270,23 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   ContractOptions co;
   co.observeAll = o.lift.keepFlags;
   co.specials = findSpecials(img, all);
+  auto offers = readOffers(o.needs);
+  for (auto& i : img.imports) if (auto it = offers.find(i.name); it != offers.end()) co.usesReturnAddress[i.offset] = it->second.usesReturnAddress;
+  for (auto& r : img.relocations) if (all.count(r.addend)) co.ownSlots[r.offset] = r.addend;
   Contracts contracts = deriveContracts(img, all, unsupported, co);
+  if (o.program && !o.lift.keepFlags) {
+    std::set<uint64_t> exported(img.exported.begin(), img.exported.end());
+    for (auto& [a, k] : contracts.functions)
+      k.offered = exported.count(a) && k.proven && k.addressTaken && !k.usesReturnAddress && !(k.out & kCalleeSaved) && !co.specials.replaced.count(a);
+    for (auto& i : img.imports) {
+      rep.imports++;
+      if (auto it = offers.find(i.name); it != offers.end() && !it->second.usesReturnAddress) contracts.slots[i.offset] = expected(it->second.in, it->second.out);
+    }
+    // Slots of the file's own exported functions, which other files may replace.
+    for (auto& r : img.relocations) if (auto* k = contracts.proven(r.addend); k && k->offered) contracts.slots[r.offset] = expected(k->in, k->out);
+    for (auto& i : img.imports) rep.expected += contracts.slots.count(i.offset);
+    if (!o.outputDir.empty()) writeOffers(img, contracts, o.outputDir + "/contracts.txt");
+  }
   std::vector<uint64_t> entries;  // functions reachable through monarch_dispatch
   std::vector<uint64_t> emitted;
   for (auto& [a, k] : contracts.functions) {
@@ -244,7 +314,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
     Module m("monarch", c);
     LiftStats st;
     if (n == chunks) {
-      emitData(m, img, entries, o.program);
+      emitData(m, img, entries, contracts, o.program);
     } else {
       for (size_t i = n * kChunk; i < std::min(emitted.size(), (n + 1) * kChunk); i++) {
         uint64_t a = emitted[i];

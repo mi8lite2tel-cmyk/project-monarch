@@ -152,8 +152,9 @@ class Lifter {
   void trapIf(Value* cond, uint32_t kind);
   FunctionType* bodyType(const Contract& k);
   FunctionCallee body(uint64_t a, const Contract& k);
-  void callBody(uint64_t target, const Contract& k, bool tail);
-  void callUnknown(Value* target, std::optional<uint64_t> address, Value* back);
+  void callBody(FunctionCallee to, const Contract& k);
+  void callUnknown(Value* target, std::optional<uint64_t> address, Value* back, uint64_t slot = 0);
+  void callExpected(Value* target, const Contract& k, Value* back, uint64_t slot);
   void leave();
   void emitEntry(llvm::Function* bodyFn);
   DISubprogram* describe(llvm::Function*);
@@ -529,12 +530,12 @@ FunctionCallee Lifter::body(uint64_t a, const Contract& k) {
 
 // Calls a function whose contract is known: only the registers it needs go in,
 // only the registers somebody looks at come back.
-void Lifter::callBody(uint64_t target, const Contract& k, bool) {
+void Lifter::callBody(FunctionCallee to, const Contract& k) {
   SmallVector<Value*, 16> args{state};
   for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(gprRead(r));
   for (int r = 0; r < 16; r++) if (k.in & xmmBit(r)) args.push_back(b.CreateLoad(vecTy(iN(64)), xmm[r]));
   if (opt.keepFlags) storeFlagsWord();
-  auto* ci = callOut(body(target, k), args);
+  auto* ci = callOut(to, args);
   ci->addParamAttr(0, Attribute::SwiftSelf);
   forget(k.writes & ~k.out);
   unsigned n = 0, total = popcount(k.out & ~gprBit(G_RSP));
@@ -545,11 +546,50 @@ void Lifter::callBody(uint64_t target, const Contract& k, bool) {
   cmp = {};
 }
 
+// A function of another file whose contract was known when this file was built.
+// It may be another version or replaced by a third file, so the call compares
+// the target with the one the runtime has approved for this slot.
+void Lifter::callExpected(Value* target, const Contract& k, Value* back, uint64_t slot) {
+  auto* i64 = iN(64);
+  auto* type = StructType::get(c, {i64, b.getPtrTy()});  // MonarchBinding
+  char name[40];
+  snprintf(name, sizeof name, "monarch_binding_%llx", (unsigned long long)slot);
+  auto* cell = m.getNamedGlobal(name);
+  if (!cell) {
+    auto* none = m.getNamedGlobal("monarch_unbound");
+    if (!none) {
+      none = new GlobalVariable(m, type, true, GlobalValue::LinkOnceODRLinkage, ConstantStruct::get(type, {ConstantInt::get(i64, ~0ull), ConstantPointerNull::get(b.getPtrTy())}), "monarch_unbound");
+      none->setVisibility(GlobalValue::HiddenVisibility);
+    }
+    cell = new GlobalVariable(m, b.getPtrTy(), false, GlobalValue::LinkOnceODRLinkage, none, name);
+    cell->setVisibility(GlobalValue::HiddenVisibility);
+  }
+  auto *fast = BasicBlock::Create(c, "expected", fn), *slow = BasicBlock::Create(c, "", fn), *join = BasicBlock::Create(c, "", fn);
+  auto* binding = b.CreateAlignedLoad(b.getPtrTy(), cell, Align(8));
+  binding->setAtomic(AtomicOrdering::Monotonic);  // the runtime replaces it at any time, the binding itself never changes
+  auto* approved = b.CreateLoad(i64, binding);
+  b.CreateCondBr(b.CreateICmpEQ(approved, target), fast, slow, MDBuilder(c).createLikelyBranchWeights());
+  b.SetInsertPoint(fast);
+  auto* code = b.CreateLoad(b.getPtrTy(), b.CreateStructGEP(type, binding, 1));
+  callBody({bodyType(k), code}, k);
+  b.CreateBr(join);
+  b.SetInsertPoint(slow);
+  if (back) store(gprRead(G_RSP), back, MemClass::Stack);
+  spill(kArgumentRegs | gprBit(G_RSP));
+  callOut(external("monarch_import", {b.getPtrTy(), i64, b.getPtrTy(), i64}), {state, target, cell, b.getInt64(k.in | uint64_t(k.out) << 32)});
+  forget(~(kReturnRegs | kCalleeSaved));
+  reload(kReturnRegs);
+  b.CreateBr(join);
+  b.SetInsertPoint(join);
+  cmp = {};
+}
+
 // The callee is only known at run time (or could not be analysed), so the
 // System V convention applies and registers travel through GuestState.
 // rsp must already point at the return address slot.
-void Lifter::callUnknown(Value* target, std::optional<uint64_t> address, Value* back) {
-  if (back && (address || all.returnAddressMatters || opt.keepFlags)) store(gprRead(G_RSP), back, MemClass::Stack);
+void Lifter::callUnknown(Value* target, std::optional<uint64_t> address, Value* back, uint64_t slot) {
+  if (auto k = all.slots.find(slot); slot && k != all.slots.end()) return callExpected(target, k->second, back, slot);
+  if (back) store(gprRead(G_RSP), back, MemClass::Stack);
   spill(opt.keepFlags ? ~0u : kArgumentRegs | gprBit(G_RSP));
   if (address) callOut(external(functionName(*address).c_str(), {b.getPtrTy()}), {state});
   else callOut(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
@@ -667,11 +707,11 @@ void Lifter::call(const Insn& i) {
   if (own || k) {
     Value* sp = gprRead(G_RSP);
     gprWrite(G_RSP, b.CreateSub(sp, b.getInt64(8)));
-    if (k && k->importSlot) callUnknown(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(imageAddress(k->importSlot), b.getPtrTy()), Align(8)), {}, back);
+    if (k && k->importSlot) callUnknown(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(imageAddress(k->importSlot), b.getPtrTy()), Align(8)), {}, back, k->importSlot);
     else if (k) {
       if (k->usesReturnAddress || opt.keepFlags) store(gprRead(G_RSP), back, MemClass::Stack);
-      callBody(*i.target(), *k, false);
-    } else callUnknown(target, i.target(), back);
+      callBody(body(*i.target(), *k), *k);
+    } else callUnknown(target, i.target(), back, i.slot());
     gprWrite(G_RSP, sp);
     return;
   }
@@ -693,14 +733,14 @@ void Lifter::call(const Insn& i) {
 void Lifter::leaveTo(uint64_t target) {
   const Contract* k = all.proven(target);
   if (own) {
-    if (k) callBody(target, *k, true); else callUnknown(nullptr, target, nullptr);
+    if (k) callBody(body(target, *k), *k); else callUnknown(nullptr, target, nullptr);
     leave();
     return;
   }
   spill();
   if (k && !k->addressTaken) {
     // This function stayed in GuestState form, the target has no such entry.
-    callBody(target, *k, true);
+    callBody(body(target, *k), *k);
     spill();
     Value* sp = gprRead(G_RSP);
     b.CreateStore(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), field(offsetof(GuestState, rip)));
@@ -714,7 +754,7 @@ void Lifter::leaveTo(uint64_t target) {
 }
 
 void Lifter::leaveIndirect(Value* target) {
-  if (own) { callUnknown(target, {}, nullptr); leave(); return; }
+  if (own) { callUnknown(target, {}, nullptr, in->slot()); leave(); return; }
   spill();
   b.CreateCall(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target})->setTailCall();
   b.CreateRetVoid();
@@ -739,6 +779,7 @@ void Lifter::emitEntry(llvm::Function* bodyFn) {
   Value* sp = b.CreateLoad(iN(64), g(G_RSP));
   auto* ci = b.CreateCall(bodyFn, args);
   ci->addParamAttr(0, Attribute::SwiftSelf);
+  if (own->offered) ci->setIsNoInline();  // most callers use the body, a second copy is not worth it
   unsigned n = 0, total = popcount(own->out & ~gprBit(G_RSP));
   auto next = [&]() -> Value* { return total == 1 ? (Value*)ci : b.CreateExtractValue(ci, n++); };
   for (int r : kReturnOrder) if (r != G_RSP && own->out & gprBit(r)) b.CreateStore(next(), g(r));
@@ -1830,7 +1871,7 @@ llvm::Function* Lifter::run() {
   }
   if (own) {
     if (own->addressTaken) emitEntry(fn);
-    if (!own->called) fn->setLinkage(GlobalValue::InternalLinkage);
+    if (!own->called && !own->offered) fn->setLinkage(GlobalValue::InternalLinkage);
   }
   return fn;
 }

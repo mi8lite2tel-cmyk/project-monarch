@@ -13,6 +13,7 @@ opens later by name have to be listed by hand.
 MONARCH_PROFILE=<profile>, learn, then build again. What was learned stays in
 <output dir>/<hash>.misaligned.
 """
+import functools
 import os
 import re
 import subprocess
@@ -23,12 +24,13 @@ import misaligned_profile
 CXX = os.environ.get("MONARCH_LINKER", "aarch64-linux-gnu-g++")
 
 
+@functools.cache
 def libraries(path):
-    """The files the system loader would map, including itself."""
+    """The files the system loader would map for this one, including itself."""
     p = subprocess.run(["ldd", path], capture_output=True, text=True)
     if missing := re.findall(r"^\s*(\S+) => not found", p.stdout, re.M):
         sys.exit(f"{path} needs libraries that are not installed: {', '.join(missing)}")
-    return [os.path.realpath(f) for f in re.findall(r"(/\S+) \(0x", p.stdout)]
+    return [os.path.realpath(f) for f in re.findall(r"(\S*/\S+) \(0x", p.stdout)]
 
 
 def learn(out, profile):
@@ -64,23 +66,28 @@ def main():
         sys.exit(__doc__)
     monarchc, out, roots = os.path.abspath(args[0]), os.path.abspath(args[1]), [os.path.realpath(p) for p in args[2:]]
     os.makedirs(out, exist_ok=True)
-    files = list(dict.fromkeys(f for r in roots for f in [r, *libraries(r)]))
-    for f in files:
-        name = subprocess.run([monarchc, f, "--print-hash"], capture_output=True, text=True, check=True).stdout.strip()
+    names = {}
+    # Libraries before the files that call them: those need a real subset of the same files.
+    for f in sorted(dict.fromkeys(f for r in roots for f in [r, *libraries(r)]), key=lambda f: len(libraries(f))):
+        name = names[f] = subprocess.run([monarchc, f, "--print-hash"], capture_output=True, text=True, check=True).stdout.strip()
         target = os.path.join(out, name + ".so")
         if os.path.exists(target):
             continue
         parts = target + ".parts"
         known = os.path.join(out, name + ".misaligned")
         learned = ["--misaligned", known] if os.path.exists(known) else []
+        # A library in a cycle may still be missing here. Calls to it just stay slower.
+        contracts = [os.path.join(out, names[n] + ".contracts") for n in libraries(f) if n in names and n != f]
+        needs = [x for c in contracts if os.path.exists(c) for x in ("--needs", c)]
         with open(os.path.join(out, name + ".log"), "w") as log:
             log.write(f + "\n")
             log.flush()
-            subprocess.run([monarchc, f, "-o", parts, "--program", *learned, *options], stdout=log, check=True)
+            subprocess.run([monarchc, f, "-o", parts, "--program", *learned, *needs, *options], stdout=log, check=True)
         objects = os.path.join(parts, "objects.txt")
         with open(objects, "w") as f_objects:
             f_objects.writelines(os.path.join(parts, o) + "\n" for o in sorted(os.listdir(parts)) if o.endswith(".o"))
         subprocess.run([CXX, "-shared", "-nostdlib", "-Wl,-z,max-page-size=16384", *([] if os.environ.get("MONARCH_KEEP_DEBUG") else ["-Wl,--strip-debug"]), f"@{objects}", "-o", target + ".new"], check=True)
+        os.rename(os.path.join(parts, "contracts.txt"), os.path.join(out, name + ".contracts"))
         os.rename(target + ".new", target)
         subprocess.run(["rm", "-r", parts], check=True)
         print(f"{os.path.basename(f)}: {os.path.getsize(target) / 1e6:.1f} MB", flush=True)

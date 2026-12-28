@@ -10,7 +10,7 @@ using namespace monarch;
 
 static int usage() {
   fputs("usage: monarchc <x86-64 ELF> [-o DIR] [--target TRIPLE] [--cpu CPU] [--jobs N]\n"
-        "                [--memory=tso|relaxed] [--misaligned FILE] [--program] [--keep-flags] [--junk] [--dump-ir] [--print-hash]\n"
+        "                [--memory=tso|relaxed] [--misaligned FILE] [--needs CONTRACTS]... [--program] [--keep-flags] [--junk] [--dump-ir] [--print-hash]\n"
         "Without -o the file is only analysed and a coverage report is printed.\n", stderr);
   return 2;
 }
@@ -40,6 +40,7 @@ int main(int argc, char** argv) try {
     }
     else if (a == "--print-hash") printHash = true;
     else if (a == "--program") o.program = true;
+    else if (a == "--needs") o.needs.push_back(value());
     else if (a == "--keep-flags") o.lift.keepFlags = true;
     else if (a == "--junk") o.lift.junk = true;
     else if (a == "--dump-ir") o.dumpIr = true;
@@ -54,6 +55,7 @@ int main(int argc, char** argv) try {
   printf("functions   %zu, translated %zu (%.2f%%)\n", r.functions, r.lifted, pct(r.lifted, r.functions));
   printf("contracts   %zu functions proven, %zu pieces of other functions, %zu entries from unknown callers\n", r.proven, r.dropped, r.entries);
   printf("            on average %.1f registers in, %.1f out\n", r.averageIn, r.averageOut);
+  if (r.imports) printf("imports     the contract of %zu of %zu functions from other files is known\n", r.expected, r.imports);
   printf("x86 code    %llu instructions\n", (unsigned long long)r.stats.instructions);
   size_t mem = r.stats.heap + r.stats.stack + r.stats.constant;
   printf("memory      %zu operands: %.1f%% ordered, %.1f%% private stack, %.1f%% constant\n", mem, pct(r.stats.heap, mem), pct(r.stats.stack, mem), pct(r.stats.constant, mem));
