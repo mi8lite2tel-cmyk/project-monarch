@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -18,7 +19,9 @@
 
 using namespace std::chrono_literals;
 
-constexpr int kWidth = 320, kHeight = 180, kStrips = 12;
+constexpr int kWidth = 640, kHeight = 1200, kStrips = 12;
+constexpr int kLines = (4 * 0xffff - 24) / (4 * kWidth);  // that fit into a request; the last strip is smaller
+static_assert((kHeight + kLines - 1) / kLines == kStrips && kHeight % kLines);
 
 struct Film final : monarch_x11::Screen {
   std::mutex busy;
@@ -74,9 +77,10 @@ struct Program {
     for (uint8_t b[32];;) { receive(b, 32); if (b[0] == 1) return; }
   }
   void strip(int n, uint32_t colour) {
-    std::vector<uint8_t> pixels;
-    for (int i = 0; i < kWidth * kHeight / kStrips; i++) for (int k = 0; k < 4; k++) pixels.push_back(uint8_t(colour >> 8 * k));
-    request(72, 2, {{4, ids}, {4, 0}, {2, kWidth}, {2, kHeight / kStrips}, {2, 0}, {2, uint32_t(n * kHeight / kStrips)}, {2, 24 << 8}, {2, 0}}, pixels);
+    const int y = n * kLines, lines = std::min(kLines, kHeight - y);
+    std::vector<uint8_t> pixels(size_t(kWidth * lines * 4));
+    for (size_t i = 0; i < pixels.size(); i++) pixels[i] = uint8_t(colour >> 8 * (i % 4));
+    request(72, 2, {{4, ids}, {4, 0}, {2, kWidth}, {2, uint32_t(lines)}, {2, 0}, {2, uint32_t(y)}, {2, 24 << 8}, {2, 0}}, pixels);
   }
   void shareMemory() {  // ShmAttach
     char name[] = "MIT-SHM";
@@ -121,7 +125,7 @@ int main() {
   {
     Program p;
     for (uint32_t c = 1; c <= 20; c++) {
-      p.picture(c, 500us);
+      p.picture(c, c == 10 ? 8000us : 500us);  // a busy processor makes long pauses
       check(g_film.shows(c), "a program that never asks");
       std::this_thread::sleep_for(10ms);
     }

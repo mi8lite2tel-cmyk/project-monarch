@@ -97,6 +97,7 @@ struct Client {
   uint32_t ids = 0;  // first resource number of this client
   bool greeted = false, gone = false, bigRequests = false;
   bool drawing = false;  // the picture may be unfinished
+  bool more = false;     // and certainly is
   bool asks = false;     // ends its pictures with a question, as XSync does
   uint16_t sequence = 0;
   std::vector<uint8_t> in, out;
@@ -237,34 +238,38 @@ class Server {
   // libX11 cuts a large picture into requests of 256 KB, and they do not arrive all at once.
   // Shown as they come, one picture would be a dozen torn ones, each of them waiting for the
   // display. A program that asks for something, as XSync does, has finished. One that never
-  // asks has finished when it pauses.
+  // asks has finished when it pauses. On a busy processor there are pauses inside a picture
+  // too, but a request that had no room for another line of it says that the rest is coming.
 
+  static constexpr size_t kLongestRequest = 4 * 0xffff;
   static constexpr auto kPause = std::chrono::milliseconds(5), kLongest = std::chrono::milliseconds(100);
 
   void change() {
     if (!changed) changedSince = Clock::now();
     changed = true;
   }
-  void drew(Client& c, uint32_t id) {
+  void drew(Client& c, uint32_t id, bool more = false) {
     if (!find(id)) return;
     change();
     c.drawing = true;
+    c.more = more;
     lastDrawn = Clock::now();
   }
+  Clock::time_point end(const Client& c) const {  // of the wait for its picture
+    if (c.more) return std::min(lastDrawn + kLongest, changedSince + 10 * kLongest);
+    return c.asks ? changedSince + kLongest : std::min(lastDrawn + kPause, changedSince + kLongest);
+  }
   bool finished() {
-    const auto t = Clock::now();
     bool all = true;
-    for (auto& c : clients) {
-      if (t - changedSince >= kLongest || (!c->asks && t - lastDrawn >= kPause)) c->drawing = false;
-      all &= !c->drawing;
-    }
+    for (auto& c : clients) all &= !(c->drawing = c->drawing && Clock::now() < end(*c));
     return all;
   }
   int timeUntilShown() const {
     if (!changed) return -1;
-    auto end = changedSince + kLongest;
-    if (std::any_of(clients.begin(), clients.end(), [](auto& c) { return c->drawing && !c->asks; })) end = std::min(end, lastDrawn + kPause);
-    return std::max(0, int(std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count()));
+    auto next = Clock::time_point::max();
+    for (auto& c : clients) if (c->drawing) next = std::min(next, end(*c));
+    if (next == Clock::time_point::max()) return 0;
+    return std::max(0, int(std::chrono::ceil<std::chrono::milliseconds>(next - Clock::now()).count()));
   }
 
   // ---- connections
@@ -337,7 +342,7 @@ class Server {
     static constexpr char kVendor[] = "Monarch";
     static constexpr uint8_t kFormats[][3] = {{1, 1, 32}, {8, 8, 32}, {24, 32, 32}, {32, 32, 32}};
     Message m;
-    m.u32(1).u32(c.ids).u32(kIdsPerClient - 1).u32(0).u16(sizeof kVendor - 1).u16(0xffff).u8(1).u8(std::size(kFormats)).u8(0).u8(0).u8(32).u8(32).u8(kMinKey).u8(kMaxKey).u32(0);
+    m.u32(1).u32(c.ids).u32(kIdsPerClient - 1).u32(0).u16(sizeof kVendor - 1).u16(kLongestRequest / 4).u8(1).u8(std::size(kFormats)).u8(0).u8(0).u8(32).u8(32).u8(kMinKey).u8(kMaxKey).u32(0);
     m.data(kVendor, sizeof kVendor - 1);
     for (auto& f : kFormats) m.u8(f[0]).u8(f[1]).u8(f[2]).zeros(5);
     m.u32(kRoot).u32(kColormap).u32(0xffffff).u32(0).u32(0).u16(root->width).u16(root->height).u16(root->width * 254 / 960).u16(root->height * 254 / 960).u16(1).u16(1).u32(kVisual24).u8(0).u8(0).u8(24).u8(3);
@@ -946,7 +951,7 @@ class Server {
         if (data != 2 || !p->draw()) return;  // pictures of cursors are not needed
         if (r.left() < size_t(width) * size_t(height) * 4) return error(c, BadLength, 0, opcode);
         put(*p, r.at, size_t(width) * 4, {x, y, width, height});
-        drew(c, id);
+        drew(c, id, y + height < p->height && 24 + size_t(width) * 4 * size_t(height + 1) > kLongestRequest);
         return;
       }
       case 73: {  // GetImage
