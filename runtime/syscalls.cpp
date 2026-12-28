@@ -204,7 +204,8 @@ int64_t unmapMemory(uint64_t addr, uint64_t size) {
 // ---- signals
 
 struct Action { uint64_t handler, flags, restorer, mask; };  // the kernel's layout, equal on both sides
-constexpr uint64_t kBus = uint64_t(1) << (SIGBUS - 1), kOnStack = 0x08000000, kNoDefer = 0x40000000, kInfo = 4, kResetHand = 0x80000000;
+// Repairs of misaligned accesses arrive as SIGBUS, calls that Android forbids as SIGSYS.
+constexpr uint64_t kOurs = uint64_t(1) << (SIGBUS - 1) | uint64_t(1) << (SIGSYS - 1), kOnStack = 0x08000000, kInfo = 4, kResetHand = 0x80000000;
 Action g_actions[65];
 std::mutex g_signals;
 
@@ -252,8 +253,8 @@ int64_t setAction(uint64_t sig, uint64_t in, uint64_t out, uint64_t size) {
     memcpy(&a, reinterpret_cast<void*>(in), sizeof a);
     if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
     g_actions[sig] = a;
-    if (sig != SIGBUS) {
-      struct { uint64_t handler, flags, restorer, mask; } k = {a.handler, a.flags & ~uint64_t(0x04000000 /* SA_RESTORER */ | kResetHand), 0, a.mask & ~kBus};
+    if (!(kOurs >> (sig - 1) & 1)) {
+      struct { uint64_t handler, flags, restorer, mask; } k = {a.handler, a.flags & ~uint64_t(0x04000000 /* SA_RESTORER */ | kResetHand), 0, a.mask & ~kOurs};
       if (a.handler > 1) { k.handler = reinterpret_cast<uint64_t>(onSignal); k.flags |= kInfo; k.flags &= ~kOnStack; }
       if (int64_t r = hostCall(SYS_rt_sigaction, sig, reinterpret_cast<uint64_t>(&k), 0, 8); r < 0) return r;
     }
@@ -266,7 +267,7 @@ int64_t setMask(uint64_t how, uint64_t in, uint64_t out, uint64_t size) {
   uint64_t mask;
   if (in && size == 8) {
     memcpy(&mask, reinterpret_cast<void*>(in), 8);
-    mask &= ~kBus;  // repairs of misaligned accesses arrive as SIGBUS
+    mask &= ~kOurs;
     in = reinterpret_cast<uint64_t>(&mask);
   }
   return hostCall(SYS_rt_sigprocmask, how, in, out, size);

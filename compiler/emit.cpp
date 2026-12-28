@@ -29,7 +29,8 @@ std::unique_ptr<TargetMachine> makeTarget(const BuildOptions& o) {
   std::string err;
   auto* t = TargetRegistry::lookupTarget(o.triple, err);
   if (!t) throw std::runtime_error(err);
-  return std::unique_ptr<TargetMachine>(t->createTargetMachine(o.triple, o.cpu, "", {}, Reloc::PIC_, {}, CodeGenOptLevel::Default));
+  // Android's C library keeps its shadow call stack in x18.
+  return std::unique_ptr<TargetMachine>(t->createTargetMachine(o.triple, o.cpu, "+reserve-x18", {}, Reloc::PIC_, {}, CodeGenOptLevel::Default));
 }
 
 void compile(Module& m, TargetMachine& tm, const std::string& path, bool dumpIr) {

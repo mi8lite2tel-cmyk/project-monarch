@@ -12,4 +12,4 @@ if [ -e "$xml" ]; then
   set -- "$@" "$root/bridge/vulkan/host.cpp" -I"$parts" -I"$parts/include"
 fi
 out=$1; shift
-"${MONARCH_LINKER:-aarch64-linux-gnu-g++}" -std=c++20 -O2 -Wall -Wextra -Werror "$@" -o "$out" -rdynamic -ldl -lpthread
+"${MONARCH_LINKER:-aarch64-linux-gnu-g++}" -std=c++20 -O2 -Wall -Wextra -Werror "$@" -o "$out" -rdynamic -static-libstdc++ -ldl

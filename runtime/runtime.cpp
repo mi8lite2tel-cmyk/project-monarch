@@ -3,6 +3,7 @@
 // unwind.cpp, the start of a whole program in program.cpp.
 #include <dlfcn.h>
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -105,6 +106,18 @@ void onFault(int sig, siginfo_t* info, void* context) {
   if (repairMisaligned(sig, context)) return;
   reportFault(sig, info, context);
   signal(sig, SIG_DFL);  // a real fault: let it happen again without us
+}
+
+// Android stops an app that makes a system call outside its list. The program
+// gets the answer of a kernel that does not have the call.
+void onForbiddenCall(int sig, siginfo_t* info, void* context) {
+  constexpr int kSeccomp = 1;  // SYS_SECCOMP
+  if (info->si_code != kSeccomp) { signal(sig, SIG_DFL); raise(sig); return; }
+#ifdef __aarch64__
+  static_cast<ucontext_t*>(context)->uc_mcontext.regs[0] = uint64_t(-ENOSYS);
+#else
+  (void)context;
+#endif
 }
 
 }  // namespace
@@ -243,6 +256,8 @@ void installFaultHandler() {
   sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   sigaction(SIGBUS, &sa, nullptr);
   sigaction(SIGSEGV, &sa, nullptr);
+  sa.sa_sigaction = onForbiddenCall;
+  sigaction(SIGSYS, &sa, nullptr);
 }
 
 }  // namespace monarch_runtime

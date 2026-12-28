@@ -79,6 +79,13 @@ tools/recompile.py build/monarchc modules /usr/bin/vkcube "$PWD/modules/bridge/l
 
 SuperTuxKart uses Vulkan with `--render-driver=vulkan` and needs an ARM64 system with a Vulkan driver in `QEMU_LD_PREFIX`. Without a graphics card a frame takes seconds under QEMU.
 
+The runner also builds with the Android NDK, from the same code. Without a phone the test programs can only run in one static program under QEMU:
+
+```sh
+VULKAN_XML=/none MONARCH_LINKER=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++ tests/common/build-runner.sh monarch-run
+ANDROID_NDK=/path/to/ndk tests/android/run.sh build/monarchc android-test
+```
+
 ## What is in here
 
 | Path | Contents |
