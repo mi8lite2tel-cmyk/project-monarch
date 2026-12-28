@@ -13,14 +13,22 @@ find_package(Vulkan REQUIRED)
 find_program(GLSLANG NAMES glslangValidator glslang REQUIRED)
 
 # Turns shaders/name.comp into name_comp.h with a uint32_t array name_comp.
+# With VARIANT quality it becomes name_quality_comp, compiled with MONARCH_QUALITY defined.
 function(add_shaders target)
-  foreach(source ${ARGN})
+  cmake_parse_arguments(ARG "" "VARIANT" "" ${ARGN})
+  set(suffix "")
+  set(define "")
+  if(ARG_VARIANT)
+    set(suffix "_${ARG_VARIANT}")
+    string(TOUPPER "-DMONARCH_${ARG_VARIANT}" define)
+  endif()
+  foreach(source ${ARG_UNPARSED_ARGUMENTS})
     get_filename_component(name ${source} NAME)
-    string(REPLACE "." "_" name ${name})
+    string(REPLACE "." "${suffix}_" name ${name})
     set(header ${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.h)
     add_custom_command(OUTPUT ${header}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders
-      COMMAND ${GLSLANG} -V --quiet --vn ${name} ${CMAKE_CURRENT_SOURCE_DIR}/${source} -o ${header}
+      COMMAND ${GLSLANG} -V --quiet ${define} --vn ${name} ${CMAKE_CURRENT_SOURCE_DIR}/${source} -o ${header}
       DEPENDS ${source} shaders/common.glsl shaders/accumulate.glsl VERBATIM)
     target_sources(${target} PRIVATE ${header})
   endforeach()
@@ -32,6 +40,7 @@ target_include_directories(monarch_upscaler PUBLIC include)
 target_compile_options(monarch_upscaler PRIVATE ${WARNINGS})
 target_link_libraries(monarch_upscaler PUBLIC Vulkan::Vulkan)
 add_shaders(monarch_upscaler shaders/prepare.comp shaders/accumulate.comp shaders/accumulate.frag shaders/fullscreen.vert)
+add_shaders(monarch_upscaler shaders/accumulate.comp shaders/accumulate.frag VARIANT quality)
 
 add_executable(upscale-bench bench/main.cpp bench/vk.cpp)
 target_compile_options(upscale-bench PRIVATE ${WARNINGS})
@@ -66,3 +75,4 @@ add_test(NAME upscaler COMMAND ${CHECK})
 add_test(NAME upscaler_ratio_1_5 COMMAND ${CHECK} --ratio 1.5)
 add_test(NAME upscaler_dynamic_resolution COMMAND ${CHECK} --dynamic)
 add_test(NAME upscaler_late_pose COMMAND ${CHECK} --latency-ms 50)
+add_test(NAME upscaler_quality COMMAND ${CHECK} --quality)

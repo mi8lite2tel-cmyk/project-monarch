@@ -15,39 +15,43 @@ const float kNoise = 4.0;
 const float kSharpen = 0.3;
 const float kDeblur = 1.8;
 
-// A bilinear history gets blurrier with every frame of motion. Catmull-Rom avoids that but takes five
-// taps in 2D. Here it runs only along the axis that would blur more, which takes three. The blur left
-// along the other axis is returned, and accumulate() undoes it with the neighbourhood it has already read.
+// One frame of motion must not blur the history, or the blur adds up. There are two ways to avoid it.
+#ifdef MONARCH_QUALITY
+// Catmull-Rom in five bilinear taps: a bilinear history gets blurrier with every frame of motion.
 mediump vec4 sample_history(vec2 uv, out mediump float blur) {
+  blur = 0.0;
   vec2 size = params.display_size;
   vec2 pos = uv * size;
-  vec2 frac = fract(pos - 0.5);
-  vec2 off = min(frac, 1.0 - frac);
-  blur = 0.0;
-  // A still picture lands on the pixels of the last one, where one tap is exact.
+  vec2 mid = floor(pos - 0.5) + 0.5;
+  vec2 f = pos - mid;
+  // A still picture lands on the pixels of the last one, where one tap gives the same answer as five.
+  vec2 off = min(f, 1.0 - f);
   if (max(off.x, off.y) < 0.01) return textureLod(in_history, uv, 0.0);
-  bool horizontal = off.x > off.y;
-  float f = horizontal ? frac.x : frac.y;
-  float rest = horizontal ? off.y : off.x;
-  vec2 dir = (horizontal ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) / size;
-  blur = rest * (1.0 - rest);
-  float w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-  float w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-  float w3 = f * f * (-0.5 + 0.5 * f);
-  float w12 = 1.0 - w0 - w3;
-  mediump vec4 center = textureLod(in_history, uv + dir * (w2 / w12 - f), 0.0);
-  mediump vec3 sum = center.rgb * w12;
-  sum += textureLod(in_history, uv - dir * (1.0 + f), 0.0).rgb * w0;
-  sum += textureLod(in_history, uv + dir * (2.0 - f), 0.0).rgb * w3;
-  return vec4(sum, center.a);
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 t0 = (mid - 1.0) / size, t3 = (mid + 2.0) / size, t12 = (mid + w2 / w12) / size;
+  mediump vec4 center = textureLod(in_history, t12, 0.0);
+  mediump vec3 sum = center.rgb * (w12.x * w12.y);
+  sum += textureLod(in_history, vec2(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y);
+  sum += textureLod(in_history, vec2(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y);
+  sum += textureLod(in_history, vec2(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y);
+  sum += textureLod(in_history, vec2(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+  float total = w12.x * w12.y + w12.x * w0.y + w0.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return vec4(sum / total, center.a);
 }
-
-// Close to exp2(-x) near the sample, but reaches zero, so distant samples add no blur.
-mediump float sample_weight(float x) {
-  mediump float w = max(1.0 - 0.17 * x, 0.0);
-  w *= w;
-  return w * w;
+#else
+// One bilinear tap. The blur it adds is known: it is proportional to f * (1 - f) and to the detail in the
+// picture, so accumulate() can put it back without another read.
+mediump vec4 sample_history(vec2 uv, out mediump float blur) {
+  vec2 f = fract(uv * params.display_size - 0.5);
+  f *= 1.0 - f;
+  blur = f.x + f.y;
+  return textureLod(in_history, uv, 0.0);
 }
+#endif
 
 // Sums over the neighbourhood. Colours are kept relative to the centre: the differences are small,
 // so 16-bit floats lose nothing when squares are subtracted.
@@ -59,7 +63,7 @@ struct Window {
 void add(inout Window n, uint packed_color, mediump vec3 center, vec2 offset, float falloff) {
   mediump vec3 c = unpack_ycocg(packed_color) - center;
   float r2 = dot(offset, offset);
-  mediump float w = sample_weight(r2 * falloff);
+  mediump float w = exp2(-r2 * falloff);
   mediump float b = max(1.0 - 0.3 * r2, 0.1);
   n.sum += c * w;
   n.weight += w;
@@ -107,7 +111,7 @@ void accumulate(ivec2 pos, out vec3 color, out vec4 history) {
   mediump vec3 center = unpack_ycocg(a.y);
   Window n;
   float r2 = dot(origin, origin);
-  n.weight = sample_weight(r2 * falloff);
+  n.weight = exp2(-r2 * falloff);
   n.box_weight = max(1.0 - 0.3 * r2, 0.1);
   n.sum = n.m1 = n.m2 = n.lo = n.hi = vec3(0.0);
   add(n, a.x, center, origin + vec2(-1, 0), falloff);
@@ -124,9 +128,12 @@ void accumulate(ivec2 pos, out vec3 color, out vec4 history) {
   mediump vec3 m1 = center + mean;
 
   if (old_weight > 0.0 && inside > 0.0) {
-    // Bilinear blur is proportional to the distance from the local mean. The mean spans render pixels,
-    // so that distance grows with the square of the scale. More than this would ring and build up.
-    old.rgb += kDeblur / (scale * scale) * blur * (old.rgb - m1);
+#ifndef MONARCH_QUALITY
+    // The lost detail comes from this frame's samples. Taking it from the history itself would sharpen
+    // the same detail again every frame, and moving objects would fall apart. The local mean spans
+    // render pixels, so the detail measured against it grows with the square of the scale.
+    old.rgb += kDeblur / (scale * scale) * blur * (fresh - m1);
+#endif
     // Thin details fall between the samples of a single frame, so clamping them away on a still
     // picture causes flicker. Clamp hard only where something says the history may be wrong.
     float speed = length(guide.xy * params.display_size);

@@ -42,6 +42,7 @@ struct Options {
   bool validate = false;
   bool check = false;
   bool packed_output = false;  // with --speed: write 32-bit R11G11B10 instead of RGBA16F
+  bool quality = false;  // UpscalerPreset::kQuality
   bool speed = false;    // only GPU time: no ground truth, no picture comparison
   std::string sgsr2;     // folder with compiled SGSR 2 shaders
   std::string dump;      // folder for pictures
@@ -187,6 +188,7 @@ class Monarch : public Method {
     if (fragment && o.packed_output) output_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     ci.output_format = output_format;
     ci.use_fragment = fragment;
+    if (o.quality) ci.preset = monarch::UpscalerPreset::kQuality;
     upscaler_ = monarch::Upscaler::create(ci);
     if (!upscaler_) fail("cannot create the upscaler");
   }
@@ -517,6 +519,8 @@ Options parse(int argc, char** argv) {
       o.check = true;
     } else if (a == "--speed") {
       o.speed = true;
+    } else if (a == "--quality") {
+      o.quality = true;
     } else if (a == "--packed-output") {
       o.packed_output = true;
     } else if (a == "--sgsr2") {

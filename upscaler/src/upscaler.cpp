@@ -7,6 +7,8 @@
 
 #include "accumulate_comp.h"
 #include "accumulate_frag.h"
+#include "accumulate_quality_comp.h"
+#include "accumulate_quality_frag.h"
 #include "fullscreen_vert.h"
 #include "prepare_comp.h"
 
@@ -125,6 +127,8 @@ struct Upscaler::Impl {
     vkDestroyBuffer(d, uniforms, nullptr);
     vkFreeMemory(d, uniform_memory, nullptr);
   }
+
+  bool quality() const { return info.preset == UpscalerPreset::kQuality; }
 
   bool supports(VkFormat format, VkFormatFeatureFlags features) const {
     VkFormatProperties props;
@@ -279,7 +283,8 @@ struct Upscaler::Impl {
   }
 
   bool create_graphics() {
-    const VkShaderModule vert = shader(fullscreen_vert), frag = shader(accumulate_frag);
+    const VkShaderModule vert = shader(fullscreen_vert);
+    const VkShaderModule frag = quality() ? shader(accumulate_quality_frag) : shader(accumulate_frag);
     const std::array<VkPipelineShaderStageCreateInfo, 2> stages{stage(VK_SHADER_STAGE_VERTEX_BIT, vert),
                                                                 stage(VK_SHADER_STAGE_FRAGMENT_BIT, frag)};
     VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -368,7 +373,7 @@ struct Upscaler::Impl {
     }
     return create_layout({kUniform, kSampled, kSampled, kSampled, kStorage, kStorage}, samplers,
                          VK_SHADER_STAGE_COMPUTE_BIT, &accumulate) &&
-           create_compute(shader(accumulate_comp), &accumulate) && create_sets();
+           create_compute(quality() ? shader(accumulate_quality_comp) : shader(accumulate_comp), &accumulate) && create_sets();
   }
 
   void write_set(VkDescriptorSet set, VkDeviceSize uniform_offset, const std::vector<Binding>& images) const {
