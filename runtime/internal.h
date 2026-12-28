@@ -63,12 +63,15 @@ inline int64_t hostCall(long nr, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0,
 // `arguments` lies on the stack of the program.
 constexpr uint64_t kBridgeCalls = 0x4d000000;
 using Bridge = uint64_t (*)(uint32_t function, const uint64_t* arguments);
-enum : uint32_t { kVulkanBridge = 1, kBridgeCount };
+enum : uint32_t { kVulkanBridge = 1, kSoundBridge, kBridgeCount };
 extern Bridge g_bridges[kBridgeCount];  // null: not part of this build
+// Makes the program's connections to an X server (bridge/x11). Null: they go to the system's.
+extern int (*g_connectToDisplay)();
 // Runs a function of the program on the current thread, on the stack below `stack`.
 uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t* argv);
 
 // ---- programs
+extern void (*g_onExit)(int code);  // called before the program ends the process; null: not wanted
 struct Program {
   std::string path;       // what /proc/self/exe has to say
   uint64_t entry = 0;     // of the system loader (or of a static program)

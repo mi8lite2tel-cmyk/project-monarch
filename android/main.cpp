@@ -1,0 +1,419 @@
+// The Android app around monarch-run: unpacks the game from the APK, gives it a
+// screen, fingers, keys and a mouse, and starts it. There is one game in one app;
+// what to start stands in the file `game/start` (android/build.sh).
+#include <android/asset_manager.h>
+#include <android/input.h>
+#include <android/keycodes.h>
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_activity.h>
+#include <android/native_window.h>
+#include <android/window.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "../bridge/sound/ring.h"
+#include "../bridge/x11/server.h"
+#include "../runtime/internal.h"
+#include "touch.h"
+
+using monarch_x11::Input;
+
+namespace {
+
+int64_t now() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);  // the clock of input events
+  return int64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+}
+
+// ---- the picture
+
+class Surface final : public monarch_x11::Screen {
+ public:
+  void set(ANativeWindow* w) {
+    std::lock_guard lock(busy_);
+    if (w) ANativeWindow_acquire(w);
+    if (window_ && !forVulkan_) ANativeWindow_release(window_);  // a driver may still use it
+    window_ = w;
+    arrived_.notify_all();
+  }
+  // Waits for the first window: Android makes it when the app becomes visible.
+  void size(int& width, int& height) {
+    std::unique_lock lock(busy_);
+    arrived_.wait(lock, [&] { return window_; });
+    width = ANativeWindow_getWidth(window_);
+    height = ANativeWindow_getHeight(window_);
+  }
+
+  void show(const uint32_t* pixels, int width, int height, int stride) override {
+    std::lock_guard lock(busy_);
+    if (!window_ || forVulkan_) return;
+    ANativeWindow_setBuffersGeometry(window_, width, height, WINDOW_FORMAT_RGBX_8888);  // Android scales it to the screen
+    ANativeWindow_Buffer b;
+    if (ANativeWindow_lock(window_, &b, nullptr)) return;
+    for (int y = 0; y < std::min(height, b.height); y++) {
+      const uint32_t* from = pixels + size_t(y) * size_t(stride);
+      uint32_t* to = static_cast<uint32_t*>(b.bits) + size_t(y) * size_t(b.stride);
+      for (int x = 0; x < std::min(width, b.width); x++) to[x] = 0xff000000 | (from[x] & 0xff) << 16 | (from[x] & 0xff00) | (from[x] >> 16 & 0xff);
+    }
+    ANativeWindow_unlockAndPost(window_);
+  }
+  void* nativeWindow() override {
+    std::unique_lock lock(busy_);
+    arrived_.wait(lock, [&] { return window_; });
+    forVulkan_ = true;
+    return window_;
+  }
+
+ private:
+  std::mutex busy_;
+  std::condition_variable arrived_;
+  ANativeWindow* window_ = nullptr;
+  bool forVulkan_ = false;
+};
+Surface g_surface;
+std::atomic<bool> g_running = false;
+std::string g_brokenLog;
+
+// ---- input, all of it on the main thread
+
+class Hands {
+ public:
+  void attach(ALooper* looper) {
+    timer_ = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    ALooper_addFd(looper, timer_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, [](int fd, int, void* self) {
+      uint64_t n;
+      if (read(fd, &n, sizeof n) < 0) return 1;
+      static_cast<Hands*>(self)->touch_.tick(now());
+      static_cast<Hands*>(self)->arm();
+      return 1;
+    }, this);
+  }
+
+  // The system scales the picture to its window, so places have to be scaled back.
+  void resized(int width, int height) { width_ = width; height_ = height; }
+
+  bool take(const AInputEvent* e) {
+    if (!g_running) return false;
+    bool taken = AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY ? key(e) : (AInputEvent_getSource(e) & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE ? mouse(e) : fingers(e);
+    arm();
+    return taken;
+  }
+
+ private:
+  void arm() {
+    const int64_t at = touch_.next();
+    itimerspec t{};
+    if (at >= 0) t.it_value = {time_t(at / 1000), long(at % 1000) * 1000000 + 1};
+    timerfd_settime(timer_, TFD_TIMER_ABSTIME, &t, nullptr);
+  }
+  void place(const AInputEvent* e, size_t i, int& x, int& y) const {
+    int width, height;
+    monarch_x11::pictureSize(width, height);
+    x = int(AMotionEvent_getX(e, i) * float(width) / float(width_));
+    y = int(AMotionEvent_getY(e, i) * float(height) / float(height_));
+  }
+
+  bool key(const AInputEvent* e) {
+    const int32_t action = AKeyEvent_getAction(e);
+    int code = AKeyEvent_getScanCode(e);  // a number of linux/input-event-codes.h already
+    switch (AKeyEvent_getKeyCode(e)) {
+      case AKEYCODE_VOLUME_UP: case AKEYCODE_VOLUME_DOWN: case AKEYCODE_VOLUME_MUTE: case AKEYCODE_POWER: return false;
+      case AKEYCODE_BACK: code = 1; break;  // Escape
+    }
+    if (code <= 0 || action == AKEY_EVENT_ACTION_MULTIPLE) return false;
+    monarch_x11::send({Input::Key, 0, 0, code, action == AKEY_EVENT_ACTION_DOWN});
+    return true;
+  }
+
+  bool mouse(const AInputEvent* e) {
+    int x, y;
+    place(e, 0, x, y);
+    monarch_x11::send({Input::Motion, x, y});
+    static constexpr struct { int32_t android; int x11; } kButtons[] = {{AMOTION_EVENT_BUTTON_PRIMARY, 1}, {AMOTION_EVENT_BUTTON_TERTIARY, 2}, {AMOTION_EVENT_BUTTON_SECONDARY, 3}, {AMOTION_EVENT_BUTTON_BACK, 8}, {AMOTION_EVENT_BUTTON_FORWARD, 9}};
+    const int32_t held = AMotionEvent_getButtonState(e);
+    for (auto& b : kButtons) if ((held ^ buttons_) & b.android) monarch_x11::send({Input::Button, 0, 0, b.x11, (held & b.android) != 0});
+    buttons_ = held;
+    if ((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK) == AMOTION_EVENT_ACTION_SCROLL) {
+      const int wheel = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_VSCROLL, 0) > 0 ? 4 : 5;
+      for (bool down : {true, false}) monarch_x11::send({Input::Button, 0, 0, wheel, down});
+    }
+    return true;
+  }
+
+  bool fingers(const AInputEvent* e) {
+    const int32_t action = AMotionEvent_getAction(e);
+    const size_t which = size_t(action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    const int64_t at = AMotionEvent_getEventTime(e) / 1000000;
+    int x, y;
+    switch (action & AMOTION_EVENT_ACTION_MASK) {
+      case AMOTION_EVENT_ACTION_DOWN: case AMOTION_EVENT_ACTION_POINTER_DOWN:
+        place(e, which, x, y);
+        touch_.down(AMotionEvent_getPointerId(e, which), x, y, at);
+        break;
+      case AMOTION_EVENT_ACTION_MOVE:
+        for (size_t i = 0; i < AMotionEvent_getPointerCount(e); i++) {
+          place(e, i, x, y);
+          touch_.move(AMotionEvent_getPointerId(e, i), x, y, at);
+        }
+        break;
+      case AMOTION_EVENT_ACTION_UP: case AMOTION_EVENT_ACTION_POINTER_UP: touch_.up(AMotionEvent_getPointerId(e, which), at); break;
+      case AMOTION_EVENT_ACTION_CANCEL: touch_.cancel(at); break;
+    }
+    return true;
+  }
+
+  Touch touch_{monarch_x11::send, 12};
+  int timer_ = -1, width_ = 1, height_ = 1;
+  int32_t buttons_ = 0;
+};
+Hands g_hands;
+
+// ---- the game
+
+void makeDirectories(const std::string& path) {
+  for (size_t at = path.find('/', 1); at != std::string::npos; at = path.find('/', at + 1)) mkdir(path.substr(0, at).c_str(), 0700);
+}
+
+std::string readAsset(AAssetManager* assets, const std::string& name) {
+  AAsset* a = AAssetManager_open(assets, name.c_str(), AASSET_MODE_BUFFER);
+  if (!a) throw std::runtime_error("the app has no file " + name);
+  std::string s(size_t(AAsset_getLength64(a)), 0);
+  const int n = AAsset_read(a, s.data(), s.size());
+  AAsset_close(a);
+  if (n != int(s.size())) throw std::runtime_error("cannot read " + name + " in the app");
+  return s;
+}
+
+// Android can only load libraries from files, and the game wants to open its own.
+// `game/files` names all of them after one line that is another one in every build.
+void unpack(AAssetManager* assets, const std::string& to) {
+  std::istringstream list(readAsset(assets, "game/files"));
+  std::string build, name;
+  std::getline(list, build);
+  const std::string stamp = to + "/.unpacked";
+  char have[128] = {};
+  if (int fd = open(stamp.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+    if (read(fd, have, sizeof have - 1) < 0) have[0] = 0;
+    close(fd);
+  }
+  if (build == have) return;
+  std::vector<char> part(1 << 20);
+  while (std::getline(list, name)) {
+    const std::string path = to + "/" + name;
+    makeDirectories(path);
+    AAsset* a = AAssetManager_open(assets, ("game/" + name).c_str(), AASSET_MODE_STREAMING);
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
+    if (!a || fd < 0) throw std::runtime_error("cannot unpack " + name);
+    for (int n; (n = AAsset_read(a, part.data(), part.size())) != 0;)
+      if (n < 0 || write(fd, part.data(), size_t(n)) != n) throw std::runtime_error("cannot unpack " + name + ": " + strerror(errno));
+    close(fd);
+    AAsset_close(a);
+  }
+  int fd = open(stamp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (write(fd, build.data(), build.size()) != ssize_t(build.size())) throw std::runtime_error("cannot write " + stamp);
+  close(fd);
+}
+
+std::string replaced(std::string s, const std::vector<std::pair<std::string, std::string>>& values) {
+  for (auto& [name, value] : values)
+    for (size_t at; (at = s.find(name)) != std::string::npos;) s.replace(at, name.size(), value);
+  return s;
+}
+
+struct Start { AAssetManager* assets; std::string files; };
+
+// Lines of `game/start`: "height 720", "set NAME=value", "run <program>", "with <argument>",
+// "once <file of the game> <place in the home folder>" for settings that a player may change later.
+void startGame(const Start& s) {
+  const std::string game = s.files + "/game", home = s.files + "/home";
+  const int64_t began = now();
+  unpack(s.assets, game);
+  mkdir(home.c_str(), 0700);
+  fprintf(stderr, "monarch: files are ready after %lld ms\n", static_cast<long long>(now() - began));
+
+  std::vector<std::string> lines, arguments, environment{"HOME=" + home, "TMPDIR=" + home, "LANG=C", "DISPLAY=:0", "PATH=/usr/bin:/bin"};
+  std::istringstream text(readAsset(s.assets, "game/start"));
+  for (std::string line; std::getline(text, line);) lines.push_back(line);
+  int width, height, wanted = 720;
+  g_surface.size(width, height);
+  for (auto& l : lines) if (l.starts_with("height ")) wanted = atoi(l.c_str() + 7);
+  if (width < height) std::swap(width, height);  // the first window may come before the phone has turned
+  width = width * wanted / height & ~1;
+  height = wanted;
+  const std::vector<std::pair<std::string, std::string>> values{{"{width}", std::to_string(width)}, {"{height}", std::to_string(height)}, {"{game}", game}, {"{home}", home}};
+  for (auto& l : lines) {
+    if (l.starts_with("set ")) environment.push_back(replaced(l.substr(4), values));
+    if (l.starts_with("once ")) {
+      const size_t space = l.find(' ', 5);
+      const std::string to = home + "/" + l.substr(space + 1);
+      makeDirectories(to);
+      std::error_code ignored;
+      std::filesystem::copy_file(game + "/" + l.substr(5, space - 5), to, std::filesystem::copy_options::skip_existing, ignored);
+    }
+    if (l.starts_with("run ") || l.starts_with("with ")) arguments.push_back(replaced(l.substr(l.find(' ') + 1), values));
+  }
+  if (arguments.empty()) throw std::runtime_error("game/start does not say what to run");
+
+  monarch_x11::start(g_surface, width, height);
+  monarch_runtime::g_connectToDisplay = monarch_x11::connect;
+  g_running = true;
+  setenv("MONARCH_ROOT", (game + "/root").c_str(), 1);
+  if (chdir(home.c_str())) throw std::runtime_error("cannot enter " + home);
+  std::vector<char*> argv, envp;
+  for (auto& a : arguments) argv.push_back(a.data());
+  for (auto& e : environment) envp.push_back(e.data());
+  envp.push_back(nullptr);
+  argv.push_back(nullptr);
+  monarch_runtime::setModuleDirectory(game + "/modules");
+  monarch_runtime::loadProgram(arguments[0], int(arguments.size()), argv.data(), envp.data());
+  fprintf(stderr, "monarch: starting %s on a screen of %dx%d after %lld ms\n", arguments[0].c_str(), width, height, static_cast<long long>(now() - began));
+  monarch_runtime::runProgram();
+}
+
+void* gameThread(void* p) try {
+  pthread_setname_np(pthread_self(), "game");
+  startGame(*static_cast<Start*>(p));
+  return nullptr;
+} catch (std::exception& e) {
+  fprintf(stderr, "monarch: %s\n", e.what());
+  __android_log_print(ANDROID_LOG_ERROR, "monarch", "%s", e.what());
+  _exit(1);
+}
+
+// Lines of the log that tell whether the last run ended as it should.
+constexpr char kEnded[] = "monarch: the game ended with code ", kHidden[] = "monarch: not visible\n", kVisible[] = "monarch: visible\n";
+
+// The end of the last log if the game broke off while it was visible, else nothing.
+std::string brokenLog(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  std::string text{std::istreambuf_iterator<char>(f), {}};
+  const size_t visible = text.rfind(kVisible), hidden = text.rfind(kHidden);
+  if (visible == std::string::npos || text.find(kEnded) != std::string::npos || (hidden != std::string::npos && hidden > visible)) return {};
+  std::erase_if(text, [](char c) { return c != '\n' && (c < 32 || c > 126); });  // what Java takes as it is
+  return text.substr(text.size() - std::min<size_t>(text.size(), 60000));
+}
+
+// What the game prints goes to a file that a PC can fetch: adb pull <logs>/log.txt.
+void redirectOutput(const std::string& logs) {
+  rename((logs + "/log.txt").c_str(), (logs + "/log-before.txt").c_str());
+  int fd = open((logs + "/log.txt").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  dup2(fd, 1);
+  dup2(fd, 2);
+  close(fd);
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+}
+
+jobject call(JNIEnv* e, jobject o, const char* name, const char* signature) { return e->CallObjectMethod(o, e->GetMethodID(e->GetObjectClass(o), name, signature)); }
+
+// The size that places of fingers refer to. A window whose buffers have a size of their own only tells that one.
+void measure(ANativeActivity* a) {
+  JNIEnv* e = a->env;
+  jobject view = call(e, call(e, a->clazz, "getWindow", "()Landroid/view/Window;"), "getDecorView", "()Landroid/view/View;");
+  auto size = [&](const char* name) { return int(e->CallIntMethod(view, e->GetMethodID(e->GetObjectClass(view), name, "()I"))); };
+  const int width = size("getWidth"), height = size("getHeight");
+  if (width > 0 && height > 0) g_hands.resized(width, height);
+}
+
+// Lets the player send a text with another app.
+void share(ANativeActivity* a, const char* title, const std::string& text) {
+  JNIEnv* e = a->env;
+  jclass type = e->FindClass("android/content/Intent");
+  jobject intent = e->NewObject(type, e->GetMethodID(type, "<init>", "(Ljava/lang/String;)V"), e->NewStringUTF("android.intent.action.SEND"));
+  e->CallObjectMethod(intent, e->GetMethodID(type, "setType", "(Ljava/lang/String;)Landroid/content/Intent;"), e->NewStringUTF("text/plain"));
+  e->CallObjectMethod(intent, e->GetMethodID(type, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"), e->NewStringUTF("android.intent.extra.TEXT"), e->NewStringUTF(text.c_str()));
+  jobject chooser = e->CallStaticObjectMethod(type, e->GetStaticMethodID(type, "createChooser", "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"), intent, e->NewStringUTF(title));
+  e->CallVoidMethod(a->clazz, e->GetMethodID(e->GetObjectClass(a->clazz), "startActivity", "(Landroid/content/Intent;)V"), chooser);
+  if (e->ExceptionCheck()) { e->ExceptionDescribe(); e->ExceptionClear(); }
+}
+
+// Hides the bars of the system and uses the screen around the camera too.
+void useWholeScreen(ANativeActivity* a) {
+  JNIEnv* e = a->env;
+  auto callVoid = [&](jobject o, const char* name, const char* signature, auto... v) { e->CallVoidMethod(o, e->GetMethodID(e->GetObjectClass(o), name, signature), v...); };
+  jobject window = call(e, a->clazz, "getWindow", "()Landroid/view/Window;");
+  jobject attributes = call(e, window, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;");
+  e->SetIntField(attributes, e->GetFieldID(e->GetObjectClass(attributes), "layoutInDisplayCutoutMode", "I"), 1);  // LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+  callVoid(window, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", attributes);
+  if (jobject bars = call(e, window, "getInsetsController", "()Landroid/view/WindowInsetsController;")) {
+    jclass type = e->FindClass("android/view/WindowInsets$Type");
+    callVoid(bars, "setSystemBarsBehavior", "(I)V", 2);  // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    callVoid(bars, "hide", "(I)V", e->CallStaticIntMethod(type, e->GetStaticMethodID(type, "systemBars", "()I")));
+  }
+  if (e->ExceptionCheck()) { e->ExceptionDescribe(); e->ExceptionClear(); }
+}
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActivity* activity, void*, size_t) {
+  ANativeActivityCallbacks& on = *activity->callbacks;
+  on.onNativeWindowCreated = [](ANativeActivity* a, ANativeWindow* w) {
+    g_hands.resized(ANativeWindow_getWidth(w), ANativeWindow_getHeight(w));
+    measure(a);
+    g_surface.set(w);
+    monarch_x11::refresh();
+  };
+  on.onNativeWindowDestroyed = [](ANativeActivity*, ANativeWindow*) { g_surface.set(nullptr); };
+  on.onPause = [](ANativeActivity*) { monarch_pause_sound(true); fputs(kHidden, stderr); };
+  on.onResume = [](ANativeActivity* a) {
+    monarch_pause_sound(false);
+    if (!g_brokenLog.empty()) {  // the game starts when the player comes back from this
+      share(a, "The game broke off last time. Send its log?", std::exchange(g_brokenLog, {}));
+      return;
+    }
+    fputs(kVisible, stderr);
+    static bool started = false;
+    if (std::exchange(started, true)) return;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, size_t(64) << 20);  // recompiled functions keep their registers there
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, gameThread, new Start{a->assetManager, a->internalDataPath})) _exit(1);
+    pthread_detach(thread);
+  };
+  on.onContentRectChanged = [](ANativeActivity* a, const ARect*) { measure(a); };
+  on.onNativeWindowResized = [](ANativeActivity* a, ANativeWindow*) { measure(a); };
+  on.onInputQueueCreated = [](ANativeActivity*, AInputQueue* q) {
+    AInputQueue_attachLooper(q, ALooper_forThread(), ALOOPER_POLL_CALLBACK, [](int, int, void* q) {
+      auto* queue = static_cast<AInputQueue*>(q);
+      for (AInputEvent* e; AInputQueue_getEvent(queue, &e) >= 0;)
+        if (!AInputQueue_preDispatchEvent(queue, e)) AInputQueue_finishEvent(queue, e, g_hands.take(e));
+      return 1;
+    }, q);
+  };
+  on.onInputQueueDestroyed = [](ANativeActivity*, AInputQueue* q) { AInputQueue_detachLooper(q); };
+  on.onWindowFocusChanged = [](ANativeActivity* a, int focused) { if (focused) useWholeScreen(a); };
+  on.onDestroy = [](ANativeActivity*) { _exit(0); };  // the game cannot go on without its screen
+  ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
+
+  static bool started = false;
+  if (std::exchange(started, true)) return;
+  const std::string logs = activity->externalDataPath ? activity->externalDataPath : activity->internalDataPath;
+  g_brokenLog = brokenLog(logs + "/log.txt");
+  redirectOutput(logs);
+  monarch_runtime::g_onExit = [](int code) { fprintf(stderr, "%s%d\n", kEnded, code); };
+  g_hands.attach(ALooper_forThread());
+}

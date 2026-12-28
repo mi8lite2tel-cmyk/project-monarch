@@ -6,12 +6,14 @@ Monarch recompiles Linux x86-64 games into native ARM64 code before they run, so
 
 [Описание на русском](README.ru.md) | [Architecture (Russian)](docs/architecture.md)
 
-**Status: early research.** OpenTTD and the 3D game SuperTuxKart run whole and draw their windows, but only under QEMU and without sound. Nothing has run or been measured on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
+**Status: early research.** OpenTTD and the 3D game SuperTuxKart run whole, draw their windows and play sound, but only under QEMU. There is an Android app with OpenTTD inside; it has not run on a phone yet. The first Steam game is Brick Rigs (Unreal Engine 4), and the reference phone has a Snapdragon 888.
 
 What works today, tested under QEMU:
 
 - OpenTTD 13.4 and all 75 libraries it loads, C library included, are recompiled from unmodified x86-64 files. After months of game time every savegame is byte-identical to the original's.
 - The recompiled OpenTTD opens its window on a virtual Linux screen through its own SDL2 and X11 libraries, recompiled too. It reacts to the mouse and the keyboard, and seven screenshots taken between clicks match the original's in every pixel.
+- No X server is needed: `monarch-run` has a small one inside. On it OpenTTD gives the same seven screenshots, and SuperTuxKart races with Vulkan. Sound goes through a small ALSA library of our own; a test tone arrives bit by bit.
+- The Android app unpacks the game, shows it on the whole screen and turns fingers into a mouse. On Linux, with a stand-in for the phone, you can start a new game in OpenTTD by tapping.
 - A Vulkan bridge hands the calls of a recompiled program to the native ARM64 driver. A test picture matches the one of a native ARM64 program in every pixel, and the ready-made x86-64 program `vkcube` runs in a window.
 - SuperTuxKart 1.4, a 3D racing game, runs a race in a window through that bridge and answers to the keyboard. In the closest pair of screenshots 88% of the pixels match the original's to within 2 of 255; the rest is what the game picks at random or animates: rivals, rain, exhaust, sky. A whole race without graphics finishes too.
 - OpenTTD executes 1.5 to 1.6 times as many ARM64 instructions as the native ARM64 build of the same version. Box64 0.4.3 executes 2.1 to 4.6 times as many. Time on a phone has not been measured. [Details](docs/architecture.md)
@@ -70,11 +72,13 @@ tools/recompile.py build/monarchc modules /usr/games/openttd
 
 With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames; with `xvfb` and `imagemagick` it compares the pictures as well. The first run takes about ten minutes. With `supertuxkart` installed it also drives a race without graphics.
 
-Programs that draw with Vulkan need the bridge. `build-runner.sh` includes it when `libvulkan-dev` is installed; the program gets its own `libvulkan.so.1`:
+Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types.
+
+Programs that play sound or draw with Vulkan need the bridges. `build-runner.sh` includes it when `libvulkan-dev` is installed; the program gets its own `libvulkan.so.1` and `libasound.so.2`:
 
 ```sh
 bridge/build-guest.sh modules
-tools/recompile.py build/monarchc modules /usr/bin/vkcube "$PWD/modules/bridge/libvulkan.so.1"
+tools/recompile.py build/monarchc modules /usr/bin/vkcube "$PWD"/modules/bridge/*
 ```
 
 SuperTuxKart uses Vulkan with `--render-driver=vulkan` and needs an ARM64 system with a Vulkan driver in `QEMU_LD_PREFIX`. Without a graphics card a frame takes seconds under QEMU.
@@ -86,6 +90,15 @@ VULKAN_XML=/none MONARCH_LINKER=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_
 ANDROID_NDK=/path/to/ndk tests/android/run.sh build/monarchc android-test
 ```
 
+To put OpenTTD into an Android app (Android 11 or newer), install `openttd`, `openttd-opengfx`, `openttd-opensfx`, `aapt`, `apksigner`, `zipalign` and `android-framework-res`:
+
+```sh
+ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/openttd.sh build/monarchc app openttd.apk
+ANDROID_NDK=/path/to/ndk tests/app/run.sh openttd.apk app-test   # tries it on Linux
+```
+
+What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.txt`.
+
 ## What is in here
 
 | Path | Contents |
@@ -93,7 +106,8 @@ ANDROID_NDK=/path/to/ndk tests/android/run.sh build/monarchc android-test
 | `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end |
 | `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
 | `runner/` | `monarch-run`, which starts a recompiled program |
-| `bridge/` | Native libraries for recompiled programs; so far Vulkan, generated from `vk.xml` |
+| `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |
+| `android/` | The app: files, screen, fingers, APK |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | `recompile.py` for a program with all its libraries, `count` to count executed ARM64 instructions |
 | `docs/architecture.md` | The design, its measurements and known weak spots |

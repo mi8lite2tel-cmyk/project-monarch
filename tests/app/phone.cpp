@@ -1,0 +1,198 @@
+// Stands in for the parts of Android that android/main.cpp uses, so that the app
+// runs on Linux under QEMU: the files of an APK are a folder, the screen is a
+// file and fingers come from a pipe (tests/common/screen.py knows both).
+// Usage: phone <folder with assets> <folder for the app> <width> <height> <text at the end of the log>
+#include <android/asset_manager.h>
+#include <android/input.h>
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_activity.h>
+#include <android/native_window.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
+// ---- the screen: the phone scales the picture, the file keeps the size that the app gave it
+
+struct ANativeWindow { int width, height; int bufferWidth, bufferHeight; std::vector<uint32_t> buffer; uint32_t* file; bool locked; };
+static ANativeWindow g_window;
+
+void ANativeWindow_acquire(ANativeWindow*) {}
+void ANativeWindow_release(ANativeWindow*) {}
+int32_t ANativeWindow_getWidth(ANativeWindow* w) { return w->bufferWidth ? w->bufferWidth : w->width; }
+int32_t ANativeWindow_getHeight(ANativeWindow* w) { return w->bufferHeight ? w->bufferHeight : w->height; }
+int32_t ANativeWindow_setBuffersGeometry(ANativeWindow* w, int32_t width, int32_t height, int32_t) { return w->bufferWidth = width, w->bufferHeight = height, 0; }
+int32_t ANativeWindow_lock(ANativeWindow* w, ANativeWindow_Buffer* b, ARect*) {
+  if (w->locked) abort();
+  w->locked = true;
+  const int stride = w->bufferWidth + 32;  // on a phone it is not the width either
+  w->buffer.assign(size_t(stride) * size_t(w->bufferHeight), 0xffff00ff);
+  *b = {w->bufferWidth, w->bufferHeight, stride, WINDOW_FORMAT_RGBX_8888, w->buffer.data(), {}};
+  return 0;
+}
+int32_t ANativeWindow_unlockAndPost(ANativeWindow* w) {
+  if (!w->locked) abort();
+  __atomic_fetch_add(&w->file[2], 1, __ATOMIC_SEQ_CST);
+  w->file[0] = uint32_t(w->bufferWidth);
+  w->file[1] = uint32_t(w->bufferHeight);
+  for (int y = 0; y < w->bufferHeight; y++) for (int x = 0; x < w->bufferWidth; x++) {
+    const uint32_t c = w->buffer[size_t(y) * size_t(w->bufferWidth + 32) + size_t(x)];
+    w->file[4 + y * w->bufferWidth + x] = (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff);
+  }
+  __atomic_fetch_add(&w->file[2], 1, __ATOMIC_SEQ_CST);
+  w->locked = false;
+  return 0;
+}
+
+// ---- files of the app
+
+struct AAssetManager { std::string folder; };
+struct AAsset { FILE* f; };
+AAsset* AAssetManager_open(AAssetManager* m, const char* name, int) {
+  FILE* f = fopen((m->folder + "/" + name).c_str(), "rb");
+  return f ? new AAsset{f} : nullptr;
+}
+int AAsset_read(AAsset* a, void* to, size_t size) { return int(fread(to, 1, size, a->f)); }
+off64_t AAsset_getLength64(AAsset* a) {
+  struct stat s;
+  return fstat(fileno(a->f), &s) ? -1 : s.st_size;
+}
+void AAsset_close(AAsset* a) { fclose(a->f); delete a; }
+
+// ---- the loop of the main thread
+
+struct Watch { ALooper_callbackFunc call; void* data; };
+static std::map<int, Watch> g_watches;
+ALooper* ALooper_forThread() { return reinterpret_cast<ALooper*>(&g_watches); }
+int ALooper_addFd(ALooper*, int fd, int, int, ALooper_callbackFunc call, void* data) { return g_watches[fd] = {call, data}, 1; }
+
+struct AInputEvent { int type, source, action, code, x, y; int64_t time; };
+struct AInputQueue { std::deque<AInputEvent> events; ALooper_callbackFunc call; void* data; int finished; };
+static AInputQueue g_queue;
+void AInputQueue_attachLooper(AInputQueue* q, ALooper*, int, ALooper_callbackFunc call, void* data) { q->call = call; q->data = data; }
+void AInputQueue_detachLooper(AInputQueue* q) { q->call = nullptr; }
+int32_t AInputQueue_getEvent(AInputQueue* q, AInputEvent** e) {
+  if (q->events.empty()) return -1;
+  return *e = &q->events.front(), 0;
+}
+int32_t AInputQueue_preDispatchEvent(AInputQueue*, AInputEvent*) { return 0; }
+void AInputQueue_finishEvent(AInputQueue* q, AInputEvent*, int) { q->events.pop_front(); q->finished++; }
+int32_t AInputEvent_getType(const AInputEvent* e) { return e->type; }
+int32_t AInputEvent_getSource(const AInputEvent* e) { return e->source; }
+int32_t AKeyEvent_getAction(const AInputEvent* e) { return e->action; }
+int32_t AKeyEvent_getScanCode(const AInputEvent* e) { return e->code; }
+int32_t AKeyEvent_getKeyCode(const AInputEvent*) { return 0; }
+int32_t AMotionEvent_getAction(const AInputEvent* e) { return e->action; }
+int32_t AMotionEvent_getButtonState(const AInputEvent*) { return 0; }
+size_t AMotionEvent_getPointerCount(const AInputEvent*) { return 1; }
+int32_t AMotionEvent_getPointerId(const AInputEvent*, size_t) { return 0; }
+float AMotionEvent_getX(const AInputEvent* e, size_t) { return float(e->x); }
+float AMotionEvent_getY(const AInputEvent* e, size_t) { return float(e->y); }
+float AMotionEvent_getAxisValue(const AInputEvent*, int32_t, size_t) { return 0; }
+int64_t AMotionEvent_getEventTime(const AInputEvent* e) { return e->time; }
+
+void ANativeActivity_setWindowFlags(ANativeActivity*, uint32_t, uint32_t) {}
+int __android_log_print(int, const char*, const char* format, ...) {
+  va_list v;
+  va_start(v, format);
+  int n = vfprintf(stderr, format, v);
+  va_end(v);
+  return n;
+}
+
+// ---- the few Java methods: every object and class is the same, methods go by their names
+
+static jobject anything() { static int o; return reinterpret_cast<jobject>(&o); }
+static JNINativeInterface javaFunctions() {
+  JNINativeInterface f = {};
+  f.GetObjectClass = [](JNIEnv*, jobject) { return static_cast<jclass>(anything()); };
+  f.FindClass = [](JNIEnv*, const char*) { return static_cast<jclass>(anything()); };
+  f.GetMethodID = [](JNIEnv*, jclass, const char* name, const char*) { return reinterpret_cast<jmethodID>(const_cast<char*>(name)); };
+  f.GetStaticMethodID = f.GetMethodID;
+  f.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jfieldID>(anything()); };
+  f.SetIntField = [](JNIEnv*, jobject, jfieldID, jint) {};
+  f.CallObjectMethodV = [](JNIEnv*, jobject, jmethodID, va_list) { return anything(); };
+  f.CallVoidMethodV = [](JNIEnv*, jobject, jmethodID, va_list) {};
+  f.CallStaticIntMethodV = [](JNIEnv*, jclass, jmethodID, va_list) { return jint(7); };
+  f.CallIntMethodV = [](JNIEnv*, jobject, jmethodID m, va_list) {
+    const char* name = reinterpret_cast<const char*>(m);
+    return jint(!strcmp(name, "getWidth") ? g_window.width : !strcmp(name, "getHeight") ? g_window.height : 0);
+  };
+  f.NewStringUTF = [](JNIEnv*, const char* s) { fprintf(stderr, "text for Java: %.200s\n", s); return static_cast<jstring>(anything()); };
+  f.NewObjectV = [](JNIEnv*, jclass, jmethodID, va_list) { return anything(); };
+  f.CallStaticObjectMethodV = [](JNIEnv*, jclass, jmethodID, va_list) { return anything(); };
+  f.ExceptionCheck = [](JNIEnv*) { return jboolean(0); };
+  return f;
+}
+
+// "motion x y", "button 1 down", "key code down" in pixels of the picture become fingers and keys of the phone.
+static void act(const char* line) {
+  static int x, y;
+  char kind[16];
+  int a, b;
+  if (sscanf(line, "%15s %d %d", kind, &a, &b) != 3) return;
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  const int64_t now = int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  if (!strcmp(kind, "motion")) x = a * g_window.width / g_window.bufferWidth, y = b * g_window.height / g_window.bufferHeight;
+  if (!strcmp(kind, "button")) g_queue.events.push_back({AINPUT_EVENT_TYPE_MOTION, AINPUT_SOURCE_TOUCHSCREEN, b ? AMOTION_EVENT_ACTION_DOWN : AMOTION_EVENT_ACTION_UP, 0, x, y, now});
+  if (!strcmp(kind, "key")) g_queue.events.push_back({AINPUT_EVENT_TYPE_KEY, AINPUT_SOURCE_KEYBOARD, b ? AKEY_EVENT_ACTION_DOWN : AKEY_EVENT_ACTION_UP, a, 0, 0, now});
+}
+
+int main(int argc, char** argv) {
+  if (argc != 5) return 2;
+  const std::string folder = argv[2];
+  g_window.width = atoi(argv[3]);
+  g_window.height = atoi(argv[4]);
+  const size_t size = 16 + size_t(g_window.width) * size_t(g_window.height) * 4;
+  int file = open((folder + "/screen").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (file < 0 || ftruncate(file, off_t(size))) return 2;
+  g_window.file = static_cast<uint32_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+  mkfifo((folder + "/input").c_str(), 0600);
+  int input = open((folder + "/input").c_str(), O_RDWR | O_CLOEXEC);
+
+  static AAssetManager assets{argv[1]};
+  static ANativeActivityCallbacks callbacks = {};
+  static JNINativeInterface java = javaFunctions();
+  static JNIEnv env;
+  env.functions = &java;
+  static ANativeActivity activity = {};
+  activity.callbacks = &callbacks;
+  activity.env = &env;
+  activity.clazz = anything();
+  activity.assetManager = &assets;
+  activity.internalDataPath = activity.externalDataPath = folder.c_str();
+  ANativeActivity_onCreate(&activity, nullptr, 0);
+  callbacks.onResume(&activity);
+  callbacks.onInputQueueCreated(&activity, &g_queue);
+  callbacks.onNativeWindowCreated(&activity, &g_window);
+  callbacks.onWindowFocusChanged(&activity, 1);
+
+  for (std::string line;;) {
+    std::vector<pollfd> wait{{input, POLLIN, 0}};
+    for (auto& [fd, w] : g_watches) wait.push_back({fd, POLLIN, 0});
+    if (poll(wait.data(), wait.size(), -1) < 0) continue;
+    for (size_t i = 1; i < wait.size(); i++) if (wait[i].revents) g_watches[wait[i].fd].call(wait[i].fd, ALOOPER_EVENT_INPUT, g_watches[wait[i].fd].data);
+    for (char c; wait[0].revents && read(input, &c, 1) == 1;) {
+      if (c != '\n') { line += c; continue; }
+      if (line == "background 1 0") callbacks.onPause(&activity), callbacks.onNativeWindowDestroyed(&activity, &g_window);
+      else if (line == "background 0 0") g_window.bufferWidth = g_window.bufferHeight = 0, callbacks.onResume(&activity), callbacks.onNativeWindowCreated(&activity, &g_window);
+      else act(line.c_str());
+      line.clear();
+      if (!g_queue.events.empty() && g_queue.call) g_queue.call(0, ALOOPER_EVENT_INPUT, g_queue.data);
+      break;
+    }
+  }
+}

@@ -1,0 +1,54 @@
+// Fingers as a mouse, for games that know nothing else:
+//   tap                     click
+//   one finger moves        drag with the left button
+//   two fingers tap         right click
+//   two fingers move        drag with the right button (many games scroll that way)
+//   two fingers spread      wheel
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <vector>
+
+#include "../bridge/x11/server.h"
+
+class Touch {
+ public:
+  using Send = std::function<void(const monarch_x11::Input&)>;
+  // `slop`: how far a finger may slip and still count as resting, in pixels of the game.
+  Touch(Send send, int slop) : send_(std::move(send)), slop_(slop) {}
+
+  // Times are in milliseconds.
+  void down(int finger, int x, int y, int64_t now);
+  void move(int finger, int x, int y, int64_t now);
+  void up(int finger, int64_t now);
+  void cancel(int64_t now);
+  // Has to be called at the time that next() returns; -1: not needed.
+  void tick(int64_t now);
+  int64_t next() const;
+
+ private:
+  enum class Is { Free, Undecided, Dragging, TwoUndecided, TwoDragging, Pinching, Over };
+  struct Point { int x, y; };
+  static constexpr int64_t kDecide = 100;  // a second finger that comes later is another gesture
+  static constexpr int64_t kPress = 60;    // games that only look once per picture have to see a click
+
+  Point middle() const;
+  double spread() const;
+  void pointer(Point p) { send_({monarch_x11::Input::Motion, p.x, p.y}); }
+  void button(int code, bool down) { send_({monarch_x11::Input::Button, 0, 0, code, down}); }
+  void press(int code, int64_t now);
+  void release(int64_t now);
+  void changed(int64_t now);
+
+  Send send_;
+  int slop_;
+  std::map<int, Point> fingers_;
+  Is is_ = Is::Free;
+  Point start_ = {};
+  double startSpread_ = 0;
+  int64_t since_ = 0;
+  int held_ = 0;              // button, 0: none
+  int64_t pressed_ = 0;       // since when
+  int64_t releaseAt_ = -1;
+};

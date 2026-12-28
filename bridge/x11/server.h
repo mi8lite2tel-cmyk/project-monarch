@@ -1,0 +1,44 @@
+// A small X server inside monarch-run. A phone has no X11, but Linux games draw
+// their windows with it, so the game talks to this one over an ordinary X11
+// connection. Its own libX11 or libxcb stays as it is.
+#pragma once
+#include <cstdint>
+
+namespace monarch_x11 {
+
+// Where the windows go: the surface of an Android app, or a file in a test.
+class Screen {
+ public:
+  virtual ~Screen() = default;
+  // One finished picture of the main window, 0x00RRGGBB, `stride` pixels to a line.
+  // It is never larger than the screen. Called by the thread of the server.
+  virtual void show(const uint32_t* pixels, int width, int height, int stride) = 0;
+  // The ANativeWindow that Vulkan draws into.
+  virtual void* nativeWindow() { return nullptr; }
+};
+
+struct Input {
+  enum Kind { Motion, Move, Button, Key, Close } kind;
+  int x = 0, y = 0;   // Motion: place in the main window; Move: how far
+  int code = 0;       // Button: 1 left, 2 middle, 3 right, 4 and 5 wheel; Key: number from linux/input-event-codes.h
+  bool down = false;
+};
+
+// Starts the server and its thread. The screen has to stay.
+void start(Screen&, int width, int height);
+// The other end of a new connection, or -1. Does what connect() to an X server would.
+int connect();
+void send(const Input&);
+// The size of a window; false: there is none with this number.
+bool windowSize(uint32_t window, int& width, int& height);
+Screen& screen();
+// The size of the picture: that of the main window, or of the whole screen without one.
+void pictureSize(int& width, int& height);
+// Shows the last picture again, for example because the surface of the app is a new one.
+void refresh();
+
+// For tests, "1280x720:<directory>": the screen is the file `screen` there, and
+// the pipe `input` takes lines like "motion 640 360", "move -5 0", "button 1 1", "key 30 0", "close 0 0".
+void startInDirectory(const char* setting);
+
+}  // namespace monarch_x11

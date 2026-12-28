@@ -9,8 +9,10 @@
 #include <sched.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -21,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <vector>
 
 #include "internal.h"
@@ -37,6 +40,8 @@ void writeProfile() {
 // ---- threads
 
 Bridge g_bridges[kBridgeCount];
+int (*g_connectToDisplay)() = nullptr;
+void (*g_onExit)(int) = nullptr;
 
 // The code that is running keeps its registers in the processor or on the ARM
 // stack, so the function gets a state of its own.
@@ -388,6 +393,28 @@ int64_t select(uint64_t n, uint64_t r, uint64_t w, uint64_t x, uint64_t timeout)
   return result;
 }
 
+int64_t connectTo(uint64_t fd, uint64_t address, uint64_t size) {
+  // The place of display :0, as a file or as an abstract name.
+  static constexpr std::string_view kDisplay = "/tmp/.X11-unix/X0";
+  auto* a = reinterpret_cast<const sockaddr_un*>(address);
+  constexpr size_t kPath = offsetof(sockaddr_un, sun_path);
+  if (g_connectToDisplay && size > kPath && a->sun_family == AF_UNIX) {
+    std::string_view path{a->sun_path, std::min<size_t>(size, sizeof *a) - kPath};
+    if (!path[0]) path.remove_prefix(1);
+    if (path.substr(0, path.find('\0')) == kDisplay) {
+      int ours = g_connectToDisplay();
+      if (ours < 0) return -ECONNREFUSED;
+      // It takes the place of the socket the program made, with the same flags.
+      int64_t flags = hostCall(SYS_fcntl, fd, F_GETFL), kept = hostCall(SYS_fcntl, fd, F_GETFD);
+      hostCall(SYS_fcntl, uint64_t(ours), F_SETFL, uint64_t(flags));
+      int64_t r = flags < 0 ? flags : hostCall(SYS_dup3, uint64_t(ours), fd, kept & FD_CLOEXEC ? O_CLOEXEC : 0);
+      close(ours);
+      return r < 0 ? r : 0;
+    }
+  }
+  return hostCall(SYS_connect, fd, address, size);
+}
+
 int64_t archControl(GuestState* s, uint64_t code, uint64_t address) {
   auto put = [&](uint64_t v) { memcpy(reinterpret_cast<void*>(address), &v, 8); return 0; };
   switch (code) {
@@ -424,7 +451,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     // Equal except for the number.
     SAME(read) SAME(write) SAME(close) SAME(lseek) SAME(ioctl) SAME(pread64) SAME(pwrite64) SAME(readv) SAME(writev) SAME(preadv) SAME(pwritev)
     SAME(preadv2) SAME(pwritev2) SAME(sched_yield) SAME(mremap) SAME(msync) SAME(mincore) SAME(madvise) SAME(shmget) SAME(shmat) SAME(shmctl) SAME(shmdt)
-    SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket) SAME(connect)
+    SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket)
     SAME(accept) SAME(accept4) SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown) SAME(bind)
     SAME(listen) SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
     SAME(semget) SAME(semop) SAME(semctl) SAME(semtimedop) SAME(flock) SAME(fsync) SAME(fdatasync) SAME(truncate) SAME(ftruncate) SAME(getcwd)
@@ -449,6 +476,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::open: return hostCall(SYS_openat, kHere, realPath(a), openFlags(b, true), c);
     case x86::creat: return hostCall(SYS_openat, kHere, a, O_CREAT | O_WRONLY | O_TRUNC, b);
     case x86::statx: return hostCall(SYS_statx, a, realPath(b), c, d, e);
+    case x86::connect: return connectTo(a, b, c);
     case x86::openat: return hostCall(SYS_openat, a, realPath(b), openFlags(c, true), d);
     case x86::access: return hostCall(SYS_faccessat, kHere, realPath(a), b);
     case x86::pipe: return hostCall(SYS_pipe2, a, 0);
@@ -509,6 +537,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::exit: endThread(a);
     case x86::exit_group:
       writeProfile();
+      if (g_onExit) g_onExit(int(a));
       for (;;) hostCall(SYS_exit_group, a);
     case x86::tgkill:
       writeProfile();  // a program that crashed ends itself this way

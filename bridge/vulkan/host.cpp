@@ -5,15 +5,19 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "../../runtime/internal.h"
+#include "../x11/server.h"
 
 using namespace monarch_runtime;
 
@@ -37,12 +41,19 @@ template <class R, class... A> uint64_t call(R (*f)(A...), const uint64_t* a) { 
 enum : uint32_t { kXlibSurface = kCommands, kXcbSurface, kXlibSupport, kXcbSupport, kNotFound = ~0u };  // as in guest.c
 
 struct XcbConnection;
-struct XcbSurface { VkStructureType type; const void* next; VkFlags flags; XcbConnection* connection; uint32_t window; };
+#ifdef __ANDROID__
+constexpr char kNativeSurface[] = "VK_KHR_android_surface", kCreateSurface[] = "vkCreateAndroidSurfaceKHR";
+struct NativeSurface { VkStructureType type; const void* next; VkFlags flags; void* window; };
+#else
+constexpr char kNativeSurface[] = "VK_KHR_xcb_surface", kCreateSurface[] = "vkCreateXcbSurfaceKHR";
+struct NativeSurface { VkStructureType type; const void* next; VkFlags flags; XcbConnection* connection; uint32_t window; };
+#endif
+bool isX11Surface(std::string_view extension) { return extension == "VK_KHR_xlib_surface" || extension == "VK_KHR_xcb_surface"; }
 
 struct Driver {
   PFN_vkGetInstanceProcAddr find = nullptr;
   std::atomic<PFN_vkVoidFunction> functions[kCommands] = {};
-  std::atomic<VkResult (*)(VkInstance, const XcbSurface*, const VkAllocationCallbacks*, VkSurfaceKHR*)> createSurface = nullptr;
+  std::atomic<VkResult (*)(VkInstance, const NativeSurface*, const VkAllocationCallbacks*, VkSurfaceKHR*)> createSurface = nullptr;
   std::atomic<VkBool32 (*)(VkPhysicalDevice, uint32_t, XcbConnection*, uint32_t)> canPresent = nullptr;
   std::unordered_map<std::string_view, uint32_t> numbers;
 
@@ -59,7 +70,7 @@ struct Driver {
   void learn(VkInstance instance) {
     for (uint32_t i = 0; i < kCommands; i++) if (auto f = find(instance, kNames[i])) functions[i] = f;
     if (!instance) return;
-    if (auto f = find(instance, "vkCreateXcbSurfaceKHR")) createSurface = reinterpret_cast<decltype(createSurface.load())>(f);
+    if (auto f = find(instance, kCreateSurface)) createSurface = reinterpret_cast<decltype(createSurface.load())>(f);
     if (auto f = find(instance, "vkGetPhysicalDeviceXcbPresentationSupportKHR")) canPresent = reinterpret_cast<decltype(canPresent.load())>(f);
   }
 
@@ -125,14 +136,13 @@ uint64_t createInstance(const uint64_t* a) {
     last->pNext = copy;
     last = copy;
   }
-  // Windows of both X11 libraries are drawn through XCB.
   std::vector<const char*> extensions;
-  bool xcb = false;
+  bool windows = false;
   for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
     std::string_view name = info.ppEnabledExtensionNames[i];
-    if (name == "VK_KHR_xlib_surface" || name == "VK_KHR_xcb_surface") {
-      if (std::exchange(xcb, true)) continue;
-      name = "VK_KHR_xcb_surface";
+    if (isX11Surface(name)) {
+      if (std::exchange(windows, true)) continue;
+      name = kNativeSurface;
     }
     extensions.push_back(name.data());
   }
@@ -163,27 +173,136 @@ uint64_t findFunction(uint32_t finder, const uint64_t* a) {
   return n;
 }
 
-// ---- windows: the number of a window means the same on every connection to the X server
+// ---- windows
+// With an X server of the system: the number of a window means the same on every
+// connection to it. With the one inside monarch-run (bridge/x11) the driver does
+// not know the windows of the program. They are drawn to the native window of the screen.
 
-XcbConnection* connection() {
-  static XcbConnection* c = [] {
-    void* library = dlopen("libxcb.so.1", RTLD_NOW);
-    auto connect = library ? reinterpret_cast<XcbConnection* (*)(const char*, int*)>(dlsym(library, "xcb_connect")) : nullptr;
-    if (!connect) fail("no libxcb.so.1 for a Vulkan window", 0);
-    return connect(nullptr, nullptr);
-  }();
-  return c;
+bool ownScreen() { return g_connectToDisplay; }
+
+#ifdef __ANDROID__
+uint64_t createSurfaceFor(VkInstance instance, uint32_t, VkSurfaceKHR* out) {
+  auto* window = ownScreen() ? monarch_x11::screen().nativeWindow() : nullptr;
+  if (!window) return uint64_t(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR);
+  NativeSurface info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, nullptr, 0, window};
+  return uint64_t(driver().createSurface.load()(instance, &info, nullptr, out));
 }
+uint64_t canPresent(const uint64_t*) { return VK_TRUE; }
+#else
+struct Xcb {
+  void* library = dlopen("libxcb.so.1", RTLD_NOW);
+  XcbConnection* connection = nullptr;
+  template <class F> F* get(const char* name) {
+    auto* f = library ? reinterpret_cast<F*>(dlsym(library, name)) : nullptr;
+    if (!f) fail("no libxcb.so.1 for a Vulkan window", 0);
+    return f;
+  }
+  // A program on the X server inside monarch-run is a test: its picture goes to a window of this X server.
+  Xcb() { connection = get<XcbConnection*(const char*, int*)>("xcb_connect")(ownScreen() ? getenv("MONARCH_SCREEN_DISPLAY") : nullptr, nullptr); }
 
-uint64_t createSurface(const uint64_t* a) {
-  auto create = driver().createSurface.load();
-  if (!create) return uint64_t(VK_ERROR_EXTENSION_NOT_PRESENT);
-  XcbSurface info{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR, nullptr, 0, connection(), uint32_t(a[1])};
-  return uint64_t(create(take<VkInstance>(a[0]), &info, nullptr, take<VkSurfaceKHR*>(a[2])));
+  uint32_t createWindow(int width, int height) {
+    struct Screens { const uint32_t* first; int left, index; };  // the number of the root window comes first
+    struct Cookie { unsigned sequence; };
+    const uint32_t root = *get<Screens(const void*)>("xcb_setup_roots_iterator")(get<const void*(XcbConnection*)>("xcb_get_setup")(connection)).first;
+    const uint32_t window = get<uint32_t(XcbConnection*)>("xcb_generate_id")(connection);
+    get<Cookie(XcbConnection*, uint8_t, uint32_t, uint32_t, int16_t, int16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint32_t, uint32_t, const void*)>("xcb_create_window")(
+        connection, 0, window, root, 0, 0, uint16_t(width), uint16_t(height), 0, 1, 0, 0, nullptr);
+    get<Cookie(XcbConnection*, uint32_t)>("xcb_map_window")(connection, window);
+    get<int(XcbConnection*)>("xcb_flush")(connection);
+    return window;
+  }
+};
+Xcb& xcb() { static Xcb x; return x; }
+
+uint64_t createSurfaceFor(VkInstance instance, uint32_t window, VkSurfaceKHR* out) {
+  int width, height;
+  if (ownScreen()) {
+    if (!monarch_x11::windowSize(window, width, height)) return uint64_t(VK_ERROR_SURFACE_LOST_KHR);
+    window = xcb().createWindow(width, height);
+  }
+  NativeSurface info{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR, nullptr, 0, xcb().connection, window};
+  return uint64_t(driver().createSurface.load()(instance, &info, nullptr, out));
 }
 uint64_t canPresent(const uint64_t* a) {
   auto ask = driver().canPresent.load();
-  return ask ? ask(take<VkPhysicalDevice>(a[0]), uint32_t(a[1]), connection(), uint32_t(a[2])) : VK_FALSE;
+  if (ownScreen()) return VK_TRUE;
+  return ask ? ask(take<VkPhysicalDevice>(a[0]), uint32_t(a[1]), xcb().connection, uint32_t(a[2])) : VK_FALSE;
+}
+#endif
+
+// Which window of the program a surface belongs to.
+std::mutex g_surfacesBusy;
+std::unordered_map<uint64_t, uint32_t> g_surfaces;
+
+uint64_t createSurface(const uint64_t* a) {
+  if (!driver().createSurface.load()) return uint64_t(VK_ERROR_EXTENSION_NOT_PRESENT);
+  auto* out = take<VkSurfaceKHR*>(a[2]);
+  uint64_t result = createSurfaceFor(take<VkInstance>(a[0]), uint32_t(a[1]), out);
+  if (int32_t(result) != VK_SUCCESS) return result;
+  std::lock_guard lock(g_surfacesBusy);
+  g_surfaces[reinterpret_cast<uint64_t>(*out)] = uint32_t(a[1]);
+  return result;
+}
+
+// What the program has to see is its window, not the screen of the phone: the size
+// it gave the window, and no rotation. Programs for a desktop take the rotation
+// they find here for their own picture without turning it; so Android has to.
+void describe(uint64_t surface, VkSurfaceCapabilitiesKHR& c) {
+  int width, height;
+  {
+    std::lock_guard lock(g_surfacesBusy);
+    auto s = g_surfaces.find(surface);
+    if (s == g_surfaces.end() || !monarch_x11::windowSize(s->second, width, height)) return;
+  }
+  c.currentExtent = {uint32_t(width), uint32_t(height)};
+  c.supportedTransforms = c.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+  c.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+}
+
+uint64_t createSwapchain(const uint64_t* a) {
+  VkSwapchainCreateInfoKHR info = *take<const VkSwapchainCreateInfoKHR*>(a[1]);
+#ifdef __ANDROID__
+  info.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;  // not every version of Android knows the other one
+#endif
+  const uint64_t changed[] = {a[0], number(&info), 0, a[3]};
+  return callDriver(k_vkCreateSwapchainKHR, driver().functions[k_vkCreateSwapchainKHR], changed);
+}
+
+// The program finds the extensions for X11 windows where the driver has one for its own kind.
+uint64_t listExtensions(const uint64_t* a) {
+  auto list = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(driver().functions[k_vkEnumerateInstanceExtensionProperties].load());
+  auto* layer = take<const char*>(a[0]);
+  auto* count = take<uint32_t*>(a[1]);
+  auto* out = take<VkExtensionProperties*>(a[2]);
+  if (layer) return uint64_t(list(layer, count, out));
+  uint32_t n = 0;
+  if (VkResult r = list(nullptr, &n, nullptr)) return uint64_t(r);
+  std::vector<VkExtensionProperties> all(n);
+  if (VkResult r = list(nullptr, &n, all.data()); r < 0) return uint64_t(r);
+  all.resize(n);
+  if (std::erase_if(all, [](auto& e) { return !strcmp(e.extensionName, kNativeSurface); })) {
+    std::erase_if(all, [](auto& e) { return isX11Surface(e.extensionName); });
+    all.push_back({"VK_KHR_xlib_surface", 6});
+    all.push_back({"VK_KHR_xcb_surface", 6});
+  }
+  if (!out) return *count = uint32_t(all.size()), VK_SUCCESS;
+  *count = std::min(*count, uint32_t(all.size()));
+  std::copy_n(all.begin(), *count, out);
+  return *count < all.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+uint64_t callForScreen(uint32_t function, PFN_vkVoidFunction f, const uint64_t* a) {
+  if (function == k_vkCreateSwapchainKHR) return createSwapchain(a);
+  uint64_t result = callDriver(function, f, a);
+  switch (function) {
+    case k_vkGetPhysicalDeviceSurfaceCapabilitiesKHR: if (!result) describe(a[1], *take<VkSurfaceCapabilitiesKHR*>(a[2])); break;
+    case k_vkGetPhysicalDeviceSurfaceCapabilities2KHR:
+      if (!result) describe(reinterpret_cast<uint64_t>(take<const VkPhysicalDeviceSurfaceInfo2KHR*>(a[1])->surface), take<VkSurfaceCapabilities2KHR*>(a[2])->surfaceCapabilities);
+      break;
+    // Android says so for every picture that it has to turn. Programs would start over each time.
+    case k_vkAcquireNextImageKHR: case k_vkAcquireNextImage2KHR: case k_vkQueuePresentKHR: if (int32_t(result) == VK_SUBOPTIMAL_KHR) result = VK_SUCCESS; break;
+  }
+  return result;
 }
 
 uint64_t onCall(uint32_t function, const uint64_t* a) {
@@ -196,10 +315,11 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
     case k_vkCreateDebugReportCallbackEXT: result = createWithCallback<VkDebugReportCallbackCreateInfoEXT>(function, a); break;
     case kXlibSurface: case kXcbSurface: result = createSurface(a); break;
     case kXlibSupport: case kXcbSupport: result = canPresent(a); break;
+    case k_vkEnumerateInstanceExtensionProperties: result = listExtensions(a); break;
     default:
       PFN_vkVoidFunction f = function < kCommands ? driver().functions[function].load(std::memory_order_relaxed) : nullptr;
       if (!f) fail("the driver does not have Vulkan function", function);
-      result = callDriver(function, f, a);
+      result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
   }
   t_arguments = outer;
   return result;
