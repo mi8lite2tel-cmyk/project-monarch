@@ -74,6 +74,12 @@ tools/recompile.py build/monarchc modules /usr/games/openttd
 
 With the packages `openttd` and `openttd-opengfx` installed, `ctest` also plays OpenTTD and compares the savegames; with `xvfb` and `imagemagick` it compares the pictures as well. The first run takes about ten minutes. With `supertuxkart` installed it also drives a race without graphics.
 
+With the package `liblld-20-dev`, `monarchc` can also do all of this itself: it finds the libraries, links the results and, if it was stopped, goes on where it was. This is how a game gets translated on the phone.
+
+```sh
+build/monarchc --install modules --builtins "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)" --target aarch64-linux-gnu /usr/games/openttd
+```
+
 Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types.
 
 With `MONARCH_CACHE=<folder>`, `recompile.py` keeps finished libraries there and reuses them for other programs. The tests share `build/cache` this way. The folder grows with every change of the compiler and can be deleted at any time.

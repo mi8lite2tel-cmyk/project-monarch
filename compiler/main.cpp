@@ -2,22 +2,36 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "emit.h"
+#ifdef MONARCH_INSTALL
+#include "install.h"
+#endif
 
 using namespace monarch;
 
 static int usage() {
   fputs("usage: monarchc <x86-64 ELF> [-o DIR] [--target TRIPLE] [--cpu CPU] [--jobs N]\n"
         "                [--memory=tso|relaxed] [--misaligned FILE] [--needs CONTRACTS]... [--program] [--keep-flags] [--junk] [--dump-ir] [--print-hash]\n"
-        "Without -o the file is only analysed and a coverage report is printed.\n", stderr);
+        "Without -o the file is only analysed and a coverage report is printed.\n"
+#ifdef MONARCH_INSTALL
+        "       monarchc --install MODULES --builtins LIBRARY [--root DIR] [--target TRIPLE] [--jobs N] <program>...\n"
+        "Translates programs with all their libraries, as the phone does.\n"
+#endif
+        , stderr);
   return 2;
 }
 
 int main(int argc, char** argv) try {
   std::string input;
+  std::vector<std::string> inputs;
   BuildOptions o;
+#ifdef MONARCH_INSTALL
+  InstallOptions install;
+#endif
   bool printHash = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -28,26 +42,38 @@ int main(int argc, char** argv) try {
     else if (a == "--jobs") o.jobs = std::stoul(value());
     else if (a == "--memory=tso") o.lift.tso = true;
     else if (a == "--memory=relaxed") o.lift.tso = false;
-    else if (a == "--misaligned") {  // written by tools/misaligned_profile.py
-      std::ifstream in(value());
-      if (!in) throw std::runtime_error("cannot open the misaligned profile");
-      // Either the image offset of an instruction, or an address and a kind of access: "1234 l4".
-      for (std::string line; std::getline(in, line);) {
-        size_t end;
-        uint64_t a = std::stoull(line, &end, 16);
-        if (end == line.size()) o.lift.misaligned.insert(a); else o.lift.misalignedKinds.insert({a, line.substr(end + 1)});
-      }
-    }
+    else if (a == "--misaligned") readMisaligned(value(), o.lift);
     else if (a == "--print-hash") printHash = true;
     else if (a == "--program") o.program = true;
     else if (a == "--needs") o.needs.push_back(value());
     else if (a == "--keep-flags") o.lift.keepFlags = true;
     else if (a == "--junk") o.lift.junk = true;
     else if (a == "--dump-ir") o.dumpIr = true;
-    else if (a[0] == '-' || !input.empty()) return usage();
-    else input = a;
+#ifdef MONARCH_INSTALL
+    else if (a == "--install") install.modules = value();
+    else if (a == "--root") install.root = value();
+    else if (a == "--builtins") install.builtins = value();
+#endif
+    else if (a[0] == '-') return usage();
+    else inputs.push_back(a);
   }
-  if (input.empty()) return usage();
+#ifdef MONARCH_INSTALL
+  if (!install.modules.empty() && !inputs.empty()) {
+    install.build = o;
+    std::mutex busy;
+    int shown = -1;
+    install.progress = [&](const std::string& file, double done) {
+      std::lock_guard lock(busy);
+      if (int(100 * done) > shown) printf("%3d%% %s\n", shown = int(100 * done), file.c_str());
+      fflush(stdout);
+    };
+    auto r = monarch::install(inputs, install);
+    printf("%zu files, %zu translated now, %llu x86 instructions, %.1f s\n", r.files, r.built, (unsigned long long)r.instructions, r.seconds);
+    return 0;
+  }
+#endif
+  if (inputs.size() != 1) return usage();
+  input = inputs[0];
   ElfImage img(input);
   if (printHash) { printf("%016llx\n", (unsigned long long)img.fileHash()); return 0; }
   auto r = build(img, o);

@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,9 @@ struct BuildOptions {
   std::string cpu = "cortex-x1";
   unsigned jobs = 0;
   bool dumpIr = false;
+  // Objects that an earlier run with the same input left in outputDir are kept.
+  bool resume = false;
+  std::function<void(double)> progress;  // 0 to 1, called by any thread
 };
 
 struct BuildReport {
@@ -34,5 +38,9 @@ struct BuildReport {
 };
 
 BuildReport build(const ElfImage&, const BuildOptions&);
+
+// Adds a profile of misaligned accesses, see docs/architecture.md 6.4. Each line
+// holds the image offset of an instruction, or an address and a kind of access: "1234 l4".
+void readMisaligned(const std::string& path, LiftOptions&);
 
 }  // namespace monarch

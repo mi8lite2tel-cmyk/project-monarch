@@ -53,8 +53,8 @@ ElfImage::ElfImage(const std::string& path) {
     if (p.p_type != PT_LOAD) continue;
     if (p.p_vaddr + p.p_memsz < p.p_vaddr) throw std::runtime_error("ELF: bad segment");
     load.push_back(p);
-    lo = std::min(lo, p.p_vaddr & ~uint64_t(4095));
-    hi = std::max(hi, p.p_vaddr + p.p_memsz);
+    lo = std::min<uint64_t>(lo, p.p_vaddr & ~uint64_t(4095));
+    hi = std::max<uint64_t>(hi, p.p_vaddr + p.p_memsz);
   }
   if (load.empty() || hi - lo > (uint64_t(1) << 31)) throw std::runtime_error("ELF: unsupported segment layout");
   base_ = lo;

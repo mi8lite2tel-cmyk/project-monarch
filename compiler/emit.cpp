@@ -11,6 +11,7 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Support/thread.h>
 #include <llvm/Target/TargetMachine.h>
 
 #include <malloc.h>
@@ -50,11 +51,14 @@ void compile(Module& m, TargetMachine& tm, const std::string& path, bool dumpIr)
 
   std::error_code ec;
   if (dumpIr) { raw_fd_ostream ir(path + ".ll", ec); m.print(ir, nullptr); }
-  raw_fd_ostream out(path, ec, sys::fs::OF_None);
+  // Under its real name only when it is complete: a phone may stop the app at any moment.
+  raw_fd_ostream out(path + ".new", ec, sys::fs::OF_None);
   if (ec) throw std::runtime_error("cannot write " + path);
   legacy::PassManager pm;
   if (tm.addPassesToEmitFile(pm, out, nullptr, CodeGenFileType::ObjectFile)) throw std::runtime_error("target cannot emit objects");
   pm.run(m);
+  out.close();
+  if (out.has_error() || sys::fs::rename(path + ".new", path)) throw std::runtime_error("cannot write " + path);
 }
 
 llvm::Function* newEntry(Module& m, uint64_t addr) {
@@ -202,6 +206,16 @@ Contract expected(RegSet in, RegSet out) {
 
 }  // namespace
 
+void readMisaligned(const std::string& path, LiftOptions& o) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot open " + path);
+  for (std::string line; std::getline(in, line);) {
+    size_t end;
+    uint64_t a = std::stoull(line, &end, 16);
+    if (end == line.size()) o.misaligned.insert(a); else o.misalignedKinds.insert({a, line.substr(end + 1)});
+  }
+}
+
 BuildReport build(const ElfImage& img, const BuildOptions& o) {
   auto t0 = std::chrono::steady_clock::now();
   InitializeAllTargetInfos(); InitializeAllTargets(); InitializeAllTargetMCs(); InitializeAllAsmPrinters();
@@ -254,8 +268,9 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
         next = count;
       }
     };
-    std::vector<std::thread> pool;
-    for (unsigned i = 0; i < jobs; i++) pool.emplace_back(worker);
+    std::vector<llvm::thread> pool;
+    constexpr unsigned kStack = 8 << 20;  // LLVM recurses deeply, and Android gives a thread 1 MB
+    for (unsigned i = 0; i < jobs; i++) pool.emplace_back(std::optional(kStack), worker);
     for (auto& t : pool) t.join();
     if (!failure.empty()) throw std::runtime_error(failure);
   };
@@ -331,8 +346,16 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
 #endif
 
   // Pass 3: generate code.
-  size_t chunks = (emitted.size() + kChunk - 1) / kChunk;
+  size_t chunks = (emitted.size() + kChunk - 1) / kChunk, finished = 0;
+  constexpr double kAnalysis = 0.1;  // of the time
   parallel(chunks + 1, [&](size_t n) {
+    const std::string object = o.outputDir + "/part" + std::to_string(n) + ".o";
+    auto count = [&] {
+      std::lock_guard g(mu);
+      rep.objects++;
+      if (o.progress) o.progress(kAnalysis + (1 - kAnalysis) * double(++finished) / double(chunks + 1));
+    };
+    if (o.resume && sys::fs::exists(object)) return count();
     static thread_local std::unique_ptr<TargetMachine> tm;
     if (!tm) tm = makeTarget(o);
     LLVMContext c;
@@ -369,9 +392,9 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
         fn.eraseFromParent();
       }
     }
-    if (!o.outputDir.empty()) compile(m, *tm, o.outputDir + "/part" + std::to_string(n) + ".o", o.dumpIr);
+    if (!o.outputDir.empty()) compile(m, *tm, object, o.dumpIr);
+    count();
     std::lock_guard g(mu);
-    rep.objects++;
     rep.stats += st;
   });
   rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

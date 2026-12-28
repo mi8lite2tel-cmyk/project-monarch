@@ -14,7 +14,7 @@ std::optional<uint64_t> Insn::target() const {
   return next() + op[0].imm.value.s;
 }
 
-const Operand Insn::Operands::kNone;
+const Operand Insn::Operands::kNone{};
 
 Insn::Operands::Operands(const ZydisDecodedOperand* from, unsigned count) : list_(count) {
   for (unsigned i = 0; i < count; i++) {
