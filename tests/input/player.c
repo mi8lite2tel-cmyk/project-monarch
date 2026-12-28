@@ -1,9 +1,27 @@
 /* Prints what a game gets from SDL: the mouse as a 3D game reads it for its camera
-   (relative mode) and the gamepad. Ends with the Escape key. */
+   (relative mode) and the gamepad. Like many games it wants to know about its own crashes,
+   which must not get in the way of the app around it. The Escape key makes one. */
 #include <SDL.h>
+#include <signal.h>
 #include <stdio.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t told;
+static volatile int* volatile nowhere;
+static int deep(int n) { volatile int a[8]; a[n % 8] = n; return n ? deep(n - 1) + a[n % 8] : 0; }
+static void crashed(int n) { printf("crashed with signal %d, sum %d\n", n, deep(500)); fflush(stdout); _exit(3); }
+static void tell(int n) { told = n; }
 
 int main(void) {
+  signal(SIGSEGV, crashed);
+  signal(SIGUSR2, tell);
+  sigset_t none;
+  sigemptyset(&none);
+  sigprocmask(SIG_SETMASK, &none, NULL);
+  kill(getpid(), SIGUSR2);  /* to the process: any of its threads may get it */
+  for (int i = 0; i < 1000 && !told; i++) usleep(1000);
+  printf("told by signal %d\n", (int)told);
+
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER)) return printf("SDL: %s\n", SDL_GetError()), 1;
   SDL_Window* window = SDL_CreateWindow("player", 0, 0, 640, 360, SDL_WINDOW_SHOWN);
   if (!window) return printf("window: %s\n", SDL_GetError()), 1;
@@ -31,7 +49,7 @@ int main(void) {
       case SDL_CONTROLLERBUTTONDOWN: printf("%s down\n", SDL_GameControllerGetStringForButton(e.cbutton.button)); break;
       case SDL_CONTROLLERBUTTONUP: printf("%s up\n", SDL_GameControllerGetStringForButton(e.cbutton.button)); break;
       case SDL_CONTROLLERAXISMOTION: printf("%s %d\n", SDL_GameControllerGetStringForAxis(e.caxis.axis), e.caxis.value); break;
-      case SDL_KEYDOWN: if (e.key.keysym.sym == SDLK_ESCAPE) return printf("end\n"), 0;
+      case SDL_KEYDOWN: if (e.key.keysym.sym == SDLK_ESCAPE) *nowhere = 1;
     }
     fflush(stdout);
   }

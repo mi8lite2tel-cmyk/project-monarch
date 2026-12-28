@@ -19,12 +19,18 @@ struct Thread {
   stack_t altStack = {nullptr, SS_DISABLE, 0};
   uint8_t* signalStacks = nullptr;
   int signalDepth = 0;           // x86 signal handlers that are running
+  stack_t hostAltStack = {nullptr, SS_DISABLE, 0};  // what the native thread had before
 };
 extern thread_local Thread* t_thread;
 
-constexpr size_t kSignalStack = 128 << 10, kSignalDepth = 8;
+// Signal handlers of the program get an x86 stack each. Their ARM code runs on the stack
+// of the thread or, inside an Android app, on the alternate one, which is small there.
+constexpr size_t kSignalStack = 128 << 10, kSignalDepth = 8, kHostSignalStack = 512 << 10, kSignalStacks = kSignalStack * kSignalDepth + kHostSignalStack;
 bool prepareThread(Thread&);     // allocates the signal stacks
+void enterThread(Thread&);       // makes this native thread the one of the x86 thread
+void leaveThread(Thread&);
 void releaseThread(Thread&);
+void enterProgram();             // before its first thread runs
 
 [[noreturn]] void fail(const char* what, uint64_t address);
 
@@ -36,6 +42,10 @@ const std::string& moduleDirectory();
 MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
 
 // ---- faults
+// Caused by the code that was running, not sent by somebody.
+inline bool isFault(int signal, const siginfo_t* i) {
+  return i->si_code > 0 && (signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP);
+}
 bool repairMisaligned(int signal, void* context);
 void reportFault(int signal, siginfo_t*, void* context);
 void installFaultHandler();

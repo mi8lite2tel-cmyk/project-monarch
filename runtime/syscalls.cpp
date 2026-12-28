@@ -59,14 +59,27 @@ uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t
 }
 
 bool prepareThread(Thread& t) {
-  void* p = mmap(nullptr, kSignalStack * kSignalDepth, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  void* p = mmap(nullptr, kSignalStacks, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) return false;
   t.signalStacks = static_cast<uint8_t*>(p);
   return true;
 }
 
+void enterThread(Thread& t) {
+  stack_t own = {};
+  own.ss_sp = t.signalStacks + kSignalStack * kSignalDepth;
+  own.ss_size = kHostSignalStack;
+  sigaltstack(&own, &t.hostAltStack);
+  t_thread = &t;
+}
+
+void leaveThread(Thread& t) {
+  t_thread = nullptr;
+  sigaltstack(&t.hostAltStack, nullptr);
+}
+
 void releaseThread(Thread& t) {
-  if (t.signalStacks) munmap(t.signalStacks, kSignalStack * kSignalDepth);
+  if (t.signalStacks) munmap(t.signalStacks, kSignalStacks);
   free(reinterpret_cast<void*>(t.state.dispatch_cache));
 }
 
@@ -83,7 +96,8 @@ struct ThreadStart {
 
 void* threadMain(void* p) {
   auto* start = static_cast<ThreadStart*>(p);
-  Thread* t = t_thread = start->thread;
+  Thread* t = start->thread;
+  enterThread(*t);
   uint64_t resume = start->resume;
   monarch_set_mxcsr(&t->state, t->state.mxcsr ^ MXCSR_RESET);
   int32_t tid = int32_t(hostCall(SYS_gettid));
@@ -95,7 +109,7 @@ void* threadMain(void* p) {
   // An x86 thread ends with a system call somewhere below; it returns here.
   if (!monarch_setjmp_enter(t->exitPlace)) monarch_dispatch(&t->state, resume);
   uint32_t* clear = t->clearTid;
-  t_thread = nullptr;
+  leaveThread(*t);
   releaseThread(*t);
   delete t;
   if (clear) {  // from here on the program may reuse the x86 stack
@@ -222,6 +236,8 @@ struct Action { uint64_t handler, flags, restorer, mask; };  // the kernel's lay
 constexpr uint64_t kOurs = uint64_t(1) << (SIGBUS - 1) | uint64_t(1) << (SIGSYS - 1), kOnStack = 0x08000000, kInfo = 4, kResetHand = 0x80000000;
 Action g_actions[65];
 std::mutex g_signals;
+int64_t g_mainThread;     // of the program
+uint64_t g_keepBlocked;   // see enterProgram()
 
 struct X86Context {  // struct ucontext of x86-64, 968 bytes; registers are not known here and stay zero
   uint64_t flags, link;
@@ -233,13 +249,18 @@ struct X86Context {  // struct ucontext of x86-64, 968 bytes; registers are not 
 };
 
 void onSignal(int sig, siginfo_t* info, void* context) {
-  if (sig == SIGBUS && repairMisaligned(sig, context)) return;
   Action a = g_actions[sig];
   Thread* t = t_thread;
+  const bool fault = isFault(sig, info);
+  if (!t && !fault && a.handler > 1) {  // sent to the process, and a thread of the app around the program got it
+    if (hostCall(SYS_rt_tgsigqueueinfo, uint64_t(getpid()), uint64_t(g_mainThread), uint64_t(sig), reinterpret_cast<uint64_t>(info)) < 0)
+      hostCall(SYS_tgkill, uint64_t(getpid()), uint64_t(g_mainThread), uint64_t(sig));
+    return;
+  }
   if (a.handler <= 1 || !t || t->signalDepth >= int(kSignalDepth)) {  // a fault without a handler: end like the original
     if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) reportFault(sig, info, context);
     signal(sig, SIG_DFL);
-    raise(sig);
+    if (!fault) raise(sig);  // a fault happens again by itself
     return;
   }
   int saved = errno;
@@ -258,6 +279,18 @@ void onSignal(int sig, siginfo_t* info, void* context) {
   errno = saved;
 }
 
+// In an Android app SIGSEGV belongs to the Java machine first. The functions of the C
+// library respect that (libsigchain), the system call would push it aside. The numbers
+// from 32 on are the other way round: the C library keeps the first ones for itself.
+int64_t installAction(int sig, const Action& a) {
+  if (sig >= 32) return hostCall(SYS_rt_sigaction, uint64_t(sig), reinterpret_cast<uint64_t>(&a), 0, 8);
+  struct sigaction s = {};
+  s.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(a.handler);  // a union with sa_handler
+  s.sa_flags = int(a.flags);
+  memcpy(&s.sa_mask, &a.mask, sizeof a.mask);
+  return sigaction(sig, &s, nullptr) ? -errno : 0;
+}
+
 int64_t setAction(uint64_t sig, uint64_t in, uint64_t out, uint64_t size) {
   if (sig < 1 || sig > 64 || size != 8) return -EINVAL;
   std::lock_guard lock(g_signals);
@@ -268,9 +301,9 @@ int64_t setAction(uint64_t sig, uint64_t in, uint64_t out, uint64_t size) {
     if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
     g_actions[sig] = a;
     if (!(kOurs >> (sig - 1) & 1)) {
-      struct { uint64_t handler, flags, restorer, mask; } k = {a.handler, a.flags & ~uint64_t(0x04000000 /* SA_RESTORER */ | kResetHand), 0, a.mask & ~kOurs};
+      Action k = {a.handler, a.flags & ~uint64_t(0x04000000 /* SA_RESTORER */ | kResetHand), 0, a.mask & ~kOurs};
       if (a.handler > 1) { k.handler = reinterpret_cast<uint64_t>(onSignal); k.flags |= kInfo; k.flags &= ~kOnStack; }
-      if (int64_t r = hostCall(SYS_rt_sigaction, sig, reinterpret_cast<uint64_t>(&k), 0, 8); r < 0) return r;
+      if (int64_t r = installAction(int(sig), k); r < 0) return r;
     }
   }
   if (out) memcpy(reinterpret_cast<void*>(out), &old, sizeof old);
@@ -282,9 +315,18 @@ int64_t setMask(uint64_t how, uint64_t in, uint64_t out, uint64_t size) {
   if (in && size == 8) {
     memcpy(&mask, reinterpret_cast<void*>(in), 8);
     mask &= ~kOurs;
+    if (how == SIG_UNBLOCK) mask &= ~g_keepBlocked;
+    if (how == SIG_SETMASK) mask |= g_keepBlocked;
     in = reinterpret_cast<uint64_t>(&mask);
   }
   return hostCall(SYS_rt_sigprocmask, how, in, out, size);
+}
+
+int64_t waitForSignal(uint64_t in, uint64_t size) {
+  uint64_t mask = 0;
+  if (size == 8) memcpy(&mask, reinterpret_cast<void*>(in), 8);
+  mask = (mask & ~kOurs) | g_keepBlocked;
+  return hostCall(SYS_rt_sigsuspend, reinterpret_cast<uint64_t>(&mask), size);
 }
 
 int64_t setAltStack(uint64_t in, uint64_t out) {
@@ -488,7 +530,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(chdir) SAME(fchdir) SAME(fchmod) SAME(fchmodat) SAME(fchown) SAME(fchownat) SAME(umask) SAME(getrlimit) SAME(setrlimit)
     SAME(prlimit64) SAME(getrusage) SAME(sysinfo) SAME(times) SAME(getuid) SAME(getgid) SAME(geteuid) SAME(getegid) SAME(setpgid) SAME(getpgid)
     SAME(getppid) SAME(getsid) SAME(setsid) SAME(getgroups) SAME(getresuid) SAME(getresgid) SAME(rt_sigpending) SAME(rt_sigtimedwait) SAME(rt_sigqueueinfo)
-    SAME(rt_sigsuspend) SAME(statfs) SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
+    SAME(statfs) SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
     SAME(sched_getscheduler) SAME(sched_get_priority_max) SAME(sched_get_priority_min) SAME(sched_rr_get_interval) SAME(sched_setaffinity)
     SAME(sched_getaffinity) SAME(sched_setattr) SAME(sched_getattr) SAME(mlock) SAME(munlock) SAME(mlockall) SAME(munlockall) SAME(mlock2) SAME(prctl)
     SAME(gettid) SAME(tkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
@@ -562,6 +604,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::set_tid_address: if (t_thread) t_thread->clearTid = reinterpret_cast<uint32_t*>(a); return hostCall(SYS_gettid);
     case x86::rt_sigaction: return setAction(a, b, c, d);
     case x86::rt_sigprocmask: return setMask(a, b, c, d);
+    case x86::rt_sigsuspend: return waitForSignal(a, b);
     case x86::sigaltstack: return setAltStack(a, b);
     case x86::fork: case x86::vfork: return startProcess(s, {SIGCHLD, 0, 0, 0, 0, 0, 0, 0}, 0);
     case x86::execve: return hostCall(SYS_execve, realPath(a), b, c);
@@ -582,6 +625,15 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
 }
 
 }  // namespace
+
+// Android has a thread that waits for SIGQUIT to write down what the app is doing, and
+// the signal is blocked everywhere else. A program that unblocked it would get it and end.
+void enterProgram() {
+  g_mainThread = hostCall(SYS_gettid);
+  uint64_t blocked = 0;
+  hostCall(SYS_rt_sigprocmask, SIG_BLOCK, 0, reinterpret_cast<uint64_t>(&blocked), 8);
+  g_keepBlocked = blocked & uint64_t(1) << (SIGQUIT - 1);
+}
 }  // namespace monarch_runtime
 
 using namespace monarch_runtime;

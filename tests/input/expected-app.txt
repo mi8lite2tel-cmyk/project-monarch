@@ -1,3 +1,4 @@
+told by signal 12
 relative mode: on
 a down
 a up
@@ -51,5 +52,5 @@ lefttrigger 0
 righttrigger 0
 righttrigger 32767
 righttrigger 0
-end
+crashed with signal 11, sum 125250
 the mouse went 100 40

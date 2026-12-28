@@ -105,7 +105,8 @@ struct { std::atomic<uint64_t> pc, count; std::atomic<uint32_t> op; } g_sites[kS
 void onFault(int sig, siginfo_t* info, void* context) {
   if (repairMisaligned(sig, context)) return;
   reportFault(sig, info, context);
-  signal(sig, SIG_DFL);  // a real fault: let it happen again without us
+  signal(sig, SIG_DFL);
+  if (!isFault(sig, info)) raise(sig);  // a fault happens again by itself
 }
 
 // Android stops an app that makes a system call outside its list. The program
@@ -234,7 +235,8 @@ void reportFault(int sig, siginfo_t* info, void* context) {
     if (dladdr(reinterpret_cast<void*>(pc), &at) && at.dli_fname) fprintf(stderr, "  %s %s+0x%llx\n", what, at.dli_fname, (unsigned long long)(pc - reinterpret_cast<uint64_t>(at.dli_fbase)));
     else fprintf(stderr, "  %s 0x%llx\n", what, (unsigned long long)pc);
   };
-  fprintf(stderr, "monarch: signal %d, address %p\n", sig, info->si_addr);
+  if (isFault(sig, info)) fprintf(stderr, "monarch: signal %d, address %p\n", sig, info->si_addr);
+  else fprintf(stderr, "monarch: signal %d, sent by process %d\n", sig, int(info->si_pid));
   show("at", m.pc);
   show("called from", m.regs[30]);
   uint64_t frame = m.regs[29];

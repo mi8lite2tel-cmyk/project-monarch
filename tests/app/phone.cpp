@@ -8,11 +8,14 @@
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <cstdarg>
@@ -22,7 +25,81 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
+
+// ---- signals
+//
+// Java code leaves it to the processor to find null pointers: its handler of SIGSEGV knows
+// such places. Android keeps that handler in front of those that an app sets with functions
+// of the C library. A system call would go past it. SIGQUIT belongs to a thread that writes
+// down what the app is doing; everybody else has it blocked.
+
+static struct sigaction g_ofApp;  // for SIGSEGV
+extern "C" char java_null_check[];
+
+static void onSegv(int sig, siginfo_t* info, void* context) {
+  auto& pc = static_cast<ucontext_t*>(context)->uc_mcontext.pc;
+  if (pc == reinterpret_cast<uintptr_t>(java_null_check)) pc += 4;
+  else if (g_ofApp.sa_flags & SA_SIGINFO) g_ofApp.sa_sigaction(sig, info, context);
+  else if (g_ofApp.sa_handler == SIG_DFL) _exit(128 + sig);
+  else g_ofApp.sa_handler(sig);
+}
+
+extern "C" int sigaction(int sig, const struct sigaction* in, struct sigaction* out) noexcept {
+  static auto* const real = reinterpret_cast<decltype(&sigaction)>(dlsym(RTLD_NEXT, "sigaction"));
+  if (sig != SIGSEGV) return real(sig, in, out);
+  static const int installed = [] {
+    struct sigaction s = {};
+    s.sa_sigaction = onSegv;
+    s.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    return real(SIGSEGV, &s, nullptr);
+  }();
+  if (out) *out = g_ofApp;
+  if (in) g_ofApp = *in;
+  return installed;
+}
+
+extern "C" sighandler_t signal(int sig, sighandler_t handler) noexcept {
+  struct sigaction s = {}, old = {};
+  s.sa_handler = handler;
+  s.sa_flags = SA_RESTART;
+  return sigaction(sig, &s, &old) ? SIG_ERR : old.sa_handler;
+}
+
+// Every thread has a small stack for signals. The handlers of the app run there too.
+static void setSignalStack() {
+  static thread_local char stack[16 << 10];
+  stack_t s = {};
+  s.ss_sp = stack;
+  s.ss_size = sizeof stack;
+  sigaltstack(&s, nullptr);
+}
+
+extern "C" int pthread_create(pthread_t* id, const pthread_attr_t* attributes, void* (*run)(void*), void* argument) noexcept {
+  static auto* const real = reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"));
+  struct Start { void* (*run)(void*); void* argument; };
+  return real(id, attributes, [](void* p) {
+    const Start s = *static_cast<Start*>(p);
+    delete static_cast<Start*>(p);
+    setSignalStack();
+    return s.run(s.argument);
+  }, new Start{run, argument});
+}
+
+static void runSomeJava() {
+  __asm__ volatile("mov x9, #0\n.global java_null_check\njava_null_check: ldr w9, [x9]" ::: "x9", "memory");
+}
+
+static void startSignalCatcher() {
+  sigset_t quit;
+  sigemptyset(&quit);
+  sigaddset(&quit, SIGQUIT);
+  pthread_sigmask(SIG_BLOCK, &quit, nullptr);
+  std::thread([quit] {
+    for (int sig; !sigwait(&quit, &sig);) fputs("Java: here is what the app is doing\n", stderr);
+  }).detach();
+}
 
 // ---- the screen: the phone scales the picture, the file keeps the size that the app gave it
 
@@ -162,6 +239,9 @@ static void act(const char* line) {
 
 int main(int argc, char** argv) {
   if (argc != 5) return 2;
+  setSignalStack();
+  signal(SIGSEGV, SIG_DFL);
+  startSignalCatcher();
   const std::string folder = argv[2];
   g_window.width = atoi(argv[3]);
   g_window.height = atoi(argv[4]);
@@ -193,6 +273,7 @@ int main(int argc, char** argv) {
     std::vector<pollfd> wait{{input, POLLIN, 0}};
     for (auto& [fd, w] : g_watches) wait.push_back({fd, POLLIN, 0});
     if (poll(wait.data(), wait.size(), -1) < 0) continue;
+    runSomeJava();
     for (size_t i = 1; i < wait.size(); i++) if (wait[i].revents) g_watches[wait[i].fd].call(wait[i].fd, ALOOPER_EVENT_INPUT, g_watches[wait[i].fd].data);
     for (char c; wait[0].revents && read(input, &c, 1) == 1;) {
       if (c != '\n') { line += c; continue; }

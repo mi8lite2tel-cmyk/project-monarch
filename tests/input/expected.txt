@@ -1,3 +1,4 @@
+told by signal 12
 gamepads: 1
 known as "X360 Controller", 045e:028e
 relative mode: on
@@ -52,4 +53,4 @@ dpup down
 dpdown down
 dpup up
 dpdown up
-end
+crashed with signal 11, sum 125250

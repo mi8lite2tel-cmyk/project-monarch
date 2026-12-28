@@ -164,9 +164,11 @@ void loadProgram(const std::string& path, int argc, char** argv, char** envp) {
 
 void runProgram() {
   installFaultHandler();
-  auto* t = t_thread = new Thread();
+  auto* t = new Thread();
   t->isMain = true;
   if (!prepareThread(*t)) throw std::runtime_error("out of memory");
+  enterProgram();
+  enterThread(*t);
   t->state.gpr[G_RSP] = g_program.stack;
   monarch_dispatch(&t->state, g_program.entry);
   fail("the program returned from its entry point", g_program.entry);
