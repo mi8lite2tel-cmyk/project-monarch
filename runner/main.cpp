@@ -15,7 +15,7 @@ int main(int argc, char** argv) try {
     return 2;
   }
   if (const char* screen = getenv("MONARCH_SCREEN")) {  // no X server needed: bridge/x11 is one
-    monarch_x11::startInDirectory(screen);
+    monarch_x11::startInDirectory(screen, monarch_runtime::sharedMemory);
     monarch_runtime::g_connectToDisplay = monarch_x11::connect;
     setenv("DISPLAY", ":0", 1);
     monarch_gamepad::plugIn();

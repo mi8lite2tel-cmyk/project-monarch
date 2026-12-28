@@ -522,7 +522,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
   switch (nr) {
     // Equal except for the number.
     SAME(read) SAME(write) SAME(close) SAME(lseek) SAME(pread64) SAME(pwrite64) SAME(readv) SAME(writev) SAME(preadv) SAME(pwritev)
-    SAME(preadv2) SAME(pwritev2) SAME(sched_yield) SAME(mremap) SAME(msync) SAME(mincore) SAME(madvise) SAME(shmget) SAME(shmat) SAME(shmctl) SAME(shmdt)
+    SAME(preadv2) SAME(pwritev2) SAME(sched_yield) SAME(mremap) SAME(msync) SAME(mincore) SAME(madvise)
     SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket)
     SAME(accept) SAME(accept4) SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown) SAME(bind)
     SAME(listen) SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
@@ -597,6 +597,10 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::uname: return name(a);
     case x86::arch_prctl: return archControl(s, a, b);
     // Memory, threads and signals.
+    case x86::shmget: return sharedMemoryCall(SYS_shmget, a, b, c);
+    case x86::shmat: return sharedMemoryCall(SYS_shmat, a, b, c);
+    case x86::shmctl: return sharedMemoryCall(SYS_shmctl, a, b, c);
+    case x86::shmdt: return sharedMemoryCall(SYS_shmdt, a, 0, 0);
     case x86::brk: return int64_t(setBreak(a));
     case x86::mmap: return mapMemory(a, b, c, d, e, f);
     case x86::munmap: return unmapMemory(a, b);

@@ -1,5 +1,6 @@
 // Whether the X server shows whole pictures only. A program sends every picture in strips,
 // as libX11 does, with pauses in between, and no picture on the screen may have two colours.
+// Another one draws the next picture into shared memory as soon as it hears that it may.
 #include <poll.h>
 #include <unistd.h>
 
@@ -7,6 +8,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,6 +40,9 @@ struct Film final : monarch_x11::Screen {
     return false;
   }
 } g_film;
+
+constexpr int kSegment = 77;
+uint32_t g_shared[4 * kWidth * kHeight];
 
 struct Program {
   int fd = monarch_x11::connect();
@@ -72,6 +78,25 @@ struct Program {
     for (int i = 0; i < kWidth * kHeight / kStrips; i++) for (int k = 0; k < 4; k++) pixels.push_back(uint8_t(colour >> 8 * k));
     request(72, 2, {{4, ids}, {4, 0}, {2, kWidth}, {2, kHeight / kStrips}, {2, 0}, {2, uint32_t(n * kHeight / kStrips)}, {2, 24 << 8}, {2, 0}}, pixels);
   }
+  void shareMemory() {  // ShmAttach
+    char name[] = "MIT-SHM";
+    request(98, 0, {{2, 7}, {2, 0}}, {name, name + 8});
+    uint8_t b[32];
+    do receive(b, 32); while (b[0] != 1);
+    if (!b[8]) { puts("no shared memory"); exit(1); }
+    extension = b[9];
+    request(extension, 1, {{4, ids + 1}, {4, kSegment}, {4, 1}});
+  }
+  void sharedPicture(uint32_t colour) {  // ShmPutImage: the lower right quarter of the memory
+    for (int y = kHeight; y < 2 * kHeight; y++) for (int x = kWidth; x < 2 * kWidth; x++) g_shared[y * 2 * kWidth + x] = colour;
+    request(extension, 3, {{4, ids}, {4, 0}, {2, 2 * kWidth}, {2, 2 * kHeight}, {2, kWidth}, {2, kHeight}, {2, kWidth}, {2, kHeight}, {2, 0}, {2, 0}, {4, 24 | 2 << 8 | 1 << 16}, {4, ids + 1}, {4, 0}});
+    for (uint8_t b[32];;) {
+      receive(b, 32);
+      if (b[0] == 0) { printf("error %d\n", b[1]); exit(1); }
+      if (b[0] == completion) return;
+    }
+  }
+  int extension = 0, completion = 65;
   void picture(uint32_t colour, std::chrono::microseconds pause) { for (int n = 0; n < kStrips; n++) { strip(n, colour); std::this_thread::sleep_for(pause); } }
 };
 
@@ -83,7 +108,16 @@ static void check(bool good, const char* what) {
 }
 
 int main() {
-  monarch_x11::start(g_film, kWidth, kHeight);
+  monarch_x11::start(g_film, kWidth, kHeight, [](int id, size_t& size) {
+    size = sizeof g_shared;
+    return id == kSegment ? std::shared_ptr<uint8_t>(reinterpret_cast<uint8_t*>(g_shared), [](uint8_t*) {}) : nullptr;
+  });
+  {
+    Program p;
+    p.shareMemory();
+    for (uint32_t c = 101; c <= 400; c++) p.sharedPicture(c);
+    check(g_film.shows(400), "a program with shared memory");
+  }
   {
     Program p;
     for (uint32_t c = 1; c <= 20; c++) {

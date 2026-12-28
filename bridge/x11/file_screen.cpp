@@ -82,13 +82,13 @@ void readInput(FileScreen* screen, std::string path) {
 
 }  // namespace
 
-void startInDirectory(const char* setting) {
+void startInDirectory(const char* setting, FindMemory memory) {
   int width, height, at = 0;
   if (sscanf(setting, "%dx%d:%n", &width, &height, &at) != 2 || !at || width < 1 || height < 1 || width > 32767 || height > 32767)
     throw std::runtime_error("MONARCH_SCREEN has to look like 1280x720:<directory>");
   std::string directory = setting + at;
   auto* screen = new FileScreen(directory + "/screen", width, height);
-  start(*screen, width, height);
+  start(*screen, width, height, memory);
   if (mkfifo((directory + "/input").c_str(), 0600) && errno != EEXIST) throw std::runtime_error("cannot create " + directory + "/input");
   std::thread(readInput, screen, directory + "/input").detach();
 }

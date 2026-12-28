@@ -4,6 +4,7 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <memory>
 
 namespace monarch_x11 {
 
@@ -33,8 +34,11 @@ struct Input {
   bool down = false;
 };
 
-// Starts the server and its thread. The screen has to stay.
-void start(Screen&, int width, int height);
+// Memory that the program shares with the server, by the number that shmget() gave.
+using FindMemory = std::shared_ptr<uint8_t> (*)(int id, size_t& size);
+// Starts the server and its thread. The screen has to stay. Without the last argument
+// every picture goes through the connection.
+void start(Screen&, int width, int height, FindMemory = nullptr);
 // The other end of a new connection, or -1. Does what connect() to an X server would.
 int connect();
 void send(const Input&);
@@ -54,6 +58,6 @@ void refresh();
 // the pipe `input` takes lines like "motion 640 360", "place 640 360", "move -5 0", "button 1 1", "key 30 0", "close 0 0".
 // "pad 304 1" is for the gamepad (bridge/gamepad): a code and its value.
 // "background 1 0" takes the window of Vulkan away and "background 0 0" gives a new one.
-void startInDirectory(const char* setting);
+void startInDirectory(const char* setting, FindMemory = nullptr);
 
 }  // namespace monarch_x11

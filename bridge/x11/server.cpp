@@ -1,6 +1,6 @@
 // The core protocol of X11, as far as games need it. Requests and events are laid
 // out as in "X Window System Protocol", X Version 11. There is one screen with
-// 24-bit colour and no extension but BIG-REQUESTS; libraries then use the core
+// 24-bit colour and no extensions but BIG-REQUESTS and MIT-SHM; libraries then use the core
 // protocol. The server also does what is left of a window manager: it gives the
 // newest window the focus and makes windows fill the screen when they ask for it.
 #include "server.h"
@@ -35,7 +35,7 @@ enum Event : uint8_t { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, Mot
 enum Mask : uint32_t { KeyPressMask = 1, KeyReleaseMask = 2, ButtonPressMask = 4, ButtonReleaseMask = 8, EnterMask = 0x10, LeaveMask = 0x20, MotionMask = 0x40, ButtonMotionMask = 0x2000, ExposureMask = 0x8000, StructureMask = 0x20000, SubstructureMask = 0x80000, FocusMask = 0x200000, PropertyMask = 0x400000 };
 enum Error : uint8_t { BadValue = 2, BadWindow = 3, BadAtom = 5, BadMatch = 8, BadDrawable = 9, BadAccess = 10, BadName = 15, BadLength = 16, BadImplementation = 17 };
 enum Atom : uint32_t { None = 0, ATOM = 4, CARDINAL = 6, WINDOW = 33 };
-constexpr uint8_t kBigRequests = 133;
+constexpr uint8_t kBigRequests = 133, kSharedMemory = 134, kShmCompletion = 65, kBadSegment = 128;
 constexpr int kMinKey = 8, kMaxKey = 255;
 constexpr int kNever = 30;  // a finger moves up to 24 times during a picture of a slow game
 
@@ -129,7 +129,7 @@ struct Rect { int x, y, width, height; };
 
 class Server {
  public:
-  Server(Screen& s, int w, int h) : screen(s), wake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
+  Server(Screen& s, int w, int h, FindMemory m) : screen(s), findMemory(m), wake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
     static constexpr const char* kNames[] = {"PRIMARY", "SECONDARY", "ARC", "ATOM", "BITMAP", "CARDINAL", "COLORMAP", "CURSOR", "CUT_BUFFER0", "CUT_BUFFER1", "CUT_BUFFER2", "CUT_BUFFER3", "CUT_BUFFER4", "CUT_BUFFER5", "CUT_BUFFER6", "CUT_BUFFER7",
         "DRAWABLE", "FONT", "INTEGER", "PIXMAP", "POINT", "RECTANGLE", "RESOURCE_MANAGER", "RGB_COLOR_MAP", "RGB_BEST_MAP", "RGB_BLUE_MAP", "RGB_DEFAULT_MAP", "RGB_GRAY_MAP", "RGB_GREEN_MAP", "RGB_RED_MAP", "STRING", "VISUALID", "WINDOW",
         "WM_COMMAND", "WM_HINTS", "WM_CLIENT_MACHINE", "WM_ICON_NAME", "WM_ICON_SIZE", "WM_NAME", "WM_NORMAL_HINTS", "WM_SIZE_HINTS", "WM_ZOOM_HINTS", "MIN_SPACE", "NORM_SPACE", "MAX_SPACE", "END_SPACE", "SUPERSCRIPT_X", "SUPERSCRIPT_Y",
@@ -159,13 +159,14 @@ class Server {
       std::lock_guard lock(busy);
       takeWaiting();
       for (size_t i = 1; i < wait.size(); i++) if (wait[i].revents & (POLLIN | POLLHUP | POLLERR)) receive(*clients[i - 1]);
+      for (auto& c : clients) flush(*c);  // the program can go on with the next picture
       if (changed && finished()) { changed = false; show(); }
-      for (auto& c : clients) flush(*c);
       for (size_t i = clients.size(); i-- > 0;) if (clients[i]->gone) remove(i);
     }
   }
 
   Screen& screen;
+  const FindMemory findMemory;
 
   // ---- called by other threads
   void pictureSize(int& width, int& height) {
@@ -204,6 +205,8 @@ class Server {
   std::map<uint32_t, Window> windows;
   std::map<uint32_t, Picture> pixmaps;
   std::map<uint32_t, uint32_t> foregrounds;  // of graphics contexts
+  struct Shared { std::shared_ptr<uint8_t> bytes; size_t size = 0; };
+  std::map<uint32_t, Shared> shared;
   std::map<std::string, uint32_t, std::less<>> atoms;
   std::vector<std::string> names{""};
   std::map<uint32_t, std::pair<uint32_t, Client*>> selections;
@@ -316,6 +319,7 @@ class Server {
     for (auto& [id, w] : windows) w.masks.erase(c);
     std::erase_if(pixmaps, [&](auto& p) { return mine(p.first); });
     std::erase_if(foregrounds, [&](auto& p) { return mine(p.first); });
+    std::erase_if(shared, [&](auto& p) { return mine(p.first); });
     std::erase_if(selections, [&](auto& s) { return s.second.second == c; });
     if (grab.client == c) grab = {};
     close(c->fd);
@@ -360,10 +364,10 @@ class Server {
     c.out.insert(c.out.end(), head.bytes.begin(), head.bytes.end());
     c.out.insert(c.out.end(), m.bytes.begin(), m.bytes.end());
   }
-  void error(Client& c, Error code, uint32_t value, int opcode) {
+  void error(Client& c, Error code, uint32_t value, int opcode, int minor = 0) {
     if (trace) fprintf(stderr, "x11: error %d for request %d, value 0x%x\n", code, opcode, value);
     Message m;
-    m.u8(0).u8(code).u16(c.sequence).u32(value).u16(0).u8(opcode).zeros(21);
+    m.u8(0).u8(code).u16(c.sequence).u32(value).u16(minor).u8(opcode).zeros(21);
     c.out.insert(c.out.end(), m.bytes.begin(), m.bytes.end());
   }
   // `m` is what follows the sequence number.
@@ -941,8 +945,7 @@ class Server {
         r.skip(4);
         if (data != 2 || !p->draw()) return;  // pictures of cursors are not needed
         if (r.left() < size_t(width) * size_t(height) * 4) return error(c, BadLength, 0, opcode);
-        Rect to = clip({x, y, width, height}, p->width, p->height);
-        for (int line = to.y; line < to.y + to.height; line++) memcpy(&p->pixels[size_t(line) * size_t(p->width) + size_t(to.x)], r.at + (size_t(line - y) * size_t(width) + size_t(to.x - x)) * 4, size_t(to.width) * 4);
+        put(*p, r.at, size_t(width) * 4, {x, y, width, height});
         drew(c, id);
         return;
       }
@@ -976,8 +979,9 @@ class Server {
         r.skip(2);
         std::string_view name{reinterpret_cast<const char*>(r.at), std::min(n, r.left())};
         if (trace) fprintf(stderr, "x11: asked for extension %.*s\n", int(name.size()), name.data());
-        bool known = name == "BIG-REQUESTS";
-        return reply(c, 0, Message().u8(known).u8(known ? kBigRequests : 0).u8(0).u8(0));
+        if (name == "BIG-REQUESTS") return reply(c, 0, Message().u8(1).u8(kBigRequests).u8(0).u8(0));
+        if (name == "MIT-SHM" && findMemory) return reply(c, 0, Message().u8(1).u8(kSharedMemory).u8(kShmCompletion).u8(kBadSegment));
+        return reply(c, 0, Message().u8(0).u8(0).u8(0).u8(0));
       }
       case 99: { static constexpr char kName[] = "\14BIG-REQUESTS"; return reply(c, 1, Message().zeros(24).data(kName, sizeof kName - 1)); }
       case 101: {  // GetKeyboardMapping
@@ -997,6 +1001,7 @@ class Server {
         for (auto& k : kModifiers) { auto& m = map[__builtin_ctz(k.modifier)]; m[m[0] ? 1 : 0] = uint8_t(k.key + 8); }
         return reply(c, 2, Message().zeros(24).data(map, sizeof map));
       }
+      case kSharedMemory: return shareMemory(c, data, r);
       case kBigRequests: c.bigRequests = true; return reply(c, 0, Message().u32(64 << 20 >> 2));
       // Without effect here: access control, colour maps, cursors, clipping, drawing lines and text, the bell.
       case 6: case 13: case 28: case 29: case 30: case 32: case 33: case 34: case 35: case 36: case 37: case 46: case 51: case 57: case 58: case 59: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 71:
@@ -1005,6 +1010,75 @@ class Server {
       default:
         fprintf(stderr, "monarch: X11 request %d is not supported\n", opcode);
         return error(c, BadImplementation, 0, opcode);
+    }
+  }
+
+  // Lines of `from`, `stride` bytes apart, become the part `to` of the picture.
+  static void put(Picture& p, const uint8_t* from, size_t stride, Rect to) {
+    const Rect inside = clip(to, p.width, p.height);
+    for (int y = inside.y; y < inside.y + inside.height; y++)
+      memcpy(&p.pixels[size_t(y) * size_t(p.width) + size_t(inside.x)], from + size_t(y - to.y) * stride + size_t(inside.x - to.x) * 4, size_t(inside.width) * 4);
+  }
+
+  // The extension MIT-SHM: pictures lie in memory of the program and only their place is sent.
+  void shareMemory(Client& c, int minor, Reader& r) {
+    auto fail = [&](Error code, uint32_t value) { error(c, code, value, kSharedMemory, minor); };
+    auto find = [&](uint32_t segment, uint64_t offset, uint64_t size) -> uint8_t* {
+      auto s = shared.find(segment);
+      if (s == shared.end()) return fail(Error(kBadSegment), segment), nullptr;
+      if (offset + size > s->second.size) return fail(BadValue, uint32_t(offset)), nullptr;
+      return s->second.bytes.get() + offset;
+    };
+    if (!findMemory) return fail(BadImplementation, 0);
+    switch (minor) {
+      case 0: return reply(c, 0, Message().u16(1).u16(1).u16(0).u16(0).u8(2));
+      case 1: {
+        uint32_t segment = r.u32(), id = r.u32();
+        Shared s;
+        s.bytes = findMemory(int(id), s.size);
+        if (!s.bytes) return fail(BadAccess, id);
+        shared[segment] = std::move(s);
+        return;
+      }
+      case 2: shared.erase(r.u32()); return;
+      case 3: {  // ShmPutImage
+        uint32_t id = r.u32();
+        r.skip(4);
+        const int wide = r.u16(), high = r.u16(), fromX = r.u16(), fromY = r.u16(), width = r.u16(), height = r.u16(), x = r.s16(), y = r.s16();
+        r.skip(1);
+        const int format = r.u8(), tellMe = r.u8();
+        r.skip(1);
+        const uint32_t segment = r.u32(), offset = r.u32();
+        Picture* p = drawable(id);
+        if (!p) return fail(BadDrawable, id);
+        if (fromX + width > wide || fromY + height > high) return fail(BadValue, uint32_t(width));
+        const size_t stride = size_t(wide) * 4;
+        const uint8_t* from = find(segment, offset, stride * size_t(high));
+        if (!from) return;
+        if (format == 2 && p->draw()) {
+          put(*p, from + size_t(fromY) * stride + size_t(fromX) * 4, stride, {x, y, width, height});
+          drew(c, id);
+        }
+        if (!tellMe) return;
+        event(c, kShmCompletion, 0, Message().u32(id).u16(minor).u8(kSharedMemory).u8(0).u32(segment).u32(offset));
+        if (std::exchange(c.drawing, false)) c.asks = true;
+        return;
+      }
+      case 4: {  // ShmGetImage
+        uint32_t id = r.u32();
+        const int x = r.s16(), y = r.s16(), width = r.u16(), height = r.u16();
+        r.skip(8);
+        const uint32_t segment = r.u32(), offset = r.u32();
+        Picture* p = drawable(id);
+        if (!p || !p->draw()) return fail(BadDrawable, id);
+        if (x < 0 || y < 0 || x + width > p->width || y + height > p->height) return fail(BadMatch, id);
+        const size_t stride = size_t(width) * 4;
+        uint8_t* to = find(segment, offset, stride * size_t(height));
+        if (!to) return;
+        for (int line = 0; line < height; line++) memcpy(to + size_t(line) * stride, &p->pixels[size_t(y + line) * size_t(p->width) + size_t(x)], stride);
+        return reply(c, p->depth, Message().u32(kVisual24).u32(stride * size_t(height)));
+      }
+      default: return fail(BadImplementation, 0);  // pictures that stay in shared memory are not offered
     }
   }
 
@@ -1023,8 +1097,8 @@ Server* g_server = nullptr;
 
 }  // namespace
 
-void start(Screen& screen, int width, int height) {
-  g_server = new Server(screen, width, height);  // lives as long as the process
+void start(Screen& screen, int width, int height, FindMemory memory) {
+  g_server = new Server(screen, width, height, memory);  // lives as long as the process
   std::thread([] { g_server->run(); }).detach();
 }
 

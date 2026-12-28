@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "guest_state.h"
@@ -76,6 +77,9 @@ enum : uint32_t { kVulkanBridge = 1, kSoundBridge, kBridgeCount };
 extern Bridge g_bridges[kBridgeCount];  // null: not part of this build
 // Makes the program's connections to an X server (bridge/x11). Null: they go to the system's.
 extern int (*g_connectToDisplay)();
+// Shared memory of the program by its number, for that server. Null: no such number.
+std::shared_ptr<uint8_t> sharedMemory(int id, size_t& size);
+int64_t sharedMemoryCall(long nr, uint64_t a, uint64_t b, uint64_t c);  // shmget() and its family
 // A device file that only the program sees (bridge/gamepad). Null: there is none.
 struct Device {
   const char* path;

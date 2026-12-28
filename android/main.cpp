@@ -329,7 +329,7 @@ void startGame(const Start& s) {
   }
   if (arguments.empty()) throw std::runtime_error("game/start does not say what to run");
 
-  monarch_x11::start(g_surface, width, height);
+  monarch_x11::start(g_surface, width, height, monarch_runtime::sharedMemory);
   monarch_runtime::g_connectToDisplay = monarch_x11::connect;
   monarch_gamepad::plugIn();
   g_running = true;
