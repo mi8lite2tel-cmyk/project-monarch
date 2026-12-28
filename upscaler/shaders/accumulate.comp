@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "accumulate.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly highp image2D out_color;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly highp image2D out_history;
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(pos, ivec2(params.display_size)))) return;
+  vec3 color;
+  vec4 history;
+  accumulate(pos, color, history);
+  imageStore(out_color, pos, vec4(color, 1.0));
+  imageStore(out_history, pos, history);
+}

@@ -114,6 +114,7 @@ What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.
 | `android/` | The app: files, screen, fingers, APK |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | `recompile.py` for a program with all its libraries, `count` to count executed ARM64 instructions |
+| `upscaler/` | Temporal upscaler for Vulkan with latency correction, tested on Adreno 660 but not in a game ([design and measurements, Russian](docs/upscaler.md)) |
 | `docs/architecture.md` | The design, its measurements and known weak spots |
 | `experiments/` | Small programs behind the first measurements |
 
