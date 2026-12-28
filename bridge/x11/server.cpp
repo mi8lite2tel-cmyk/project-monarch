@@ -96,6 +96,8 @@ struct Client {
   int fd = -1;
   uint32_t ids = 0;  // first resource number of this client
   bool greeted = false, gone = false, bigRequests = false;
+  bool drawing = false;  // the picture may be unfinished
+  bool asks = false;     // ends its pictures with a question, as XSync does
   uint16_t sequence = 0;
   std::vector<uint8_t> in, out;
 };
@@ -153,11 +155,11 @@ class Server {
     for (;;) {
       std::vector<pollfd> wait{{wake, POLLIN, 0}};
       for (auto& c : clients) wait.push_back({c->fd, short(POLLIN | (c->out.empty() ? 0 : POLLOUT)), 0});
-      if (poll(wait.data(), wait.size(), -1) < 0 && errno != EINTR) return;
+      if (poll(wait.data(), wait.size(), timeUntilShown()) < 0 && errno != EINTR) return;
       std::lock_guard lock(busy);
       takeWaiting();
       for (size_t i = 1; i < wait.size(); i++) if (wait[i].revents & (POLLIN | POLLHUP | POLLERR)) receive(*clients[i - 1]);
-      if (changed) { changed = false; show(); }
+      if (changed && finished()) { changed = false; show(); }
       for (auto& c : clients) flush(*c);
       for (size_t i = clients.size(); i-- > 0;) if (clients[i]->gone) remove(i);
     }
@@ -215,7 +217,9 @@ class Server {
   uint16_t state = 0;  // modifiers and buttons that are held
   uint8_t held[32] = {};
   std::vector<uint32_t> frame;
+  using Clock = std::chrono::steady_clock;
   bool changed = false;
+  Clock::time_point changedSince, lastDrawn;
   const Keys keys;
   const bool trace = getenv("MONARCH_X11_TRACE");
 
@@ -225,6 +229,41 @@ class Server {
     return uint32_t(t.tv_sec * 1000 + t.tv_nsec / 1000000);
   }
 
+  // ---- when the picture is finished
+  //
+  // libX11 cuts a large picture into requests of 256 KB, and they do not arrive all at once.
+  // Shown as they come, one picture would be a dozen torn ones, each of them waiting for the
+  // display. A program that asks for something, as XSync does, has finished. One that never
+  // asks has finished when it pauses.
+
+  static constexpr auto kPause = std::chrono::milliseconds(5), kLongest = std::chrono::milliseconds(100);
+
+  void change() {
+    if (!changed) changedSince = Clock::now();
+    changed = true;
+  }
+  void drew(Client& c, uint32_t id) {
+    if (!find(id)) return;
+    change();
+    c.drawing = true;
+    lastDrawn = Clock::now();
+  }
+  bool finished() {
+    const auto t = Clock::now();
+    bool all = true;
+    for (auto& c : clients) {
+      if (t - changedSince >= kLongest || (!c->asks && t - lastDrawn >= kPause)) c->drawing = false;
+      all &= !c->drawing;
+    }
+    return all;
+  }
+  int timeUntilShown() const {
+    if (!changed) return -1;
+    auto end = changedSince + kLongest;
+    if (std::any_of(clients.begin(), clients.end(), [](auto& c) { return c->drawing && !c->asks; })) end = std::min(end, lastDrawn + kPause);
+    return std::max(0, int(std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count()));
+  }
+
   // ---- connections
 
   void takeWaiting() {
@@ -232,7 +271,7 @@ class Server {
     if (read(wake, &n, sizeof n) < 0) return;
     std::vector<Input> events;
     std::vector<int> fds;
-    { std::lock_guard lock(mutex); events.swap(inputs); fds.swap(arrivals); changed |= std::exchange(again, false); }
+    { std::lock_guard lock(mutex); events.swap(inputs); fds.swap(arrivals); if (std::exchange(again, false)) change(); }
     for (int fd : fds) {
       auto& c = *clients.emplace_back(std::make_unique<Client>());
       c.fd = fd;
@@ -251,6 +290,7 @@ class Server {
       if (n < 0 && errno == EINTR) continue;
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
       if (n <= 0) { c.gone = true; return; }
+      if (c.drawing) lastDrawn = Clock::now();
       if (size_t(n) < (256 << 10)) break;
     }
     size_t at = 0;
@@ -313,6 +353,7 @@ class Server {
 
   // `m` is what follows the first eight bytes.
   void reply(Client& c, int data, Message m) {
+    if (std::exchange(c.drawing, false)) c.asks = true;
     if (m.bytes.size() < 24) m.zeros(24 - m.bytes.size());
     Message head;
     head.u8(1).u8(data).u16(c.sequence).u32((m.bytes.size() - 24) / 4);
@@ -403,7 +444,7 @@ class Server {
     auto& s = w.parent->children;
     s.erase(std::find(s.begin(), s.end(), &w));
     s.push_back(&w);
-    changed = true;
+    change();
   }
 
   void configure(Window& w, Rect r) {
@@ -417,7 +458,7 @@ class Server {
     w.x = r.x; w.y = r.y; w.width = r.width; w.height = r.height;
     tellStructure(w, ConfigureNotify, Message().u32(0).u16(w.x).u16(w.y).u16(w.width).u16(w.height).u16(w.border).u8(w.overrideRedirect).zeros(1));
     if (resized && visible(&w)) expose(w);
-    changed = true;
+    change();
     cross();
   }
   void expose(Window& w) {
@@ -443,7 +484,7 @@ class Server {
     w.mapped = true;
     tellStructure(w, MapNotify, Message().u8(w.overrideRedirect).zeros(3));
     if (visible(&w)) expose(w);
-    changed = true;
+    change();
     if (managed(w)) {
       shown = &w;
       if (hasAtom(w, netState, netFullscreen)) setFullscreen(w, true);
@@ -455,7 +496,7 @@ class Server {
     if (!w.mapped) return;
     w.mapped = false;
     tellStructure(w, UnmapNotify, Message().u8(0).zeros(3));
-    changed = true;
+    change();
     leave(w);
   }
   // The window is not visible any more: the pointer, the focus and grabs go elsewhere.
@@ -868,7 +909,7 @@ class Server {
         int x = r.s16(), y = r.s16(), width = r.u16(), height = r.u16();
         if (w->inputOnly || !w->draw()) return;
         fill(*w, {x, y, width ? width : w->width - x, height ? height : w->height - y}, w->background);
-        changed = true;
+        change();
         if (data) expose(*w);
         return;
       }
@@ -879,7 +920,7 @@ class Server {
         r.skip(4);
         int fx = r.s16(), fy = r.s16(), tx = r.s16(), ty = r.s16(), width = r.u16(), height = r.u16();
         if (from->draw() && to->draw()) copy(*from, fx, fy, *to, tx, ty, width, height);
-        changed |= find(toId) != nullptr;
+        drew(c, toId);
         return event(c, NoExposure, 0, Message().u32(toId).u16(0).u8(opcode));
       }
       case 70: {  // PolyFillRectangle
@@ -888,7 +929,7 @@ class Server {
         if (!p) return error(c, BadDrawable, id, opcode);
         if (!p->draw()) return;
         while (r.left() >= 8) { int x = r.s16(), y = r.s16(), width = r.u16(), height = r.u16(); fill(*p, {x, y, width, height}, colour); }
-        changed |= find(id) != nullptr;
+        drew(c, id);
         return;
       }
       case 72: {  // PutImage
@@ -902,7 +943,7 @@ class Server {
         if (r.left() < size_t(width) * size_t(height) * 4) return error(c, BadLength, 0, opcode);
         Rect to = clip({x, y, width, height}, p->width, p->height);
         for (int line = to.y; line < to.y + to.height; line++) memcpy(&p->pixels[size_t(line) * size_t(p->width) + size_t(to.x)], r.at + (size_t(line - y) * size_t(width) + size_t(to.x - x)) * 4, size_t(to.width) * 4);
-        changed |= find(id) != nullptr;
+        drew(c, id);
         return;
       }
       case 73: {  // GetImage
