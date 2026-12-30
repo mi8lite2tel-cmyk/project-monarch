@@ -48,7 +48,7 @@ for f in modules:
         bad[f].append("needs " + ", ".join(missing))
     if "(NEEDED)" in run("readelf", "-dW", f):
         bad[f].append("asks for another library")
-allowed = {"libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so"}
+allowed = {"libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so", "libz.so"}
 for f in [core, *translator]:
     if others := set(re.findall(r"\(NEEDED\).*\[(.*)\]", run("readelf", "-dW", f))) - allowed:
         bad[f].append("asks for " + ", ".join(sorted(others)))
@@ -57,6 +57,6 @@ if translator and names("--defined-only", translator[0]) != {"monarch_translate"
 for f, why in bad.items():
     if why:
         print(f"{f[len(app) + 1:]} {'; '.join(why)}")
-if any(bad.values()) or not modules + translator:
+if any(bad.values()):
     sys.exit("Android's loader would refuse the app")
 print(f"{len(bad)} libraries fit Android's loader")

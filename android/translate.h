@@ -2,14 +2,8 @@
 #include <string>
 #include <vector>
 
-struct ANativeActivity;
-struct ALooper;
-
 // Translates the game for this phone when the app starts.
 namespace monarch_app {
-
-// On the main thread, before anything else: windows with the progress will belong to this activity.
-void attach(ANativeActivity*, ALooper*);
 
 // Translates the programs and all their libraries and returns when they are ready, which can
 // take minutes. If Android ends the app before that, the next call goes on from there. That is

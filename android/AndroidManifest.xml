@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.projectmonarch.game" android:versionCode="1" android:versionName="0.1">
   <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="33"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false"/>
   <!-- hasCode: there is no Java in this app, only libmonarch.so. -->
   <application android:label="Monarch" android:icon="@mipmap/icon" android:hasCode="false" android:extractNativeLibs="true" android:appCategory="game" android:allowBackup="false" android:allowNativeHeapPointerTagging="false">

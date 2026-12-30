@@ -1,7 +1,9 @@
 // What every gesture has to send to the game.
 #include <cstdio>
 #include <string>
+#include <vector>
 
+#include "../../android/keyboard.h"
 #include "../../android/touch.h"
 
 using monarch_x11::Input;
@@ -67,6 +69,46 @@ int main() {
   expect("turning the camera with the button held", "10,10 +1 40,10 -1");
   t.down(0, 10, 10, 12000); t.up(0, 12050); until(t, 12200);
   expect("tap while the camera follows the mouse", "10,10 +1 -1");
+
+  looks = false;
+  t.setPages(true);
+  t.down(0, 100, 300, 13000); until(t, 13500); t.move(0, 102, 240, 13510); t.move(0, 104, 180, 13520); t.move(0, 104, 250, 13530); t.up(0, 13600);
+  expect("moving a page", "100,300 +5 -5 +5 -5 +4 -4");
+  t.down(0, 10, 10, 14000); t.up(0, 14050); until(t, 14200);
+  expect("tap on a page", "10,10 +1 -1");
+
+  // The keyboard and the place of the picture beside it.
+  using monarch_app::arrange;
+  auto place = [](const monarch_app::Arrangement& a) {
+    g_sent = std::to_string(a.width) + "x" + std::to_string(a.height) + " " + std::to_string(a.x) + "," + std::to_string(a.y) + " " + std::to_string(a.keyboard);
+  };
+  place(arrange(1600, 720, 3200, 1440, false));
+  expect("a game that fits the screen", "1600x720 0,0 0");
+  place(arrange(1598, 720, 3200, 1440, false));
+  expect("a game that fits but for rounding", "1598x720 0,0 0");
+  place(arrange(700, 440, 3200, 1440, false));
+  expect("a small window", "977x440 138,0 0");
+  place(arrange(700, 440, 3200, 1440, true));
+  expect("a small window above the keyboard", "1711x770 505,0 330");
+  place(arrange(1600, 720, 1440, 3200, false));
+  expect("a phone held upright", "1600x3555 0,1417 0");
+
+  std::vector<monarch_app::Key> keys;
+  if (!monarch_app::readKeys("cells 15 5\n30 0 1 1.5 1\n42 1.5 1 2 1\n0 0 4 3 1\n28 13 3 2 1\n", keys)) printf("the list of keys is not read\n"), g_failed = 1;
+  monarch_app::Keyboard board(send);
+  board.set(keys);
+  auto at = [&](int finger, double x, double y, bool down) { if (down) board.down(finger, float(x / 15), float(y / 5)); else board.up(finger); };
+  at(0, 1, 1.5, true); at(0, 0, 0, false);
+  expect("a letter", "+30 -30");
+  at(0, 2, 1.5, true); at(0, 0, 0, false); at(0, 1, 1.5, true); at(1, 14, 3.5, true); at(0, 0, 0, false); at(1, 0, 0, false);
+  expect("shift is for one key", "+42 +30 -42 +28 -30 -28");
+  at(0, 2, 1.5, true); at(0, 0, 0, false); at(0, 2, 1.5, true); at(0, 0, 0, false);
+  for (int i = 0; i < 2; i++) at(0, 1, 1.5, true), at(0, 0, 0, false);
+  at(0, 2, 1.5, true); at(0, 0, 0, false);
+  expect("shift twice stays", "+42 +30 -30 +30 -30 -42");
+  if (at(0, 1, 4.5, true); !board.takeClosed()) printf("the keyboard does not close\n"), g_failed = 1;
+  at(0, 0, 0, false); at(0, 9, 0.5, true); at(0, 0, 0, false);
+  expect("no key", "");
 
   if (!g_failed) puts("touch: all gestures send what they should");
   return g_failed;

@@ -5,6 +5,7 @@
 //   two fingers tap         right click
 //   two fingers move        drag with the right button (many games scroll that way)
 //   two fingers spread      wheel
+// In a program with pages, such as Steam, one finger moves the page under it with the wheel.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -20,6 +21,8 @@ class Touch {
   // `looksAround`: whether the game turns its camera with the mouse at the moment.
   Touch(Send send, int slop, std::function<bool()> looksAround) : send_(std::move(send)), slop_(slop), looksAround_(std::move(looksAround)) {}
 
+  void setPages(bool pages) { pages_ = pages; }
+
   // Times are in milliseconds.
   void down(int finger, int x, int y, int64_t now);
   void move(int finger, int x, int y, int64_t now);
@@ -30,9 +33,10 @@ class Touch {
   int64_t next() const;
 
  private:
-  enum class Is { Free, Undecided, Dragging, TwoUndecided, TwoDragging, Pinching, Over };
+  enum class Is { Free, Undecided, Dragging, Scrolling, TwoUndecided, TwoDragging, Pinching, Over };
   struct Point { int x, y; };
   static constexpr int64_t kDecide = 100;  // a second finger that comes later is another gesture
+  static constexpr int kPage = 53;          // pixels that Chromium moves a page with one step of the wheel
   static constexpr int64_t kPress = 60;    // games that only look once per picture have to see a click
 
   Point middle() const;
@@ -43,9 +47,11 @@ class Touch {
   void press(int code, int64_t now);
   void release(int64_t now);
   void changed(int64_t now);
+  void turn(int wheel) { button(wheel, true); button(wheel, false); }
 
   Send send_;
   int slop_;
+  bool pages_ = false;
   std::function<bool()> looksAround_;
   std::map<int, Point> fingers_;
   Is is_ = Is::Free;

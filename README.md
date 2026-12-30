@@ -134,6 +134,13 @@ CXX=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh host-test
 ```
 
+The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). So far it has shown its sign-in form in an emulated system with the limits of Android, not yet on a phone:
+
+```sh
+mkdir steam-app && printf 'height 720\nsteam\n' > steam-app/start
+PACKAGE=org.projectmonarch.steam LABEL="Monarch Steam" ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/build.sh steam-app monarch-steam.apk
+```
+
 ## What is in here
 
 | Path | Contents |
@@ -143,7 +150,8 @@ TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh hos
 | `runner/` | `monarch-run`, which starts a recompiled program |
 | `host/` | `monarch-host`: runs ordinary ARM64 programs for Linux inside an Android app without root |
 | `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |
-| `android/` | The app: files, screen, fingers, APK |
+| `steam/` | Loads, checks and unpacks Valve's Steam client |
+| `android/` | The app: files, screen, fingers, keyboard, Steam client, APK |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | `recompile.py` for a program with all its libraries, `tpde.sh` to get TPDE, `count` to count executed ARM64 instructions |
 | `upscaler/` | Temporal upscaler for Vulkan with latency correction, tested on Adreno 660 but not in a game ([design and measurements, Russian](docs/upscaler.md)) |

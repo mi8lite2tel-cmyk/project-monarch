@@ -66,10 +66,17 @@ void Touch::changed(int64_t now) {
   switch (is_) {
     case Is::Undecided:
       if (!moved) return;
+      if (pages_) { is_ = Is::Scrolling; return changed(now); }
       if (!looksAround_()) press(1, now);  // where the finger came down
       is_ = Is::Dragging;
       [[fallthrough]];
     case Is::Dragging: pointer(p); return;
+    case Is::Scrolling:  // the pointer stays: it says which page
+      for (; p.y - start_.y >= kPage; start_.y += kPage) turn(4);
+      for (; start_.y - p.y >= kPage; start_.y -= kPage) turn(5);
+      for (; p.x - start_.x >= kPage; start_.x += kPage) turn(6);
+      for (; start_.x - p.x >= kPage; start_.x -= kPage) turn(7);
+      return;
     case Is::TwoUndecided:
       if (std::abs(spread() - startSpread_) > 3 * slop_) { is_ = Is::Pinching; return changed(now); }
       if (!moved) return;
@@ -81,9 +88,7 @@ void Touch::changed(int64_t now) {
       for (constexpr double kStep = 1.25;;) {
         const double by = spread() / startSpread_;
         if (by < kStep && by > 1 / kStep) return;
-        const int wheel = by > 1 ? 4 : 5;
-        button(wheel, true);
-        button(wheel, false);
+        turn(by > 1 ? 4 : 5);
         startSpread_ *= by > 1 ? kStep : 1 / kStep;
       }
     case Is::Free: case Is::Over: return;
@@ -106,11 +111,11 @@ void Touch::cancel(int64_t now) {
 
 void Touch::tick(int64_t now) {
   if (releaseAt_ >= 0 && now >= releaseAt_) release(now);
-  if (is_ == Is::Undecided && now >= since_ + kDecide) { press(1, now); is_ = Is::Dragging; }
+  if (is_ == Is::Undecided && !pages_ && now >= since_ + kDecide) { press(1, now); is_ = Is::Dragging; }
 }
 
 int64_t Touch::next() const {
   int64_t t = releaseAt_;
-  if (is_ == Is::Undecided) t = t < 0 ? since_ + kDecide : std::min(t, since_ + kDecide);
+  if (is_ == Is::Undecided && !pages_) t = t < 0 ? since_ + kDecide : std::min(t, since_ + kDecide);
   return t;
 }

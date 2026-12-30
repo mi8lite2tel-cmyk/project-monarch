@@ -49,13 +49,14 @@ if(TPDE)
 endif()
 
 enable_testing()
-add_executable(touch-test tests/touch/test.cpp android/touch.cpp)
+add_executable(touch-test tests/touch/test.cpp android/touch.cpp android/keyboard.cpp)
 target_compile_options(touch-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME touch COMMAND touch-test)
 add_executable(picture-test tests/picture/test.cpp bridge/x11/server.cpp bridge/x11/glx.cpp)
 target_compile_options(picture-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME picture COMMAND picture-test)
 add_test(NAME corrupted COMMAND ${CMAKE_SOURCE_DIR}/tests/corrupted/run.py $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/corrupted)
+add_test(NAME steam COMMAND ${CMAKE_SOURCE_DIR}/tests/steam/run.sh ${CMAKE_BINARY_DIR}/steam)  # needs zlib1g-dev; with JAVA_HOME also what the app loads with Java
 find_program(QEMU_SYSTEM qemu-system-aarch64)
 if(QEMU_SYSTEM AND DEFINED ENV{TEST_KERNEL} AND DEFINED ENV{TEST_BUSYBOX})  # both for ARM64, see README
   add_test(NAME host COMMAND ${CMAKE_SOURCE_DIR}/tests/host/run.sh ${CMAKE_BINARY_DIR}/host)

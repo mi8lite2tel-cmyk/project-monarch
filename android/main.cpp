@@ -7,7 +7,6 @@
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
-#include <android/native_window.h>
 #include <android/window.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -19,14 +18,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -38,8 +35,13 @@
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
 #include "java.h"
+#include "keyboard.h"
+#include "progress.h"
+#include "screen.h"
+#include "steam.h"
 #include "touch.h"
 #include "translate.h"
+#include "web.h"
 
 using monarch_x11::Input;
 
@@ -51,58 +53,7 @@ int64_t now() {
   return int64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
 }
 
-// ---- the picture
-
-class Surface final : public monarch_x11::Screen {
- public:
-  void set(ANativeWindow* w) {
-    std::lock_guard lock(busy_);
-    if (w) ANativeWindow_acquire(w), windows_++;
-    if (window_) ANativeWindow_release(window_);
-    window_ = w;
-    arrived_.notify_all();
-  }
-  // Waits for the first window: Android makes it when the app becomes visible.
-  void size(int& width, int& height) {
-    std::unique_lock lock(busy_);
-    arrived_.wait(lock, [&] { return window_; });
-    width = ANativeWindow_getWidth(window_);
-    height = ANativeWindow_getHeight(window_);
-  }
-
-  void show(const uint32_t* pixels, int width, int height, int stride) override {
-    std::lock_guard lock(busy_);
-    if (!window_ || forVulkan_) return;
-    ANativeWindow_setBuffersGeometry(window_, width, height, WINDOW_FORMAT_RGBX_8888);  // Android scales it to the screen
-    ANativeWindow_Buffer b;
-    if (ANativeWindow_lock(window_, &b, nullptr)) return;
-    for (int y = 0; y < std::min(height, b.height); y++) {
-      const uint32_t* from = pixels + size_t(y) * size_t(stride);
-      uint32_t* to = static_cast<uint32_t*>(b.bits) + size_t(y) * size_t(b.stride);
-      for (int x = 0; x < std::min(width, b.width); x++) to[x] = 0xff000000 | (from[x] & 0xff) << 16 | (from[x] & 0xff00) | (from[x] >> 16 & 0xff);
-    }
-    ANativeWindow_unlockAndPost(window_);
-  }
-  uint32_t nativeNumber() override {
-    std::lock_guard lock(busy_);
-    return window_ ? windows_ : 0;
-  }
-  Native nativeWindow(std::chrono::nanoseconds longest) override {
-    std::unique_lock lock(busy_);
-    if (!arrived_.wait_for(lock, longest, [&] { return window_; })) return {};
-    forVulkan_ = true;
-    ANativeWindow_acquire(window_);
-    return {window_, windows_};
-  }
-
- private:
-  std::mutex busy_;
-  std::condition_variable arrived_;
-  ANativeWindow* window_ = nullptr;
-  uint32_t windows_ = 0;  // so far
-  bool forVulkan_ = false;
-};
-Surface g_surface;
+monarch_app::Surface g_surface;
 std::atomic<bool> g_running = false;
 std::string g_brokenLog;
 
@@ -121,8 +72,11 @@ class Hands {
     }, this);
   }
 
-  // The system scales the picture to its window, so places have to be scaled back.
-  void resized(int width, int height) { width_ = width; height_ = height; }
+  // For programs with text and pages.
+  void offerKeyboard(std::vector<monarch_app::Key> keys) {
+    keyboard_.set(std::move(keys));
+    touch_.setPages(true);
+  }
 
   bool take(const AInputEvent* e) {
     if (!g_running) return false;
@@ -142,11 +96,24 @@ class Hands {
     if (at >= 0) t.it_value = {time_t(at / 1000), long(at % 1000) * 1000000 + 1};
     timerfd_settime(timer_, TFD_TIMER_ABSTIME, &t, nullptr);
   }
-  void place(const AInputEvent* e, size_t i, int& x, int& y) const {
-    int width, height;
-    monarch_x11::pictureSize(width, height);
-    x = int(AMotionEvent_getX(e, i) * float(width) / float(width_));
-    y = int(AMotionEvent_getY(e, i) * float(height) / float(height_));
+  static auto place(const AInputEvent* e, size_t i) { return g_surface.place(AMotionEvent_getX(e, i), AMotionEvent_getY(e, i)); }
+  static void place(const AInputEvent* e, size_t i, int& x, int& y) {
+    const auto p = place(e, i);
+    x = p.x;
+    y = p.y;
+  }
+  // Fingers on the keyboard and its button never reach the picture.
+  bool typed(int finger, const monarch_app::Surface::Place& p) {
+    if (p.on == p.Picture) return false;
+    if (p.on == p.Button) open_ = true, keyboard_.down(finger, -1, -1);
+    else keyboard_.down(finger, p.keyX, p.keyY);
+    if (keyboard_.takeClosed()) open_ = false;
+    showKeys();
+    return true;
+  }
+  void showKeys() {
+    g_surface.showKeys(open_, keyboard_.shifted(), keyboard_.pressed());
+    monarch_x11::refresh();
   }
 
   bool key(const AInputEvent* e) {
@@ -222,6 +189,7 @@ class Hands {
     int x, y;
     switch (action & AMOTION_EVENT_ACTION_MASK) {
       case AMOTION_EVENT_ACTION_DOWN: case AMOTION_EVENT_ACTION_POINTER_DOWN:
+        if (typed(AMotionEvent_getPointerId(e, which), place(e, which))) break;
         place(e, which, x, y);
         touch_.down(AMotionEvent_getPointerId(e, which), x, y, at);
         break;
@@ -231,20 +199,31 @@ class Hands {
           touch_.move(AMotionEvent_getPointerId(e, i), x, y, at);
         }
         break;
-      case AMOTION_EVENT_ACTION_UP: case AMOTION_EVENT_ACTION_POINTER_UP: touch_.up(AMotionEvent_getPointerId(e, which), at); break;
-      case AMOTION_EVENT_ACTION_CANCEL: touch_.cancel(at); break;
+      case AMOTION_EVENT_ACTION_UP: case AMOTION_EVENT_ACTION_POINTER_UP:
+        if (keyboard_.up(AMotionEvent_getPointerId(e, which))) showKeys();
+        else touch_.up(AMotionEvent_getPointerId(e, which), at);
+        break;
+      case AMOTION_EVENT_ACTION_CANCEL:
+        for (size_t i = 0; i < AMotionEvent_getPointerCount(e); i++) if (keyboard_.up(AMotionEvent_getPointerId(e, i))) showKeys();
+        touch_.cancel(at);
+        break;
     }
     return true;
   }
 
   Touch touch_{monarch_x11::send, 12, monarch_x11::looksAround};
-  int timer_ = -1, width_ = 1, height_ = 1;
+  monarch_app::Keyboard keyboard_{monarch_x11::send};
+  bool open_ = false;  // the keyboard
+  int timer_ = -1;
   int32_t buttons_ = 0;
   bool triggers_ = false;  // the gamepad tells how far they are pressed
 };
 Hands g_hands;
 
 // ---- the game
+
+// Lines of the log that tell whether the last run ended as it should.
+constexpr char kEnded[] = "monarch: the game ended with code ", kHidden[] = "monarch: not visible\n", kVisible[] = "monarch: visible\n", kFailed[] = "monarch: cannot go on: ";
 
 void makeDirectories(const std::string& path) {
   for (size_t at = path.find('/', 1); at != std::string::npos; at = path.find('/', at + 1)) mkdir(path.substr(0, at).c_str(), 0700);
@@ -273,6 +252,7 @@ void unpack(AAssetManager* assets, const std::string& to) {
     close(fd);
   }
   if (build == have) return;
+  makeDirectories(stamp);
   std::vector<char> part(1 << 20);
   while (std::getline(list, name)) {
     const std::string path = to + "/" + name;
@@ -296,11 +276,12 @@ std::string replaced(std::string s, const std::vector<std::pair<std::string, std
   return s;
 }
 
-struct Start { AAssetManager* assets; std::string files; };
+struct Start { AAssetManager* assets; std::string files; JavaVM* java; std::vector<std::string> nameServers; };
 
 // Lines of `game/start`: "height 720", "set NAME=value", "run <program>", "with <argument>",
 // "once <file of the game> <place in the home folder>" for settings that a player may change later,
-// "translate <program>" if modules/ does not come ready with the app.
+// "translate <program>" if modules/ does not come ready with the app, "steam" if the Steam client
+// has to run. Without "run" there is only the client.
 void startGame(const Start& s) {
   const std::string game = s.files + "/game", home = s.files + "/home";
   const int64_t began = now();
@@ -314,6 +295,8 @@ void startGame(const Start& s) {
   for (std::string line; std::getline(text, line);) lines.push_back(line);
   for (auto& l : lines) if (l.starts_with("translate ")) translated.push_back(replaced(l.substr(10), {{"{game}", game}}));
   if (!translated.empty()) monarch_app::translate(translated, game);
+  const bool steam = std::find(lines.begin(), lines.end(), "steam") != lines.end();
+  if (steam) monarch_app::prepareSteam(s.java, s.files, s.nameServers);
   int width, height, wanted = 720;
   g_surface.size(width, height);
   for (auto& l : lines) if (l.starts_with("height ")) wanted = atoi(l.c_str() + 7);
@@ -332,10 +315,26 @@ void startGame(const Start& s) {
     }
     if (l.starts_with("run ") || l.starts_with("with ")) arguments.push_back(replaced(l.substr(l.find(' ') + 1), values));
   }
-  if (arguments.empty()) throw std::runtime_error("game/start does not say what to run");
+  if (arguments.empty() && !steam) throw std::runtime_error("game/start does not say what to run");
 
   monarch_x11::start(g_surface, width, height, monarch_runtime::sharedMemory);
   monarch_runtime::g_connectToDisplay = monarch_x11::connect;
+  if (steam) {
+    std::vector<monarch_app::Key> keys;
+    if (!monarch_app::readKeys(readAsset(s.assets, "keyboard.keys"), keys)) throw std::runtime_error("the app has no keyboard");
+    g_hands.offerKeyboard(std::move(keys));
+    g_surface.offerKeyboard(readAsset(s.assets, "keyboard.gray"));
+    monarch_app::startSteam();
+    if (arguments.empty()) {
+      g_running = true;
+      fprintf(stderr, "monarch: starting Steam on a screen of %dx%d after %lld ms\n", width, height, static_cast<long long>(now() - began));
+      const int code = monarch_app::waitForSteam();
+      monarch_app::stopSteam();
+      if (code) throw std::runtime_error("Steam ended with code " + std::to_string(code) + ".");
+      fprintf(stderr, "%s0\n", kEnded);
+      _exit(0);
+    }
+  }
   monarch_gamepad::plugIn();
   g_running = true;
   setenv("MONARCH_ROOT", (game + "/root").c_str(), 1);
@@ -356,20 +355,18 @@ void* gameThread(void* p) try {
   startGame(*static_cast<Start*>(p));
   return nullptr;
 } catch (std::exception& e) {
-  fprintf(stderr, "monarch: %s\n", e.what());
+  fprintf(stderr, "%s%s\n", kFailed, e.what());
   __android_log_print(ANDROID_LOG_ERROR, "monarch", "%s", e.what());
-  _exit(1);
+  monarch_app::endProgress("Monarch cannot go on", std::string(e.what()) + "\nStart the app again to send its log.", "OK");
+  return nullptr;
 }
 
-// Lines of the log that tell whether the last run ended as it should.
-constexpr char kEnded[] = "monarch: the game ended with code ", kHidden[] = "monarch: not visible\n", kVisible[] = "monarch: visible\n";
-
-// The end of the last log if the game broke off while it was visible, else nothing.
+// The end of the last log if the game could not go on or broke off while it was visible, else nothing.
 std::string brokenLog(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   std::string text{std::istreambuf_iterator<char>(f), {}};
   const size_t visible = text.rfind(kVisible), hidden = text.rfind(kHidden);
-  if (visible == std::string::npos || text.find(kEnded) != std::string::npos || (hidden != std::string::npos && hidden > visible)) return {};
+  if (text.find(kFailed) == std::string::npos && (visible == std::string::npos || text.find(kEnded) != std::string::npos || (hidden != std::string::npos && hidden > visible))) return {};
   std::erase_if(text, [](char c) { return c != '\n' && (c < 32 || c > 126); });  // what Java takes as it is
   return text.substr(text.size() - std::min<size_t>(text.size(), 60000));
 }
@@ -385,13 +382,12 @@ void redirectOutput(const std::string& logs) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
 }
 
-// The size that places of fingers refer to. A window whose buffers have a size of their own only tells that one.
 void measure(ANativeActivity* a) {
   JNIEnv* e = a->env;
   jobject view = call(e, call(e, a->clazz, "getWindow", "()Landroid/view/Window;"), "getDecorView", "()Landroid/view/View;");
   auto size = [&](const char* name) { return int(e->CallIntMethod(view, e->GetMethodID(e->GetObjectClass(view), name, "()I"))); };
   const int width = size("getWidth"), height = size("getHeight");
-  if (width > 0 && height > 0) g_hands.resized(width, height);
+  if (width > 0 && height > 0) g_surface.measured(width, height);
 }
 
 // Lets the player send a text with another app.
@@ -426,7 +422,7 @@ void useWholeScreen(ANativeActivity* a) {
 extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActivity* activity, void*, size_t) {
   ANativeActivityCallbacks& on = *activity->callbacks;
   on.onNativeWindowCreated = [](ANativeActivity* a, ANativeWindow* w) {
-    g_hands.resized(ANativeWindow_getWidth(w), ANativeWindow_getHeight(w));
+    g_surface.measured(ANativeWindow_getWidth(w), ANativeWindow_getHeight(w));
     measure(a);
     g_surface.set(w);
     monarch_x11::refresh();
@@ -450,7 +446,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, size_t(64) << 20);  // recompiled functions keep their registers there
     pthread_t thread;
-    if (pthread_create(&thread, &attributes, gameThread, new Start{a->assetManager, a->internalDataPath})) _exit(1);
+    if (pthread_create(&thread, &attributes, gameThread, new Start{a->assetManager, a->internalDataPath, a->vm, monarch_app::nameServers(a->env, a->clazz)})) _exit(1);
     pthread_detach(thread);
   };
   on.onContentRectChanged = [](ANativeActivity* a, const ARect*) { measure(a); };
@@ -465,7 +461,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   };
   on.onInputQueueDestroyed = [](ANativeActivity*, AInputQueue* q) { AInputQueue_detachLooper(q); };
   on.onWindowFocusChanged = [](ANativeActivity* a, int focused) { if (focused) useWholeScreen(a); };
-  on.onDestroy = [](ANativeActivity*) { _exit(0); };  // the game cannot go on without its screen
+  on.onDestroy = [](ANativeActivity*) { monarch_app::stopSteam(); _exit(0); };  // the game cannot go on without its screen
   ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
 
   static bool started = false;
@@ -475,5 +471,5 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   redirectOutput(logs);
   monarch_runtime::g_onExit = [](int code) { fprintf(stderr, "%s%d\n", kEnded, code); };
   g_hands.attach(ALooper_forThread());
-  monarch_app::attach(activity, ALooper_forThread());
+  monarch_app::attachProgress(activity, ALooper_forThread());
 }

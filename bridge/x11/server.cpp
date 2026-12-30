@@ -100,6 +100,7 @@ struct Client {
   uint32_t ids = 0;  // first resource number of this client
   bool greeted = false, gone = false, bigRequests = false;
   bool outside = false;  // another process, with its own OpenGL
+  FindMemory findMemory = nullptr;
   bool drawing = false;  // the picture may be unfinished
   bool more = false;     // and certainly is
   bool asks = false;     // ends its pictures with a question, as XSync does
@@ -134,7 +135,7 @@ struct Rect { int x, y, width, height; };
 
 class Server {
  public:
-  Server(Screen& s, int w, int h, FindMemory m) : screen(s), findMemory(m), wake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
+  Server(Screen& s, int w, int h) : screen(s), wake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
     static constexpr const char* kNames[] = {"PRIMARY", "SECONDARY", "ARC", "ATOM", "BITMAP", "CARDINAL", "COLORMAP", "CURSOR", "CUT_BUFFER0", "CUT_BUFFER1", "CUT_BUFFER2", "CUT_BUFFER3", "CUT_BUFFER4", "CUT_BUFFER5", "CUT_BUFFER6", "CUT_BUFFER7",
         "DRAWABLE", "FONT", "INTEGER", "PIXMAP", "POINT", "RECTANGLE", "RESOURCE_MANAGER", "RGB_COLOR_MAP", "RGB_BEST_MAP", "RGB_BLUE_MAP", "RGB_DEFAULT_MAP", "RGB_GRAY_MAP", "RGB_GREEN_MAP", "RGB_RED_MAP", "STRING", "VISUALID", "WINDOW",
         "WM_COMMAND", "WM_HINTS", "WM_CLIENT_MACHINE", "WM_ICON_NAME", "WM_ICON_SIZE", "WM_NAME", "WM_NORMAL_HINTS", "WM_SIZE_HINTS", "WM_ZOOM_HINTS", "MIN_SPACE", "NORM_SPACE", "MAX_SPACE", "END_SPACE", "SUPERSCRIPT_X", "SUPERSCRIPT_Y",
@@ -171,7 +172,6 @@ class Server {
   }
 
   Screen& screen;
-  const FindMemory findMemory;
 
   // ---- called by other threads
   void pictureSize(int& width, int& height) {
@@ -186,11 +186,11 @@ class Server {
     if (w) width = w->width, height = w->height;
     return w;
   }
-  void enqueue(const Input* input, int fd, bool outside = false) {
+  void enqueue(const Input* input, int fd, FindMemory memory = nullptr, bool outside = false) {
     {
       std::lock_guard lock(mutex);
       if (input) inputs.push_back(*input);
-      else if (fd >= 0) arrivals.push_back({fd, outside});
+      else if (fd >= 0) arrivals.push_back({fd, memory, outside});
       else again = true;
     }
     uint64_t one = 1;
@@ -201,7 +201,8 @@ class Server {
   int wake;
   std::mutex mutex;  // guards the next three
   std::vector<Input> inputs;
-  std::vector<std::pair<int, bool>> arrivals;
+  struct Arrival { int fd; FindMemory memory; bool outside; };
+  std::vector<Arrival> arrivals;
   bool again = false;  // show the picture although nothing changed
   std::mutex busy;   // guards everything below
 
@@ -283,12 +284,13 @@ class Server {
     uint64_t n;
     if (read(wake, &n, sizeof n) < 0) return;
     std::vector<Input> events;
-    std::vector<std::pair<int, bool>> fds;
+    std::vector<Arrival> fds;
     { std::lock_guard lock(mutex); events.swap(inputs); fds.swap(arrivals); if (std::exchange(again, false)) change(); }
-    for (auto [fd, outside] : fds) {
+    for (auto [fd, memory, outside] : fds) {
       auto& c = *clients.emplace_back(std::make_unique<Client>());
       c.fd = fd;
       c.outside = outside;
+      c.findMemory = memory;
       c.ids = nextIds;
       nextIds += kIdsPerClient;
     }
@@ -1018,7 +1020,7 @@ class Server {
         std::string_view name{reinterpret_cast<const char*>(r.at), std::min(n, r.left())};
         if (trace) fprintf(stderr, "x11: asked for extension %.*s\n", int(name.size()), name.data());
         if (name == "BIG-REQUESTS") return reply(c, 0, Message().u8(1).u8(kBigRequests).u8(0).u8(0));
-        if (name == "MIT-SHM" && findMemory) return reply(c, 0, Message().u8(1).u8(kSharedMemory).u8(kShmCompletion).u8(kBadSegment));
+        if (name == "MIT-SHM" && c.findMemory) return reply(c, 0, Message().u8(1).u8(kSharedMemory).u8(kShmCompletion).u8(kBadSegment));
         if (name == "RANDR" && c.outside) return reply(c, 0, Message().u8(1).u8(kDisplays).u8(kDisplayEvents).u8(kDisplayErrors));
         if (name == "GLX" && c.outside) return reply(c, 0, Message().u8(1).u8(kGl).u8(kGlEvents).u8(kGlErrors));
         return reply(c, 0, Message().u8(0).u8(0).u8(0).u8(0));
@@ -1183,13 +1185,13 @@ class Server {
       if (offset + size > s->second.size) return fail(BadValue, uint32_t(offset)), nullptr;
       return s->second.bytes.get() + offset;
     };
-    if (!findMemory) return fail(BadImplementation, 0);
+    if (!c.findMemory) return fail(BadImplementation, 0);
     switch (minor) {
       case 0: return reply(c, 0, Message().u16(1).u16(1).u16(0).u16(0).u8(2));
       case 1: {
         uint32_t segment = r.u32(), id = r.u32();
         Shared s;
-        s.bytes = findMemory(int(id), s.size);
+        s.bytes = c.findMemory(int(id), s.size);
         if (!s.bytes) return fail(BadAccess, id);
         shared[segment] = std::move(s);
         return;
@@ -1248,26 +1250,28 @@ class Server {
 };
 
 Server* g_server = nullptr;
+FindMemory g_memoryOfGame = nullptr;
 
 }  // namespace
 
 void start(Screen& screen, int width, int height, FindMemory memory) {
-  g_server = new Server(screen, width, height, memory);  // lives as long as the process
+  g_memoryOfGame = memory;
+  g_server = new Server(screen, width, height);  // lives as long as the process
   std::thread([] { g_server->run(); }).detach();
 }
 
 int connect() {
   int ends[2];
   if (!g_server || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -1;
-  g_server->enqueue(nullptr, ends[0]);
+  g_server->enqueue(nullptr, ends[0], g_memoryOfGame);
   return ends[1];
 }
 
-void accept(int socket) {
-  std::thread([socket] {
+void accept(int socket, FindMemory memory) {
+  std::thread([socket, memory] {
     for (;;) {
       const int fd = accept4(socket, nullptr, nullptr, SOCK_CLOEXEC);
-      if (fd >= 0) g_server->enqueue(nullptr, fd, true);
+      if (fd >= 0) g_server->enqueue(nullptr, fd, memory, true);
       else if (errno != EINTR && errno != ECONNABORTED && errno != EMFILE) return;
     }
   }).detach();

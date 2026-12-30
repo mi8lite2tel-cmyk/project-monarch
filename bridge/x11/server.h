@@ -42,7 +42,7 @@ void start(Screen&, int width, int height, FindMemory = nullptr);
 // The other end of a new connection, or -1. Does what connect() to an X server would.
 int connect();
 // Takes the connections of other processes from this listening socket, in a thread of its own.
-void accept(int socket);
+void accept(int socket, FindMemory = nullptr);
 void send(const Input&);
 // The size of a window; false: there is none with this number.
 bool windowSize(uint32_t window, int& width, int& height);

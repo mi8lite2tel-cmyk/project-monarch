@@ -216,6 +216,10 @@ static JNINativeInterface javaFunctions() {
   f.NewGlobalRef = [](JNIEnv*, jobject o) { return o; };
   f.DeleteGlobalRef = [](JNIEnv*, jobject) {};
   f.ExceptionCheck = [](JNIEnv*) { return jboolean(0); };
+  f.ExceptionOccurred = [](JNIEnv*) { return jthrowable(nullptr); };
+  f.ExceptionClear = [](JNIEnv*) {};
+  f.PushLocalFrame = [](JNIEnv*, jint) { return jint(0); };
+  f.PopLocalFrame = [](JNIEnv*, jobject) { return jobject(nullptr); };
   return f;
 }
 
@@ -262,6 +266,13 @@ int main(int argc, char** argv) {
   static ANativeActivity activity = {};
   activity.callbacks = &callbacks;
   activity.env = &env;
+  // Other threads get no Java, so there is no internet.
+  static JNIInvokeInterface machine = {};
+  machine.GetEnv = [](JavaVM*, void**, jint) { return jint(JNI_EDETACHED); };
+  machine.AttachCurrentThread = [](JavaVM*, JNIEnv**, void*) { return jint(JNI_ERR); };
+  static JavaVM vm;
+  vm.functions = &machine;
+  activity.vm = &vm;
   activity.clazz = anything();
   activity.assetManager = &assets;
   activity.internalDataPath = activity.externalDataPath = folder.c_str();

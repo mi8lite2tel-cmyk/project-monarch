@@ -8,7 +8,8 @@
 # and whatever else the game needs. With TRANSLATOR=<libmonarchc.so> (translator.sh) the app
 # makes modules/ on the phone when it starts for the first time, of what `start` names. The keystore, password "android", is made if
 # it does not exist. Android only updates an app that is signed with the same one.
-# Needs aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
+# PACKAGE and LABEL are the names of the app for Android and for the player.
+# Needs ImageMagick with DejaVu Sans, aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); root=$here/..
 game=$(realpath "$1"); apk=$(realpath "$2"); keys=$(realpath "${KEYSTORE:?}")
@@ -16,7 +17,9 @@ cxx=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-andro
 work=$(mktemp -d); trap 'rm -r "$work"' EXIT
 
 mkdir -p "$work/apk/lib/arm64-v8a" "$work/apk/assets/game" "$work/res/mipmap"
-set -- "$here"/*.cpp "$root"/compiler/busy.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/*.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
+"$here/keyboard.py" "$work/apk/assets"
+CXX=$cxx "$root/host/build.sh" "$work/apk/lib/arm64-v8a/libmonarch-host.so"
+set -- "$here"/*.cpp "$root"/steam/*.cpp "$root"/compiler/busy.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/*.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
 xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}
 if [ -e "$xml" ]; then
   "$root/bridge/vulkan/generate.py" "$xml" "$work"
@@ -25,7 +28,7 @@ if [ -e "$xml" ]; then
 fi
 # -z global: the recompiled files find the runtime although nothing in them names this library.
 "$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror "$@" -o "$work/apk/lib/arm64-v8a/libmonarch.so" \
-  -static-libstdc++ -Wl,-z,global -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl
+  -static-libstdc++ -Wl,-z,global -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl -lz
 
 if [ -n "${TRANSLATOR:-}" ]; then
   cp "$TRANSLATOR" "$work/apk/lib/arm64-v8a/libmonarchc.so"
@@ -36,10 +39,11 @@ else
 fi
 (cd "$game" && find . -type f ! -path './modules/*.contracts' ! -name '*.log' ! -path "./$unused" | sed 's|^\./||' | sort) > "$work/names"
 (cd "$game" && xargs -d '\n' cp -L --parents -t "$work/apk/assets/game" < "$work/names")
-(cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names") > "$work/apk/assets/game/files"
+(cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names" || true) > "$work/apk/assets/game/files"
 
 cp "$root/assets/icon.png" "$work/res/mipmap/icon.png"
-aapt package -f -M "$here/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
+sed "s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
+aapt package -f -M "$work/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
 (cd "$work/apk" && zip -qr ../app.zip lib assets)
 rm -f "$apk"; zipalign -p 4 "$work/app.zip" "$apk"
 [ -e "$keys" ] || keytool -genkeypair -keystore "$keys" -storepass android -alias monarch -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Project Monarch"
