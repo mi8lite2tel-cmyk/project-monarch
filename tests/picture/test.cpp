@@ -1,7 +1,10 @@
 // Whether the X server shows whole pictures only. A program sends every picture in strips,
 // as libX11 does, with pauses in between, and no picture on the screen may have two colours.
 // Another one draws the next picture into shared memory as soon as it hears that it may.
+// Programs of other processes see OpenGL and the display, the game does not.
 #include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -12,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -48,7 +52,7 @@ constexpr int kSegment = 77;
 uint32_t g_shared[4 * kWidth * kHeight];
 
 struct Program {
-  int fd = monarch_x11::connect();
+  int fd;
   uint32_t ids = 0, root = 0;
   void send(const std::vector<uint8_t>& b) { for (size_t at = 0; at < b.size();) at += size_t(write(fd, &b[at], b.size() - at)); }
   void receive(void* to, size_t size) { for (size_t at = 0; at < size;) at += size_t(read(fd, static_cast<uint8_t*>(to) + at, size - at)); }
@@ -60,7 +64,7 @@ struct Program {
     b[2] = uint8_t(b.size() / 4); b[3] = uint8_t(b.size() / 4 >> 8);
     send(b);
   }
-  Program() {
+  explicit Program(int connection = monarch_x11::connect()) : fd(connection) {
     send({'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0});
     uint8_t head[8];
     receive(head, 8);
@@ -82,13 +86,24 @@ struct Program {
     for (size_t i = 0; i < pixels.size(); i++) pixels[i] = uint8_t(colour >> 8 * (i % 4));
     request(72, 2, {{4, ids}, {4, 0}, {2, kWidth}, {2, uint32_t(lines)}, {2, 0}, {2, uint32_t(y)}, {2, 24 << 8}, {2, 0}}, pixels);
   }
+  std::vector<uint32_t> answer() {  // events may come first
+    std::vector<uint32_t> b(8);
+    do receive(b.data(), 32); while ((b[0] & 0xff) > 1);
+    if (!(b[0] & 0xff)) { printf("error %d\n", b[0] >> 8 & 0xff); exit(1); }
+    b.resize(8 + b[1]);
+    receive(&b[8], b[1] * 4);
+    return b;
+  }
+  int find(std::string_view name) {  // QueryExtension
+    std::vector<uint8_t> padded(name.begin(), name.end());
+    padded.resize((name.size() + 3) & ~size_t(3));
+    request(98, 0, {{2, uint32_t(name.size())}, {2, 0}}, padded);
+    const uint32_t b = answer()[2];
+    return b & 0xff ? int(b >> 8 & 0xff) : 0;
+  }
   void shareMemory() {  // ShmAttach
-    char name[] = "MIT-SHM";
-    request(98, 0, {{2, 7}, {2, 0}}, {name, name + 8});
-    uint8_t b[32];
-    do receive(b, 32); while (b[0] != 1);
-    if (!b[8]) { puts("no shared memory"); exit(1); }
-    extension = b[9];
+    extension = find("MIT-SHM");
+    if (!extension) { puts("no shared memory"); exit(1); }
     request(extension, 1, {{4, ids + 1}, {4, kSegment}, {4, 1}});
   }
   void sharedPicture(uint32_t colour) {  // ShmPutImage: the lower right quarter of the memory
@@ -109,6 +124,46 @@ static void check(bool good, const char* what) {
   if (good && !g_film.torn) return;
   printf("%s: %zu whole pictures, %d torn ones\n", what, g_film.colours.size(), g_film.torn);
   exit(1);
+}
+
+static void require(bool good, const char* what) { if (!good) { printf("not true: %s\n", what); exit(1); } }
+
+// A program in another process, which comes through a socket with a name.
+static void outside() {
+  sockaddr_un at{AF_UNIX, "monarch-picture-test"};
+  unlink(at.sun_path);
+  const int s = socket(AF_UNIX, SOCK_STREAM, 0), fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  require(!bind(s, reinterpret_cast<sockaddr*>(&at), sizeof at) && !listen(s, 4), "there is a socket");
+  monarch_x11::accept(s);
+  require(!connect(fd, reinterpret_cast<sockaddr*>(&at), sizeof at), "the server listens");
+  unlink(at.sun_path);
+  Program p(fd), game;
+  require(!game.find("GLX") && !game.find("RANDR"), "the game gets no OpenGL from the server");
+  const int gl = p.find("GLX"), displays = p.find("RANDR");
+  require(gl && displays, "other programs do");
+
+  p.request(gl, 21, {{4, 0}});  // GetFBConfigs
+  auto b = p.answer();
+  const size_t each = b[3] * 2;
+  require(b[2] == 2 && b.size() == 8 + b[2] * each, "there are two configs");
+  uint32_t visuals[2] = {};
+  for (size_t i = 0; i < 2; i++) for (size_t a = 0; a < each; a += 2) if (b[8 + i * each + a] == 0x800b) visuals[i] = b[9 + i * each + a];
+  require(visuals[0] && visuals[1] && visuals[0] != visuals[1], "each has its own visual");
+  p.request(gl, 14, {{4, 0}});  // GetVisualConfigs
+  b = p.answer();
+  require(b[2] == 2 && b.size() == 8 + b[2] * b[3] && b[8] == visuals[0], "the old request says the same");
+
+  p.request(displays, 25, {{4, p.root}});  // GetScreenResourcesCurrent
+  b = p.answer();
+  const uint32_t screen = b[8], output = b[9];
+  p.request(displays, 20, {{4, screen}, {4, 0}});  // GetCrtcInfo
+  b = p.answer();
+  require(b[4] == (kWidth | kHeight << 16), "the display has the size of the screen");
+  p.request(displays, 9, {{4, output}, {4, 0}});  // GetOutputInfo
+  b = p.answer();
+  require(b[3] == screen, "and is connected");
+  p.picture(500, 500us);
+  check(g_film.shows(500), "a program of another process");
 }
 
 int main() {
@@ -135,13 +190,14 @@ int main() {
       check(g_film.shows(c), "a program that asks after every picture");
     }
   }
+  outside();
   Program p;
   size_t before;
   { std::lock_guard lock(g_film.busy); before = g_film.colours.size() + size_t(g_film.torn); }
   for (const auto end = std::chrono::steady_clock::now() + 400ms; std::chrono::steady_clock::now() < end;) p.picture(99, 100us);
   std::lock_guard lock(g_film.busy);
   if (g_film.colours.size() + size_t(g_film.torn) == before) return puts("a program that never pauses is never shown"), 1;
-  puts("picture: only whole pictures are shown");
+  puts("picture: only whole pictures are shown, and other processes can show theirs");
   fflush(stdout);
   _exit(0);  // the server has no end
 }

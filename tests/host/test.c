@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/ipc.h>
 #include <sys/sem.h>
+#include <sys/ptrace.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -267,6 +268,7 @@ static void memory(void) {
 }
 
 static void forbidden(void) {
+  CHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == -1 && errno == EPERM);
   CHECK(syscall(SYS_mq_unlink, "x") == -1 && errno == ENOSYS);
   CHECK(setuid(getuid()) == 0 && setuid(0) == -1 && errno == EPERM);
   void* head = 0;

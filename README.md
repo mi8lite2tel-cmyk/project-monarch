@@ -90,7 +90,7 @@ MONARCH_OPTIONS=--draft tools/recompile.py build/monarchc modules /usr/games/ope
 
 The functions of a draft count what they do, and the runtime writes that into `modules` when the program ends. Call `monarchc --install ... --draft` again after that, and it translates only the busy functions a second time, now with LLVM. This takes seconds, and no list is needed.
 
-Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types.
+Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types. `tests/common/x-server.cpp` is the same server alone, for programs that do not run in `monarch-run`.
 
 With `MONARCH_CACHE=<folder>`, `recompile.py` keeps finished libraries there and reuses them for other programs. The tests share `build/cache` this way. The folder grows with every change of the compiler and can be deleted at any time.
 

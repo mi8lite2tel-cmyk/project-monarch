@@ -5,6 +5,8 @@
 // newest window the focus and makes windows fill the screen when they ask for it.
 #include "server.h"
 
+#include "glx.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -30,12 +32,13 @@
 namespace monarch_x11 {
 namespace {
 
-enum : uint32_t { kRoot = 0x40, kColormap = 0x41, kVisual24 = 0x42, kVisual32 = 0x43, kManager = 0x44, kFirstClient = 0x200000, kIdsPerClient = 0x200000 };
+enum : uint32_t { kRoot = 0x40, kColormap = 0x41, kVisual24 = 0x42, kVisual32 = 0x43, kManager = 0x44, kOutput = 0x45, kCrtc = 0x46, kMode = 0x47, kFirstClient = 0x200000, kIdsPerClient = 0x200000 };
 enum Event : uint8_t { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, EnterNotify, LeaveNotify, FocusIn, FocusOut, Expose = 12, NoExposure = 14, DestroyNotify = 17, UnmapNotify, MapNotify, ReparentNotify = 21, ConfigureNotify, PropertyNotify = 28, SelectionClear, SelectionNotify = 31, ClientMessage = 33 };
 enum Mask : uint32_t { KeyPressMask = 1, KeyReleaseMask = 2, ButtonPressMask = 4, ButtonReleaseMask = 8, EnterMask = 0x10, LeaveMask = 0x20, MotionMask = 0x40, ButtonMotionMask = 0x2000, ExposureMask = 0x8000, StructureMask = 0x20000, SubstructureMask = 0x80000, FocusMask = 0x200000, PropertyMask = 0x400000 };
 enum Error : uint8_t { BadValue = 2, BadWindow = 3, BadAtom = 5, BadMatch = 8, BadDrawable = 9, BadAccess = 10, BadName = 15, BadLength = 16, BadImplementation = 17 };
 enum Atom : uint32_t { None = 0, ATOM = 4, CARDINAL = 6, WINDOW = 33 };
 constexpr uint8_t kBigRequests = 133, kSharedMemory = 134, kShmCompletion = 65, kBadSegment = 128;
+constexpr uint8_t kGl = 135, kGlEvents = 66, kGlErrors = 129, kDisplays = 136, kDisplayEvents = 90, kDisplayErrors = 150;
 constexpr int kMinKey = 8, kMaxKey = 255;
 constexpr int kNever = 30;  // a finger moves up to 24 times during a picture of a slow game
 
@@ -96,6 +99,7 @@ struct Client {
   int fd = -1;
   uint32_t ids = 0;  // first resource number of this client
   bool greeted = false, gone = false, bigRequests = false;
+  bool outside = false;  // another process, with its own OpenGL
   bool drawing = false;  // the picture may be unfinished
   bool more = false;     // and certainly is
   bool asks = false;     // ends its pictures with a question, as XSync does
@@ -182,11 +186,11 @@ class Server {
     if (w) width = w->width, height = w->height;
     return w;
   }
-  void enqueue(const Input* input, int fd) {
+  void enqueue(const Input* input, int fd, bool outside = false) {
     {
       std::lock_guard lock(mutex);
       if (input) inputs.push_back(*input);
-      else if (fd >= 0) arrivals.push_back(fd);
+      else if (fd >= 0) arrivals.push_back({fd, outside});
       else again = true;
     }
     uint64_t one = 1;
@@ -197,7 +201,7 @@ class Server {
   int wake;
   std::mutex mutex;  // guards the next three
   std::vector<Input> inputs;
-  std::vector<int> arrivals;
+  std::vector<std::pair<int, bool>> arrivals;
   bool again = false;  // show the picture although nothing changed
   std::mutex busy;   // guards everything below
 
@@ -208,6 +212,7 @@ class Server {
   std::map<uint32_t, uint32_t> foregrounds;  // of graphics contexts
   struct Shared { std::shared_ptr<uint8_t> bytes; size_t size = 0; };
   std::map<uint32_t, Shared> shared;
+  std::map<uint32_t, uint32_t> glContexts, glDrawables;  // the config of one, the window of the other
   std::map<std::string, uint32_t, std::less<>> atoms;
   std::vector<std::string> names{""};
   std::map<uint32_t, std::pair<uint32_t, Client*>> selections;
@@ -278,11 +283,12 @@ class Server {
     uint64_t n;
     if (read(wake, &n, sizeof n) < 0) return;
     std::vector<Input> events;
-    std::vector<int> fds;
+    std::vector<std::pair<int, bool>> fds;
     { std::lock_guard lock(mutex); events.swap(inputs); fds.swap(arrivals); if (std::exchange(again, false)) change(); }
-    for (int fd : fds) {
+    for (auto [fd, outside] : fds) {
       auto& c = *clients.emplace_back(std::make_unique<Client>());
       c.fd = fd;
+      c.outside = outside;
       c.ids = nextIds;
       nextIds += kIdsPerClient;
     }
@@ -325,6 +331,8 @@ class Server {
     std::erase_if(pixmaps, [&](auto& p) { return mine(p.first); });
     std::erase_if(foregrounds, [&](auto& p) { return mine(p.first); });
     std::erase_if(shared, [&](auto& p) { return mine(p.first); });
+    std::erase_if(glContexts, [&](auto& p) { return mine(p.first); });
+    std::erase_if(glDrawables, [&](auto& p) { return mine(p.first); });
     std::erase_if(selections, [&](auto& s) { return s.second.second == c; });
     if (grab.client == c) grab = {};
     close(c->fd);
@@ -668,8 +676,14 @@ class Server {
     Rect v = clip({shown->x, shown->y, shown->width, shown->height}, all.width, all.height);
     return v.width && v.height ? v : all;
   }
+  void describe(const Window& w, int depth) {
+    fprintf(stderr, "x11: %*swindow 0x%x %dx%d at %d,%d depth %d%s%s%s\n", depth * 2, "", w.id, w.width, w.height, w.x, w.y, w.depth, w.mapped ? "" : " hidden", w.inputOnly ? " input" : "",
+            w.pixels.empty() ? " empty" : std::all_of(w.pixels.begin(), w.pixels.end(), [](uint32_t p) { return !(p & 0xffffff); }) ? " black" : " drawn");
+    for (const Window* c : w.children) describe(*c, depth + 1);
+  }
   void show() {
     const Rect v = view();
+    if (trace) describe(*root, 0);
     // Usually one window covers everything.
     for (size_t i = root->children.size(); i-- > 0;) {
       const Window& w = *root->children[i];
@@ -732,6 +746,7 @@ class Server {
         Window* parent = find(parentId);
         if (!parent) return error(c, BadWindow, parentId, opcode);
         if (find(id)) return error(c, BadValue, id, opcode);
+        if (trace) fprintf(stderr, "x11: new window 0x%x in 0x%x\n", id, parentId);
         Window& n = add(id, parent);
         n.x = r.s16(); n.y = r.s16(); n.width = std::max<int>(r.u16(), 1); n.height = std::max<int>(r.u16(), 1); n.border = r.u16();
         n.inputOnly = r.u16() == 2;
@@ -894,7 +909,13 @@ class Server {
       case 42: { uint32_t id = r.u32(); return setFocus(find(id)); }
       case 43: return reply(c, 0, Message().u32(focus ? focus->id : 1));
       case 44: return reply(c, 0, Message().data(held, sizeof held));
-      case 45: { uint32_t id = r.u32(); return error(c, BadName, id, opcode); }  // OpenFont: there are none
+      case 45: {  // OpenFont: there are none but the one with the shapes of pointers, which nobody sees
+        const uint32_t id = r.u32();
+        const size_t n = r.u16();
+        r.skip(2);
+        if (std::string_view(reinterpret_cast<const char*>(r.at), std::min(n, r.left())) == "cursor") return;
+        return error(c, BadName, id, opcode);
+      }
       case 49: return reply(c, 0, {});
       case 50: return reply(c, 0, Message().zeros(52));
       case 52: return reply(c, 0, {});
@@ -948,6 +969,7 @@ class Server {
         r.skip(4);
         int width = r.u16(), height = r.u16(), x = r.s16(), y = r.s16();
         r.skip(4);
+        if (trace) fprintf(stderr, "x11: picture for 0x%x, %dx%d at %d,%d, form %d\n", id, width, height, x, y, data);
         if (data != 2 || !p->draw()) return;  // pictures of cursors are not needed
         if (r.left() < size_t(width) * size_t(height) * 4) return error(c, BadLength, 0, opcode);
         put(*p, r.at, size_t(width) * 4, {x, y, width, height});
@@ -971,6 +993,17 @@ class Server {
         int red = r.u16(), green = r.u16(), blue = r.u16();
         return reply(c, 0, Message().u16(red).u16(green).u16(blue).u16(0).u32((red >> 8) << 16 | (green >> 8) << 8 | blue >> 8));
       }
+      case 85: case 92: {  // AllocNamedColor, LookupColor
+        r.skip(4);
+        const size_t n = r.u16();
+        r.skip(2);
+        uint32_t v;
+        if (!colour({reinterpret_cast<const char*>(r.at), std::min(n, r.left())}, v)) return error(c, BadName, 0, opcode);
+        Message m;
+        if (opcode == 85) m.u32(v);
+        for (int twice = 0; twice < 2; twice++) for (int shift : {16, 8, 0}) m.u16(int(v >> shift & 255) * 257);
+        return reply(c, 0, std::move(m));
+      }
       case 91: {  // QueryColors
         r.skip(4);
         Message m;
@@ -986,6 +1019,8 @@ class Server {
         if (trace) fprintf(stderr, "x11: asked for extension %.*s\n", int(name.size()), name.data());
         if (name == "BIG-REQUESTS") return reply(c, 0, Message().u8(1).u8(kBigRequests).u8(0).u8(0));
         if (name == "MIT-SHM" && findMemory) return reply(c, 0, Message().u8(1).u8(kSharedMemory).u8(kShmCompletion).u8(kBadSegment));
+        if (name == "RANDR" && c.outside) return reply(c, 0, Message().u8(1).u8(kDisplays).u8(kDisplayEvents).u8(kDisplayErrors));
+        if (name == "GLX" && c.outside) return reply(c, 0, Message().u8(1).u8(kGl).u8(kGlEvents).u8(kGlErrors));
         return reply(c, 0, Message().u8(0).u8(0).u8(0).u8(0));
       }
       case 99: { static constexpr char kName[] = "\14BIG-REQUESTS"; return reply(c, 1, Message().zeros(24).data(kName, sizeof kName - 1)); }
@@ -1006,6 +1041,8 @@ class Server {
         for (auto& k : kModifiers) { auto& m = map[__builtin_ctz(k.modifier)]; m[m[0] ? 1 : 0] = uint8_t(k.key + 8); }
         return reply(c, 2, Message().zeros(24).data(map, sizeof map));
       }
+      case kGl: return openGl(c, data, r);
+      case kDisplays: return displays(c, data);
       case kSharedMemory: return shareMemory(c, data, r);
       case kBigRequests: c.bigRequests = true; return reply(c, 0, Message().u32(64 << 20 >> 2));
       // Without effect here: access control, colour maps, cursors, clipping, drawing lines and text, the bell.
@@ -1023,6 +1060,118 @@ class Server {
     const Rect inside = clip(to, p.width, p.height);
     for (int y = inside.y; y < inside.y + inside.height; y++)
       memcpy(&p.pixels[size_t(y) * size_t(p.width) + size_t(inside.x)], from + size_t(y - to.y) * stride + size_t(inside.x - to.x) * 4, size_t(inside.width) * 4);
+  }
+
+  static bool colour(std::string_view name, uint32_t& value) {
+    static constexpr struct { std::string_view name; uint32_t value; } kNames[] = {{"black", 0}, {"white", 0xffffff}, {"red", 0xff0000}, {"green", 0xff00}, {"blue", 0xff},
+        {"yellow", 0xffff00}, {"cyan", 0xffff}, {"magenta", 0xff00ff}, {"gray", 0xbebebe}, {"grey", 0xbebebe}};
+    for (auto& k : kNames) if (std::equal(name.begin(), name.end(), k.name.begin(), k.name.end(), [](char a, char b) { return (a | 32) == b; })) return value = k.value, true;
+    return false;
+  }
+
+  // The extension RANDR: one display with one size.
+  void displays(Client& c, int minor) {
+    const int width = root->width, height = root->height, widthMm = width * 254 / 960, heightMm = height * 254 / 960;
+    constexpr uint32_t kTime = 1;
+    static constexpr std::string_view kName = "Monarch", kModeName = "native";
+    switch (minor) {
+      case 0: return reply(c, 0, Message().u32(1).u32(5));
+      case 2: case 4: case 7: case 12: case 13: case 14: case 24: case 26: case 30: return;  // nothing changes, so there are no events either
+      case 5: {  // GetScreenInfo
+        Message m;
+        m.u32(kRoot).u32(kTime).u32(kTime).u16(1).u16(0).u16(1).u16(60).u16(2).u16(0);
+        return reply(c, 1, std::move(m.u16(width).u16(height).u16(widthMm).u16(heightMm).u16(1).u16(60)));
+      }
+      case 6: return reply(c, 0, Message().u16(width).u16(height).u16(width).u16(height).u32(uint32_t(widthMm)).u32(uint32_t(heightMm)));
+      case 8: case 25: {  // GetScreenResources, GetScreenResourcesCurrent
+        Message m;
+        m.u32(kTime).u32(kTime).u16(1).u16(1).u16(1).u16(int(kModeName.size())).zeros(8).u32(kCrtc).u32(kOutput);
+        m.u32(kMode).u16(width).u16(height).u32(uint32_t(width) * uint32_t(height) * 60).u16(width).u16(width).u16(width).u16(0).u16(height).u16(height).u16(height).u16(int(kModeName.size())).u32(0);
+        return reply(c, 0, std::move(m.data(kModeName.data(), kModeName.size())));
+      }
+      case 9: {  // GetOutputInfo
+        Message m;
+        m.u32(kTime).u32(kCrtc).u32(uint32_t(widthMm)).u32(uint32_t(heightMm)).u8(0).u8(0).u16(1).u16(1).u16(1).u16(0).u16(int(kName.size()));
+        return reply(c, 0, std::move(m.u32(kCrtc).u32(kMode).data(kName.data(), kName.size())));
+      }
+      case 10: return reply(c, 0, {});
+      case 15: return reply(c, 0, {});
+      case 20: return reply(c, 0, Message().u32(kTime).u16(0).u16(0).u16(width).u16(height).u32(kMode).u16(1).u16(1).u16(1).u16(1).u32(kOutput).u32(kOutput));
+      case 22: return reply(c, 0, Message().u16(0));
+      case 23: return reply(c, 0, Message().u16(0));
+      case 27: {  // GetCrtcTransform: none
+        Message m;
+        for (int twice = 0; twice < 2; twice++) { for (int i = 0; i < 9; i++) m.u32(i % 4 ? 0 : 0x10000); m.u32(twice ? 0 : 1); }
+        return reply(c, 0, std::move(m.zeros(8)));
+      }
+      case 28: return reply(c, 0, Message().u32(kTime).zeros(24));
+      case 31: return reply(c, 0, Message().u32(kOutput));
+      case 32: return reply(c, 0, Message().u32(kTime));
+      case 42: {  // GetMonitors
+        Message m;
+        m.u32(kTime).u32(1).u32(1).zeros(12).u32(atom(kName)).u8(1).u8(1).u16(1).u16(0).u16(0).u16(width).u16(height).u32(uint32_t(widthMm)).u32(uint32_t(heightMm)).u32(kOutput);
+        return reply(c, 0, std::move(m));
+      }
+      default:
+        if (trace) fprintf(stderr, "x11: request %d of RANDR is not supported\n", minor);
+        return error(c, BadImplementation, 0, kDisplays, minor);
+    }
+  }
+
+  // The extension GLX, see glx.h.
+  void openGl(Client& c, int minor, Reader& r) {
+    auto fail = [&](int code, uint32_t value) { error(c, Error(code), value, kGl, minor); };
+    auto pairs = [&](const std::vector<uint32_t>& values) {
+      Message m;
+      m.u32(values.size() / 2).zeros(20);
+      for (uint32_t v : values) m.u32(v);
+      reply(c, 0, std::move(m));
+    };
+    auto text = [&](std::string_view s) {
+      Message m;
+      m.u32(0).u32(s.size() + 1).zeros(16).data(std::string(s).c_str(), s.size() + 1);
+      reply(c, 0, std::move(m));
+    };
+    static constexpr std::string_view kExtensions = "GLX_ARB_create_context GLX_ARB_create_context_no_error GLX_ARB_create_context_profile GLX_ARB_framebuffer_sRGB GLX_ARB_multisample GLX_EXT_create_context_es_profile GLX_EXT_create_context_es2_profile "
+        "GLX_EXT_framebuffer_sRGB GLX_EXT_get_drawable_type GLX_EXT_libglvnd GLX_EXT_no_config_context GLX_EXT_texture_from_pixmap GLX_EXT_visual_info GLX_EXT_visual_rating GLX_MESA_copy_sub_buffer GLX_OML_swap_method GLX_SGI_make_current_read GLX_SGIS_multisample GLX_SGIX_fbconfig GLX_SGIX_pbuffer";
+    const auto& configs = glConfigs(kVisual24, kVisual32);
+    switch (minor) {
+      case 3: { const uint32_t id = r.u32(); glContexts[id] = r.u32(); return; }  // CreateContext, with a visual
+      case 24: case 34: { const uint32_t id = r.u32(); glContexts[id] = r.u32(); return; }  // CreateNewContext, CreateContextAttribsARB
+      case 4: glContexts.erase(r.u32()); return;
+      case 5: case 26: return reply(c, 0, Message().u32(1));  // MakeCurrent, MakeContextCurrent
+      case 6: return reply(c, 0, Message().u8(1));            // IsDirect
+      case 7: return reply(c, 0, Message().u32(1).u32(4));
+      case 14: case 21: {  // GetVisualConfigs, GetFBConfigs
+        Message m;
+        const size_t each = minor == 14 ? glVisual(configs[0]).size() : glAttributes(configs[0]).size() / 2;
+        m.u32(configs.size()).u32(each).zeros(16);
+        for (auto& g : configs) for (uint32_t v : minor == 14 ? glVisual(g) : glAttributes(g)) m.u32(v);
+        return reply(c, 0, std::move(m));
+      }
+      case 18: return text(kExtensions);
+      case 19: { r.skip(4); const uint32_t what = r.u32(); return text(what == 1 ? "Monarch" : what == 2 ? "1.4" : kExtensions); }
+      case 22: case 31: { r.skip(8); const uint32_t window = r.u32(); glDrawables[r.u32()] = window; return; }  // CreatePixmap, CreateWindow
+      case 27: { r.skip(8); glDrawables[r.u32()] = 0; return; }
+      case 23: case 28: case 32: glDrawables.erase(r.u32()); return;
+      case 25: {  // QueryContext
+        const uint32_t id = r.u32();
+        auto context = glContexts.find(id);
+        if (context == glContexts.end()) return fail(kGlErrors, id);
+        uint32_t visual = kVisual24;
+        for (auto& g : configs) if (g.id == context->second) visual = g.visual;
+        return pairs({0x800a, 0, 0x800b, visual, 0x800c, 0, 0x8013, context->second, 0x8011, 0x8014});
+      }
+      case 29: {  // GetDrawableAttributes
+        const uint32_t id = r.u32();
+        auto known = glDrawables.find(id);
+        Picture* p = drawable(known == glDrawables.end() ? id : known->second);
+        if (!p) return fail(kGlErrors + 2, id);
+        return pairs({0x801d, uint32_t(p->width), 0x801e, uint32_t(p->height), 0x20d4, 0, 0x20d6, 0x20dc});
+      }
+      case 11: case 16: case 20: case 30: case 33: case 35: return;  // SwapBuffers, VendorPrivate, ClientInfo, attributes
+      default: return fail(BadImplementation, 0);
+    }
   }
 
   // The extension MIT-SHM: pictures lie in memory of the program and only their place is sent.
@@ -1112,6 +1261,16 @@ int connect() {
   if (!g_server || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -1;
   g_server->enqueue(nullptr, ends[0]);
   return ends[1];
+}
+
+void accept(int socket) {
+  std::thread([socket] {
+    for (;;) {
+      const int fd = accept4(socket, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd >= 0) g_server->enqueue(nullptr, fd, true);
+      else if (errno != EINTR && errno != ECONNABORTED && errno != EMFILE) return;
+    }
+  }).detach();
 }
 
 void send(const Input& input) { if (g_server) g_server->enqueue(&input, -1); }

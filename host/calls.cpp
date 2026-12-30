@@ -266,6 +266,9 @@ long answer(long number, unsigned long* a, uint64_t& mask) {
     case __NR_epoll_pwait: case 441 /* epoll_pwait2 */: return withMask(number, a, 4);
     case __NR_pselect6: return select(a);
     case __NR_prctl: case __NR_seccomp: return -EINVAL;
+    // Crash reporters stop their program with it to look at the memory. If a SIGSYS is on its way at
+    // that moment they take it for their own stop: the call gets lost and the program stands still.
+    case __NR_ptrace: return -EPERM;
 
     // From here on what Android forbids to apps.
     case __NR_accept: return call(__NR_accept4, a[0], a[1], a[2], 0);

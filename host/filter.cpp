@@ -41,6 +41,8 @@ Rule ruleOf(int number) {
     case __NR_clone3:
     // A filter of the program would catch the calls of the host as well.
     case __NR_seccomp:
+    // See calls.cpp.
+    case __NR_ptrace:
     // SIGSYS has to stay open in every mask.
     case __NR_rt_sigsuspend:
       return kTrap;
