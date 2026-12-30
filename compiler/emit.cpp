@@ -107,6 +107,8 @@ void verify(const Module& m) {
 void prepare(Module& m, TargetMachine& tm, const BuildOptions& o) {
   m.setTargetTriple(tm.getTargetTriple().str());
   m.setDataLayout(tm.createDataLayout());
+  // To x86 address 0 is like any other. LLVM would delete the access and what follows it.
+  for (auto& f : m) if (!f.isDeclaration()) f.addFnAttr(Attribute::NullPointerIsValid);
   if (o.check) verify(m);
 }
 
