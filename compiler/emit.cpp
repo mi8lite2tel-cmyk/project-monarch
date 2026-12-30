@@ -4,6 +4,7 @@
 #ifdef MONARCH_DRAFT
 #include "draft.h"
 #endif
+#include "parallel.h"
 #include "saved.h"
 
 #include <llvm/ADT/SmallString.h>
@@ -15,7 +16,6 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
-#include <llvm/Support/thread.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
@@ -28,8 +28,8 @@
 
 #include <atomic>
 #include <chrono>
-#include <deque>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -179,27 +179,6 @@ void emitReplacement(Module& m, uint64_t addr, const std::string& routine) {
   b.CreateStore(b.CreateAlignedLoad(b.getInt64Ty(), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, offsetof(GuestState, rip)));
   b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), spField);
   b.CreateRetVoid();
-}
-
-// Runs task(0) to task(count - 1) on several threads.
-void parallel(unsigned jobs, size_t count, function_ref<void(size_t)> task) {
-  std::atomic<size_t> next{0};
-  std::mutex mu;
-  std::string failure;
-  auto worker = [&] {
-    try {
-      for (size_t n; (n = next++) < count;) task(n);
-    } catch (std::exception& e) {
-      std::lock_guard g(mu);
-      if (failure.empty()) failure = e.what();
-      next = count;
-    }
-  };
-  std::vector<llvm::thread> pool;
-  constexpr unsigned kStack = 8 << 20;  // LLVM recurses deeply, and Android gives a thread 1 MB
-  for (unsigned i = 0; i < jobs; i++) pool.emplace_back(std::optional(kStack), worker);
-  for (auto& t : pool) t.join();
-  if (!failure.empty()) throw std::runtime_error(failure);
 }
 
 void initialise() { InitializeAllTargetInfos(); InitializeAllTargets(); InitializeAllTargetMCs(); InitializeAllAsmPrinters(); }
@@ -390,64 +369,63 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   initialise();
   if (!o.outputDir.empty()) if (auto ec = sys::fs::create_directories(o.outputDir)) throw std::runtime_error(ec.message());
 
-  // Function discovery: unwind entries, exported symbols, then every direct call
-  // target, and addresses taken by the code itself. Assembly often has no unwind
-  // entries; where there is one, only its start is a function.
-  std::set<uint64_t> seen;
-  std::deque<uint64_t> queue;
-  auto found = [&](uint64_t a) { if (img.isCode(a) && seen.insert(a).second) queue.push_back(a); };
-  for (auto& [a, r] : img.unwindRanges()) found(a);
-  for (auto& [n, a] : img.symbols) found(a);
-  for (uint64_t a : img.exported) found(a);
-  for (auto& r : img.relocations) if (img.isCode(r.addend) && !img.unwindRange(r.addend)) found(r.addend);
-  std::set<uint64_t> byAddress;
-  std::map<uint64_t, Function> all;
-  while (!queue.empty()) {
-    uint64_t a = queue.front();
-    queue.pop_front();
-    auto& f = all[a] = buildCfg(img, a);
-    for (uint64_t t : f.callees) { found(t); byAddress.erase(t); }
-    for (uint64_t t : f.threadStarts) found(t);
-    for (auto& [at, i] : f.insns) {
-      auto& o = i.op[1];
-      uint64_t t = 0;
-      if (i.d.mnemonic == ZYDIS_MNEMONIC_LEA && o.mem.base == ZYDIS_REGISTER_RIP) t = i.next() + o.mem.disp.value;
-      else if (img.fixed() && i.d.mnemonic == ZYDIS_MNEMONIC_MOV && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) t = o.imm.value.u;
-      if (!t || img.unwindRange(t) || seen.count(t)) continue;
-      found(t);
-      byAddress.insert(t);
-    }
-    f.pack();
-  }
-  // Assembly keeps constants between its functions: those do not decode.
-  for (uint64_t a : byAddress) if (auto f = all.find(a); f != all.end() && f->second.errorAt) all.erase(f);
   BuildReport rep;
-  rep.functions = all.size();
   const unsigned jobs = jobsOf(o);
   constexpr size_t kChunk = 64;
   std::mutex mu;
 
-  // Pass 1: find out what the lifter cannot translate.
-  std::vector<uint64_t> order;
-  for (auto& [a, f] : all) order.push_back(a);
-  std::set<uint64_t> unsupported;
-  const Contracts none;
-  parallel(jobs, (order.size() + kChunk - 1) / kChunk, [&](size_t n) {
-    LLVMContext c;
-    Module m("probe", c);
-    for (size_t i = n * kChunk; i < std::min(order.size(), (n + 1) * kChunk); i++) {
-      LiftStats ignored;
-      Unpacked code(all.at(order[i]), img);
+  // Pass 1: find the functions, and what the lifter cannot translate. They start at unwind
+  // entries, exported symbols, then at every direct call target, and at addresses taken by
+  // the code itself. Assembly often has no unwind entries; where there is one, only its
+  // start is a function.
+  std::set<uint64_t> seen, byAddress, unsupported;
+  std::vector<uint64_t> next;  // not looked at yet
+  auto found = [&](uint64_t a) { if (img.isCode(a) && seen.insert(a).second) next.push_back(a); };
+  for (auto& [a, r] : img.unwindRanges()) found(a);
+  for (auto& [n, a] : img.symbols) found(a);
+  for (uint64_t a : img.exported) found(a);
+  for (auto& r : img.relocations) if (img.isCode(r.addend) && !img.unwindRange(r.addend)) found(r.addend);
+  std::map<uint64_t, Function> all;
+  std::map<uint64_t, LiftError> errors;
+  Probe probe(img, o.lift);
+  while (!next.empty()) {
+    const std::vector<uint64_t> now = std::move(next);
+    next.clear();
+    std::vector<Function> functions(now.size());
+    std::vector<std::vector<uint64_t>> taken(now.size());
+    parallel(jobs, now.size(), [&](size_t n) {
+      Function& f = functions[n] = buildCfg(img, now[n]);
+      for (auto& [at, i] : f.insns) {
+        auto& o = i.op[1];
+        uint64_t t = 0;
+        if (i.d.mnemonic == ZYDIS_MNEMONIC_LEA && o.mem.base == ZYDIS_REGISTER_RIP) t = i.next() + o.mem.disp.value;
+        else if (img.fixed() && i.d.mnemonic == ZYDIS_MNEMONIC_MOV && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) t = o.imm.value.u;
+        if (t && img.isCode(t) && !img.unwindRange(t)) taken[n].push_back(t);
+      }
       try {
-        liftFunction(m, img, all.at(order[i]), none, o.lift, ignored);
+        probe.check(f);
       } catch (LiftError& e) {
         std::lock_guard g(mu);
-        unsupported.insert(order[i]);
-        auto& f = rep.failures[e.what()];
-        if (!f.functions++ || e.at < f.example) f.example = e.at;
+        errors.emplace(now[n], e);
       }
+      f.pack();
+    });
+    for (size_t n = 0; n < now.size(); n++) {
+      Function& f = all[now[n]] = std::move(functions[n]);
+      for (uint64_t t : f.callees) { found(t); byAddress.erase(t); }
+      for (uint64_t t : f.threadStarts) found(t);
+      for (uint64_t t : taken[n]) if (!seen.count(t)) { found(t); byAddress.insert(t); }
     }
-  });
+  }
+  // Assembly keeps constants between its functions: those do not decode.
+  for (uint64_t a : byAddress) if (auto f = all.find(a); f != all.end() && f->second.errorAt) all.erase(f);
+  rep.functions = all.size();
+  for (auto& [a, e] : errors) {
+    if (!all.count(a)) continue;
+    unsupported.insert(a);
+    auto& f = rep.failures[e.what()];
+    if (!f.functions++ || e.at < f.example) f.example = e.at;
+  }
   rep.lifted = rep.functions - unsupported.size();
 
   // Pass 2: whole-program analysis of how functions use registers.

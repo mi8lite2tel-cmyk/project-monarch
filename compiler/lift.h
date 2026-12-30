@@ -1,9 +1,12 @@
 #pragma once
 #include <llvm/IR/Module.h>
 
+#include <array>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include "cfg.h"
 #include "contracts.h"
@@ -48,6 +51,23 @@ void emitEntryRoutine(llvm::Module&, const Contract&);
 llvm::GlobalVariable* imageSymbol(llvm::Module&);
 llvm::GlobalVariable* moduleSymbol(llvm::Module&);                   // the MonarchModule of this file
 llvm::Constant* distance(llvm::Constant* to, llvm::Constant* from);  // 32 bits, resolved by the linker
+
+// Tells whether liftFunction() has a translation for everything in a function. Lifting all
+// functions just to see that took a tenth of the time of a draft. But whether an instruction
+// can be lifted shows in its form: the operation and the kinds and sizes of its operands. So
+// one of each form is tried, and then only looked up. Several threads may ask.
+class Probe {
+ public:
+  Probe(const ElfImage& img, const LiftOptions& o) : img(img), opt(o) { opt.holes = opt.lines = false; }
+  void check(const Function&);  // throws LiftError for the first instruction without a translation
+
+ private:
+  void lift(const Function&) const;
+  struct Part { std::mutex busy; std::unordered_map<uint64_t, bool> forms; };  // hash of a form -> can be lifted
+  const ElfImage& img;
+  LiftOptions opt;
+  std::array<Part, 64> parts;  // so that threads do not wait for one another
+};
 
 // Translates one function. Throws LiftError for instructions that are not supported yet.
 llvm::Function* liftFunction(llvm::Module&, const ElfImage&, const Function&, const Contracts&, const LiftOptions&, LiftStats&);

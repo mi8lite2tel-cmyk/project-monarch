@@ -4,10 +4,11 @@
 #include <array>
 #include <atomic>
 #include <deque>
-#include <list>
 #include <optional>
 #include <stdexcept>
-#include <thread>
+#include <utility>
+
+#include "parallel.h"
 
 namespace monarch {
 namespace {
@@ -71,12 +72,11 @@ struct Flow {
 };
 
 struct Unit {
-  Function* f = nullptr;                   // its instructions: see Analysis::code()
-  std::optional<std::list<Unit*>::iterator> recent;
+  Function* f = nullptr;                   // packed, except while a thread looks at it
   uint32_t index = 0;                      // in Analysis::byIndex
   Flow flow;
   Contract c;
-  RegSet preserved = kCalleeSaved;         // see run()
+  RegSet preserved = kCalleeSaved;         // see run() and findPreserved()
   RegSet inStrong = 0, inWeak = 0;         // grow until stable
   RegSet demand = 0;                       // registers callers look at after the call
   RegSet junk = 0;                         // registers that hold anything after the call, see findJunk()
@@ -102,19 +102,25 @@ class Analysis {
     auto it = units.find(a);
     return it != units.end() && it->second.c.proven ? &it->second : nullptr;
   }
+  void link(uint64_t function);  // tells the callees who calls them
   void findAddressTaken();
   bool neverReturns(const Insn& call) const {
     auto it = call.target() ? units.find(*call.target()) : units.end();
     return it != units.end() && !it->second.returns;
   }
-  // The function with its instructions. Those used longest ago are packed again.
-  Function& code(Unit& u);
-  bool canReturn(Unit& u);
+  // Looks at the functions in `work` with several threads, and at those that this adds,
+  // until none is left. look(unit) changes nothing that others see. use(unit, found, work)
+  // does, for one function after the other. What is found in one batch counts from the next
+  // one on, and batches have a fixed size: so the number of threads does not matter.
+  template <class Look, class Use> void settle(std::set<uint64_t> work, Look&& look, Use&& use);
+  bool canReturn(const Unit& u) const;
   void findNoReturn();
-  bool forward(Unit& u, bool record, RegSet& preserved);
-  bool step(Unit& u, State& s, const Insn& i, bool record);
-  void leave(Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok);
-  void summarise(Unit& u);
+  void findStackUse();
+  bool forward(Unit& u, bool record, RegSet& preserved, std::set<uint64_t>* toInline) const;
+  bool step(Unit& u, State& s, const Insn& i, bool record) const;
+  void leave(const Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok, std::set<uint64_t>* toInline) const;
+  void summarise(Unit& u) const;
+  void findPreserved();
   void findJunk();
   void liveness(Unit& u, std::set<uint64_t>& changedCallees, bool& selfChanged);
 
@@ -125,31 +131,23 @@ class Analysis {
   std::map<uint64_t, Unit> units;
   std::vector<Unit*> byIndex;
   std::set<uint64_t> taken;
-  std::list<Unit*> recent;      // functions with their instructions, the latest first
-  size_t held = 0;              // instructions in them
-  bool shared = false;          // several threads are at work, each unpacks its own functions
-  std::set<uint64_t> toInline;  // jump targets reached with a live frame: split-off parts of the function
+  std::map<uint64_t, std::set<uint64_t>> inlined;  // function -> split-off parts of it
 };
 
-Function& Analysis::code(Unit& u) {
-  constexpr size_t kHeld = size_t(1) << 20;  // 300 MB
-  if (shared) return *u.f;
-  if (u.recent) {
-    recent.splice(recent.begin(), recent, *u.recent);
-    return *u.f;
+template <class Look, class Use> void Analysis::settle(std::set<uint64_t> work, Look&& look, Use&& use) {
+  constexpr size_t kBatch = 4096;
+  while (!work.empty()) {
+    auto end = work.begin();
+    std::vector<Unit*> batch;
+    for (; end != work.end() && batch.size() < kBatch; ++end) batch.push_back(&units.at(*end));
+    work.erase(work.begin(), end);
+    std::vector<decltype(look(*batch[0]))> found(batch.size());
+    parallel(batch.size() < 16 ? 1 : opt.jobs, batch.size(), [&](size_t n) {
+      Unpacked open(*batch[n]->f, img);
+      found[n] = look(*batch[n]);
+    });
+    for (size_t n = 0; n < batch.size(); n++) use(*batch[n], found[n], work);
   }
-  u.f->unpack(img);
-  recent.push_front(&u);
-  u.recent = recent.begin();
-  held += u.f->size();
-  while (held > kHeld && recent.size() > 1) {
-    Unit& last = *recent.back();
-    recent.pop_back();
-    last.recent.reset();
-    held -= last.f->size();
-    last.f->pack();
-  }
-  return *u.f;
 }
 
 // ---- who can be called from code we do not see
@@ -158,18 +156,20 @@ void Analysis::findAddressTaken() {
   auto mark = [&](uint64_t a) { if (units.count(a)) taken.insert(a); };
   for (auto& r : img.relocations) mark(r.addend);
   for (uint64_t a : img.exported) mark(a);
-  for (auto& [a, f] : fns) {
-    for (uint64_t t : f.threadStarts) mark(t);
-    Unpacked open(f, img);
-    for (auto& [at, i] : f.insns) {
+  std::set<uint64_t> all;
+  for (auto& [a, u] : units) all.insert(a);
+  settle(all, [&](Unit& u) {
+    std::vector<uint64_t> found(u.f->threadStarts.begin(), u.f->threadStarts.end());
+    for (auto& [at, i] : u.f->insns) {
       if (i.d.meta.category == ZYDIS_CATEGORY_CALL || i.d.meta.category == ZYDIS_CATEGORY_COND_BR) continue;
       for (int k = 0; k < i.d.operand_count_visible; k++) {
         auto& o = i.op[k];
-        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP) mark(i.next() + o.mem.disp.value);
-        if (img.fixed() && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !o.imm.is_relative) mark(o.imm.value.u);
+        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP) found.push_back(i.next() + o.mem.disp.value);
+        if (img.fixed() && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !o.imm.is_relative) found.push_back(o.imm.value.u);
       }
     }
-  }
+    return found;
+  }, [&](Unit&, const std::vector<uint64_t>& found, auto&) { for (uint64_t a : found) mark(a); });
   if (img.fixed())  // fixed-address program: pointers in data carry no relocation
     for (uint64_t a = img.base(), v; img.read(a, v); a += 8) if (!img.isCode(a)) mark(v);
 }
@@ -179,9 +179,9 @@ void Analysis::findAddressTaken() {
 // Compilers put a call of such a function where the stack is not what the code
 // after it expects, because that code is never reached from there.
 
-bool Analysis::canReturn(Unit& u) {
+bool Analysis::canReturn(const Unit& u) const {
   if (!u.f->error.empty() || opt.specials.replaced.count(u.f->entry)) return true;
-  const Function& f = code(u);
+  const Function& f = *u.f;
   std::set<uint64_t> seen;
   std::vector<uint64_t> work{f.entry};
   // Whether a jump to `t` leaves the function for code that can return.
@@ -216,20 +216,18 @@ bool Analysis::canReturn(Unit& u) {
 }
 
 void Analysis::findNoReturn() {
-  std::set<uint64_t> work;
-  for (auto& [a, u] : units) work.insert(a);
-  while (!work.empty()) {
-    auto& u = units[*work.begin()];
-    work.erase(work.begin());
-    if (!u.returns || canReturn(u)) continue;
+  std::set<uint64_t> all;
+  for (auto& [a, u] : units) all.insert(a);
+  settle(all, [&](Unit& u) { return char(!u.returns || canReturn(u)); }, [&](Unit& u, char same, auto& work) {
+    if (same) return;
     u.returns = false;
     work.insert(u.callers.begin(), u.callers.end());
-  }
+  });
 }
 
 // ---- forward: which registers come back unchanged
 
-bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
+bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) const {
   auto mn = i.d.mnemonic;
   auto stackAddress = [&](const Operand& o) -> std::optional<int64_t> {
     if (o.mem.segment == ZYDIS_REGISTER_FS || o.mem.segment == ZYDIS_REGISTER_GS || o.mem.index != ZYDIS_REGISTER_NONE) return {};
@@ -348,19 +346,20 @@ bool Analysis::step(Unit& u, State& s, const Insn& i, bool record) {
   return true;
 }
 
-void Analysis::leave(Unit& u, const State& s, std::optional<uint64_t> tail, RegSet& preserved, bool& ok) {
+void Analysis::leave(const Unit& u, const State& s, std::optional<uint64_t> tail, RegSet& preserved, bool& ok, std::set<uint64_t>* toInline) const {
   if (s.reg[RSP] != Value{Value::Stack, 0}) {
     ok = false;
-    if (tail && *tail != u.f->entry && !shared) toInline.insert(*tail);
+    if (tail && *tail != u.f->entry && toInline) toInline->insert(*tail);  // a split-off part of the function
     return;
   }
   if (!s.returnAddress) { ok = false; return; }
   for (int r = 0; r < 16; r++) if (r != RSP && s.reg[r] != Value{Value::Entry, r}) preserved &= ~gprBit(r);
 }
 
-// Returns false when the stack cannot be followed on some path.
-bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
-  const Function& f = code(u);
+// Finds the callee-saved registers that a function keeps, and, to `record`, where it saves
+// them. Returns false when the stack cannot be followed on some path.
+bool Analysis::forward(Unit& u, bool record, RegSet& preserved, std::set<uint64_t>* toInline) const {
+  const Function& f = *u.f;
   std::map<uint64_t, State> in;
   State first;
   for (int r = 0; r < 16; r++) first.reg[r] = {Value::Entry, r};
@@ -389,13 +388,13 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
       auto mn = i.d.mnemonic;
       if (cat == ZYDIS_CATEGORY_RET) {
         if (i.d.operand_count_visible) ok = false;
-        leave(u, s, {}, preserved, ok);
+        leave(u, s, {}, preserved, ok, toInline);
         return;
       }
       if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
         auto to = [&](uint64_t t) {
           if (f.insns.count(t)) { if (!final) join(t, s); return; }
-          leave(u, s, t, preserved, ok);
+          leave(u, s, t, preserved, ok, toInline);
           const Unit* g = known(t);
           preserved &= g ? g->preserved : opt.observeAll ? 0 : kCalleeSaved;
         };
@@ -405,7 +404,7 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
           // An indirect jump that leaves the function is a tail call. With a
           // recognised switch that path is never taken.
           bool leaves = !f.switches.count(i.addr) || (f.openJumps.count(i.addr) && s.reg[RSP] == Value{Value::Stack, 0});
-          if (leaves) { leave(u, s, {}, preserved, ok); preserved &= opt.observeAll ? 0 : kCalleeSaved; }
+          if (leaves) { leave(u, s, {}, preserved, ok, toInline); preserved &= opt.observeAll ? 0 : kCalleeSaved; }
         }
         if (cat == ZYDIS_CATEGORY_COND_BR && f.insns.count(i.next()) && !final) join(i.next(), s);
         return;
@@ -433,20 +432,14 @@ bool Analysis::forward(Unit& u, bool record, RegSet& preserved) {
   preserved = ~0u;
   if (record) { u.saves.clear(); u.restores.clear(); u.saved = u.slotRead = 0; }
   for (auto& [a, s] : in) block(a);
-  RegSet touched = 0;
-  for (auto& [a, i] : f.insns) {
-    if (i.d.mnemonic == M(CALL)) { const Unit* g = callee(i); touched |= g ? ~g->preserved : ~kCalleeSaved; }
-    else touched |= effectOf(i).def;
-  }
-  preserved &= ~(touched & 0xffff0000u);  // vector registers are never saved, only left alone
-  preserved |= gprBit(RSP);
+  preserved = (preserved & kCalleeSaved) | gprBit(RSP);
   return ok;
 }
 
 // ---- backward: which registers are needed
 
-void Analysis::summarise(Unit& u) {
-  const Function& f = code(u);
+void Analysis::summarise(Unit& u) const {
+  const Function& f = *u.f;
   Flow& flow = u.flow;
   using Kind = Flow::Kind;
   auto unitAt = [&](const Unit* g, std::optional<uint64_t> target) { return g ? g->index : target && units.count(*target) ? Flow::kOpaque : Flow::kNone; };
@@ -474,14 +467,14 @@ void Analysis::summarise(Unit& u) {
   const RegSet elided = u.c.proven ? u.saved & ~u.slotRead : 0;
   auto add = [&](Kind kind) -> Flow::Step& { flow.steps.emplace_back().kind = kind; return flow.steps.back(); };
   auto next = [&](uint64_t a) { if (uint32_t b = block(a); b != Flow::kNone) add(Kind::Next).block = b; };
+  auto stops = [&](const Insn& i) { auto mn = i.d.mnemonic; return mn == M(UD2) || mn == M(HLT) || mn == M(INT3) || (mn == M(CALL) && neverReturns(i)); };
   std::vector<const Insn*> body;
   for (auto l = f.leaders.rbegin(); l != f.leaders.rend(); ++l) {
     body.clear();
     for (auto it = f.insns.find(*l); it != f.insns.end(); it = f.insns.find(it->second.next())) {
       body.push_back(&it->second);
       auto cat = it->second.d.meta.category;
-      auto mn = it->second.d.mnemonic;
-      if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || mn == M(UD2) || mn == M(HLT) || mn == M(INT3)) break;
+      if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || stops(it->second)) break;
       if (f.leaders.count(it->second.next())) break;
     }
     if (body.empty()) continue;
@@ -499,7 +492,7 @@ void Analysis::summarise(Unit& u) {
       }
       if (cat == ZYDIS_CATEGORY_COND_BR) next(last.next());
     } else {
-      next(last.next());
+      if (!stops(last)) next(last.next());
       n++;
     }
     bool joined = false;  // the last step is one of plain instructions and takes more
@@ -536,6 +529,55 @@ void Analysis::summarise(Unit& u) {
   }
   flow.entry = block(f.entry);
   flow.steps.shrink_to_fit();
+}
+
+// The other registers that a function happens to leave alone, and the vector registers.
+// Here every claim rests only on claims already established.
+void Analysis::findPreserved() {
+  const RegSet unknown = opt.observeAll ? 0 : kCalleeSaved;
+  auto kept = [&](uint32_t unit) { return unit >= Flow::kOpaque ? unknown : byIndex[unit]->preserved; };
+  std::set<uint32_t> work;
+  for (Unit* u : byIndex) if (u->c.proven) work.insert(u->index);
+  // What stays as it is between here and any return, if there is one.
+  struct Kept {
+    RegSet all = ~0u;
+    bool returns = false;
+    bool operator==(const Kept&) const = default;
+    void join(const Kept& k) { if (k.returns) { all &= k.all; returns = true; } }
+  };
+  std::vector<Kept> at;
+  while (!work.empty()) {
+    Unit& u = *byIndex[*work.begin()];
+    work.erase(work.begin());
+    const Flow& flow = u.flow;
+    at.assign(flow.blocks.size(), {});
+    for (bool again = true; again;) {
+      again = false;
+      const Flow::Step* s = flow.steps.data();
+      for (size_t b = 0; b < flow.blocks.size(); b++) {
+        Kept now;
+        auto change = [&](RegSet r) { if (now.returns) now.all &= ~r; };
+        for (auto* end = flow.steps.data() + flow.blocks[b]; s != end; s++) {
+          switch (s->kind) {
+            case Flow::Kind::Return: now.join({~0u, true}); break;
+            case Flow::Kind::Next: now.join(at[s->block]); break;
+            case Flow::Kind::Leave: now.join({kept(s->unit), true}); break;
+            case Flow::Kind::Call:
+              change(~kept(s->unit));
+              // The unwinder brings only the callee-saved registers back.
+              if (s->block != Flow::kNone) now.join({at[s->block].all & kCalleeSaved, at[s->block].returns});
+              break;
+            default: change(s->def);
+          }
+        }
+        if (!(now == at[b])) { at[b] = now; again = true; }
+      }
+    }
+    const RegSet now = u.preserved | (at[flow.entry].all & ~kCalleeSaved);
+    if (now == u.preserved) continue;
+    u.preserved = now;
+    for (uint64_t c : u.callers) work.insert(units.at(c).index);
+  }
 }
 
 // Functions written in assembly return values in any register, compilers do that only in
@@ -666,8 +708,53 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
   u.c.out = out;
 }
 
+// Starts from the System V rule that calls keep the callee-saved registers and withdraws
+// it wherever a function breaks it. This is sound for recursion too: a return can only
+// rely on calls that finished before it.
+void Analysis::findStackUse() {
+  struct Found {
+    bool ok = false;
+    RegSet preserved = 0;
+    std::set<uint64_t> parts;   // all that belong to the function, if there are new ones
+    std::optional<Function> f;  // the function with them
+  };
+  std::set<uint64_t> proven;
+  for (auto& [a, u] : units) if (u.c.proven) proven.insert(a);
+  settle(proven, [&](Unit& u) {
+    Found found;
+    if (!u.c.proven) return found;
+    std::set<uint64_t> toInline;
+    found.ok = forward(u, false, found.preserved, &toInline);
+    if (found.ok || toInline.empty()) return found;
+    if (auto old = inlined.find(u.f->entry); old != inlined.end()) found.parts = old->second;
+    const size_t n = found.parts.size();
+    if (n >= 64) return found;
+    found.parts.insert(toInline.begin(), toInline.end());
+    if (found.parts.size() == n) return found;
+    found.f = buildCfg(img, u.f->entry, found.parts);
+    found.f->pack();
+    return found;
+  }, [&](Unit& u, Found& found, auto& work) {
+    if (!u.c.proven) return;
+    const uint64_t a = u.f->entry;
+    if (found.f) {
+      inlined[a] = std::move(found.parts);
+      *u.f = std::move(*found.f);
+      link(a);
+      if (u.f->error.empty()) { work.insert(a); return; }
+    }
+    if (!found.ok) u.c.proven = false;
+    const RegSet next = u.preserved & found.preserved;
+    if (!found.ok || next != u.preserved) work.insert(u.callers.begin(), u.callers.end());
+    u.preserved = next;
+  });
+}
+
+void Analysis::link(uint64_t a) {
+  for (uint64_t t : fns[a].callees) if (auto to = units.find(t); to != units.end()) { to->second.callers.insert(a); to->second.c.called = true; }
+}
+
 Contracts Analysis::run() {
-  auto link = [&](uint64_t a) { for (uint64_t t : fns[a].callees) if (units.count(t)) { units[t].callers.insert(a); units[t].c.called = true; } };
   for (auto& [a, f] : fns) {
     auto& u = units[a];
     u.f = &f;
@@ -679,68 +766,20 @@ Contracts Analysis::run() {
   findAddressTaken();
   findNoReturn();
 
-  std::set<uint64_t> work;
-  for (auto& [a, u] : units) if (u.c.proven) work.insert(a);
-  std::map<uint64_t, std::set<uint64_t>> inlined;
-  // Phase 1 starts from the System V rule that calls keep the callee-saved
-  // registers and withdraws it wherever a function breaks it. This is sound for
-  // recursion too: a return can only rely on calls that finished before it.
-  while (!work.empty()) {
-    uint64_t a = *work.begin();
-    work.erase(work.begin());
-    auto& u = units[a];
-    if (!u.c.proven) continue;
-    toInline.clear();
-    RegSet now;
-    bool ok = forward(u, false, now);
-    if (!ok && !toInline.empty() && inlined[a].size() < 64) {
-      size_t n = inlined[a].size();
-      inlined[a].insert(toInline.begin(), toInline.end());
-      if (inlined[a].size() > n) {
-        held -= u.f->size();
-        *u.f = buildCfg(img, a, inlined[a]);
-        held += u.f->size();
-        link(a);
-        if (u.f->error.empty()) { work.insert(a); continue; }
-      }
-    }
-    if (!ok) u.c.proven = false;
-    RegSet next = u.preserved & now;
-    if (!ok || next != u.preserved) for (uint64_t c : u.callers) work.insert(c);
-    u.preserved = next;
-  }
-  // Phase 2 adds the other registers a function happens to leave alone. Here
-  // every claim rests only on claims already established.
-  for (auto& [a, u] : units) if (u.c.proven) work.insert(a);
-  while (!work.empty()) {
-    uint64_t a = *work.begin();
-    work.erase(work.begin());
-    auto& u = units[a];
-    RegSet now;
-    if (!u.c.proven || !forward(u, false, now) || (now | u.preserved) == u.preserved) continue;
-    u.preserved |= now;
-    for (uint64_t c : u.callers) work.insert(c);
-  }
-  // Now nothing changes any more, and every function can be looked at by itself.
-  for (Unit* u : recent) { u->f->pack(); u->recent.reset(); }
-  recent.clear();
-  shared = true;
-  std::atomic<size_t> next{0};
+  findStackUse();
+  // Now every function can be looked at by itself.
   std::atomic<bool> stable{true};
-  std::vector<std::thread> pool;
-  for (unsigned i = 0; i < std::max(1u, opt.jobs); i++)
-    pool.emplace_back([&] {
-      for (size_t n; (n = next++) < byIndex.size();) {
-        Unit& u = *byIndex[n];
-        Unpacked open(*u.f, img);
-        RegSet now;
-        if (u.c.proven && !forward(u, true, now)) stable = false;
-        summarise(u);
-      }
-    });
-  for (auto& t : pool) t.join();
+  parallel(opt.jobs, byIndex.size(), [&](size_t n) {
+    Unit& u = *byIndex[n];
+    Unpacked open(*u.f, img);
+    RegSet same;
+    if (u.c.proven && (!forward(u, true, same, nullptr) || u.preserved & ~same)) stable = false;
+    summarise(u);
+  });
   if (!stable) throw std::logic_error("contract analysis is not stable");
+  findPreserved();
 
+  std::set<uint64_t> work;
   // Split-off parts look like broken functions of their own. Once they belong to
   // the functions that jump to them, nobody else needs them.
   std::set<uint64_t> alive;
@@ -783,7 +822,6 @@ Contracts Analysis::run() {
   }
   Contracts out;
   out.specials = opt.specials;
-  std::erase_if(inlined, [](auto& f) { return f.second.empty(); });
   out.joined = std::move(inlined);
   for (auto& [a, u] : units) if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
   // A return address is only written for functions that look at it, directly or

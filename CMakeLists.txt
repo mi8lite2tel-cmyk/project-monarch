@@ -27,7 +27,7 @@ if(MONARCH_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-add_executable(monarchc compiler/main.cpp compiler/elf_image.cpp compiler/cfg.cpp compiler/contracts.cpp compiler/special.cpp compiler/lift.cpp compiler/saved.cpp compiler/emit.cpp)
+add_executable(monarchc compiler/main.cpp compiler/elf_image.cpp compiler/cfg.cpp compiler/contracts.cpp compiler/special.cpp compiler/lift.cpp compiler/saved.cpp compiler/parallel.cpp compiler/emit.cpp)
 target_include_directories(monarchc SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${ZYDIS_INCLUDE})
 target_compile_options(monarchc PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(monarchc PRIVATE LLVM-20 ${ZYDIS_LIBRARY})

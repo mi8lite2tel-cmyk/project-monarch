@@ -29,7 +29,7 @@ for f in tpde/src/*.cpp tpde/src/util/*.cpp tpde/src/arm64/*.cpp tpde-llvm/src/L
   "$0" -c -std=c++20 -O2 -fPIC -fno-rtti -fno-exceptions -fvisibility=hidden -DNDEBUG -DTPDE_ARCH_AARCH64 -DTPDE_LLVM_ARM64 -Itpde/include -Itpde-llvm/src -Ideps/disarm -Ideps/fadec \
     -I../build/tpde-llvm -I../build/tpde/deps/disarm/include -I../build/tpde/deps/fadec/include '"$headers"' "$1" -o "$2/tpde-$(basename "$1" .cpp).o"' "$bin/$target-clang++" {} "$work/objects"
 cd "$work/objects"
-for f in elf_image cfg contracts special lift saved emit draft busy install shared main; do echo $f; done | xargs -P "$(nproc)" -I{} "$bin/$target-clang++" -c -std=c++20 -O2 -fPIC -fno-rtti -Wall -Wextra -Werror \
+for f in elf_image cfg contracts special lift saved parallel emit draft busy install shared main; do echo $f; done | xargs -P "$(nproc)" -I{} "$bin/$target-clang++" -c -std=c++20 -O2 -fPIC -fno-rtti -Wall -Wextra -Werror \
   -fvisibility=hidden -DMONARCH_INSTALL -DMONARCH_DRAFT -DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD -isystem "$zydis/include" -isystem "$work/include" $headers "$root/compiler/{}.cpp"
 echo '{ global: monarch_translate; local: *; };' > names
 mv main.o "$work"  # for tests/android/install.sh

@@ -4,6 +4,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicsAArch64.h>
 #include <llvm/IR/MDBuilder.h>
+#include <llvm/Support/xxhash.h>
 
 #include <array>
 #include <deque>
@@ -2159,6 +2160,47 @@ void emitEntryRoutine(Module& m, const Contract& k) {
   b.CreateStore(b.CreateAlignedLoad(i64, b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), at(offsetof(GuestState, rip)));
   b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), g(G_RSP));
   b.CreateRetVoid();
+}
+
+void Probe::lift(const Function& f) const {
+  LLVMContext c;
+  Module m("probe", c);
+  LiftStats ignored;
+  liftFunction(m, img, f, {}, opt, ignored);
+}
+
+void Probe::check(const Function& f) {
+  if (!f.error.empty()) throw LiftError(f.error, f.errorAt);
+  for (auto& [a, i] : f.insns) {
+    if (i.d.mnemonic == M(STD)) return lift(f);  // changes what other instructions do
+    std::array<uint32_t, 64> form{uint32_t(i.d.mnemonic), uint32_t(i.d.attributes), uint32_t(i.d.attributes >> 32), i.d.operand_width, i.d.address_width, uint32_t(i.d.meta.branch_type)};
+    size_t n = 6;
+    bool vector = false;
+    auto kind = [&](ZydisRegister r) {
+      const auto type = ZydisRegisterGetClass(r);
+      vector |= type == ZYDIS_REGCLASS_XMM;
+      return uint32_t(type) | uint32_t(type == ZYDIS_REGCLASS_XMM && xmmOf(r) < 0) << 8;
+    };
+    for (int k = 0; k < i.d.operand_count && n + 4 <= form.size(); k++) {
+      auto& o = i.op[k];
+      form[n++] = uint32_t(o.type) | uint32_t(o.visibility) << 8 | uint32_t(o.size) << 16;
+      form[n++] = o.element_type;
+      if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) form[n++] = kind(o.reg.value);
+      if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) form[n++] = kind(o.mem.base) | kind(o.mem.index) << 16, form[n++] = o.mem.segment;
+      if (o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && vector) form[n++] = uint8_t(o.imm.value.u);  // often a part of the operation
+    }
+    const uint64_t hash = xxh3_64bits(ArrayRef(reinterpret_cast<const uint8_t*>(form.data()), n * sizeof form[0]));
+    Part& part = parts[hash % parts.size()];
+    std::lock_guard lock(part.busy);
+    bool& known = part.forms[hash];
+    if (known) continue;
+    Function one;
+    one.entry = a;
+    one.leaders = {a};
+    one.insns = {{a, i}};
+    lift(one);
+    known = true;
+  }
 }
 
 llvm::Function* liftFunction(Module& m, const ElfImage& img, const Function& f, const Contracts& all, const LiftOptions& o, LiftStats& st) {
