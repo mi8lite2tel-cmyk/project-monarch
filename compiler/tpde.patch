@@ -8,6 +8,7 @@ which tools/tpde.sh applies. TPDE and these changes: Apache License 2.0 with LLV
 - Loops with several entries: their blocks stay in reverse post-order. The order chosen
   before could place a block in front of one that defines its values.
 - Undefined values are not copied into phi nodes.
+- A call whose landing pad is the next block: values in registers were lost on the way there.
 
 diff --git a/tpde-encodegen/src/main.cpp b/tpde-encodegen/src/main.cpp
 index a61d26b..1ac4fdc 100644
@@ -38,7 +39,7 @@ index 3ab7728..5235b8e 100644
  
    static void start_compile() {}
 diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
-index 88b40a0..25f5152 100644
+index 88b40a0..02db3c7 100644
 --- a/tpde-llvm/src/LLVMCompilerBase.hpp
 +++ b/tpde-llvm/src/LLVMCompilerBase.hpp
 @@ -291,7 +291,12 @@ struct LLVMCompilerBase : public LLVMCompiler,
@@ -72,7 +73,23 @@ index 88b40a0..25f5152 100644
          arg.flag = CallArg::Flag::sret;
        }
        break;
-@@ -5028,7 +5032,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+@@ -4639,7 +4643,14 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_invoke(
+   // TODO: this will also spill the call arguments even if the call kills them
+   // however, spillBeforeCall already does this anyways so probably something
+   // for later
+-  auto spilled = this->spill_before_branch();
++  // If the unwind block comes next, it cannot expect values in registers either:
++  // those that survive the call would be spilled on the way to the normal block.
++  const auto cur_block_idx =
++      this->analyzer.block_idx(this->adaptor->block_lookup_idx(invoke->getParent()));
++  const auto next_unwind_idx = this->analyzer.block_idx(
++      this->adaptor->block_lookup_idx(invoke->getUnwindDest()));
++  auto spilled = this->spill_before_branch(
++      /*force_spill=*/u32(next_unwind_idx) == u32(cur_block_idx) + 1);
+ 
+   const auto off_before_call = this->text_writer.offset();
+   // compile the call
+@@ -5028,7 +5039,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
      LibFunc func = is_double ? LibFunc::lround : LibFunc::lroundf;
      return derived()->handle_call(inst, info, get_libfunc_sym(func));
    }
@@ -80,7 +97,7 @@ index 88b40a0..25f5152 100644
    case llvm::Intrinsic::frexp: {
      llvm::Value *arg = inst->getArgOperand(0);
      const auto is_double = arg->getType()->isDoubleTy();
-@@ -5039,7 +5042,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+@@ -5039,7 +5049,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
      LibFunc func;
      switch (intrin_id) {
        using enum llvm::Intrinsic::IndependentIntrinsics;

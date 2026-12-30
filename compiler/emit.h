@@ -45,6 +45,10 @@ struct BuildReport {
 
 BuildReport build(const ElfImage&, const BuildOptions&);
 
+// Translates some functions of a draft again, now with LLVM, into <outputDir>/<name>-<n>.o.
+// outputDir is the one of the draft. The linker takes the new functions instead of the old ones.
+void refine(const ElfImage&, const BuildOptions&, const std::vector<uint64_t>& functions, const std::string& name);
+
 // Adds a profile of misaligned accesses, see docs/architecture.md 6.4. Each line
 // holds the image offset of an instruction, or an address and a kind of access: "1234 l4".
 void readMisaligned(const std::string& path, LiftOptions&);

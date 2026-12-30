@@ -20,8 +20,10 @@ static int usage() {
         "Without -o the file is only analysed and a coverage report is printed.\n"
         "--draft translates several times as fast, but the program runs slower; --hot lists the functions that are worth more.\n"
 #ifdef MONARCH_INSTALL
-        "       monarchc --install MODULES --builtins LIBRARY [--root DIR] [--target TRIPLE] [--jobs N] [--draft] <program>...\n"
-        "Translates programs with all their libraries, as the phone does.\n"
+        "       monarchc --install MODULES --builtins LIBRARY [--root DIR] [--ready MODULES] [--target TRIPLE] [--jobs N]\n"
+        "                [--draft] <program>...\n"
+        "Translates programs with all their libraries, as the phone does. After a draft ran, the next call\n"
+        "translates the functions again in which it spent its time. --ready has files that were made before.\n"
 #endif
         , stderr);
   return 2;
@@ -56,6 +58,7 @@ int main(int argc, char** argv) try {
 #ifdef MONARCH_INSTALL
     else if (a == "--install") install.modules = value();
     else if (a == "--root") install.root = value();
+    else if (a == "--ready") install.ready = value();
     else if (a == "--builtins") install.builtins = value();
 #endif
     else if (a[0] == '-') return usage();
@@ -72,7 +75,7 @@ int main(int argc, char** argv) try {
       fflush(stdout);
     };
     auto r = monarch::install(inputs, install);
-    printf("%zu files, %zu translated now, %llu x86 instructions, %.1f s\n", r.files, r.built, (unsigned long long)r.instructions, r.seconds);
+    printf("%zu files, %zu translated now, %llu x86 instructions, %zu functions translated again, %.1f s\n", r.files, r.built, (unsigned long long)r.instructions, r.refined, r.seconds);
     return 0;
   }
 #endif

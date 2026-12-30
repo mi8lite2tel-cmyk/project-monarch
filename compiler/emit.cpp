@@ -4,6 +4,7 @@
 #ifdef MONARCH_DRAFT
 #include "draft.h"
 #endif
+#include "saved.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/IRBuilder.h>
@@ -97,6 +98,18 @@ void writeObject(const std::string& path, function_ref<void(raw_pwrite_stream&)>
   if (out.has_error() || sys::fs::rename(path + ".new", path)) throw std::runtime_error("cannot write " + path);
 }
 
+void verify(const Module& m) {
+  std::string why;
+  raw_string_ostream os(why);
+  if (verifyModule(m, &os)) throw std::runtime_error("internal error, invalid IR: " + why);
+}
+
+void prepare(Module& m, TargetMachine& tm, const BuildOptions& o) {
+  m.setTargetTriple(tm.getTargetTriple().str());
+  m.setDataLayout(tm.createDataLayout());
+  if (o.check) verify(m);
+}
+
 void compile(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o) {
   optimise(m, tm, passes());
   if (o.dumpIr) dump(m, path);
@@ -110,17 +123,15 @@ void compile(Module& m, TargetMachine& tm, const std::string& path, const BuildO
 size_t countFunctions(const Module& m) { return size_t(count_if(m, [](auto& f) { return !f.isDeclaration(); })); }
 
 // The functions of one part, in one or two objects.
-void compilePart(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o, bool drafted, std::atomic<size_t>& drafts) {
-  m.setTargetTriple(tm.getTargetTriple().str());
-  m.setDataLayout(tm.createDataLayout());
-  if (std::string why; o.check) {
-    raw_string_ostream os(why);
-    if (verifyModule(m, &os)) throw std::runtime_error("internal error, invalid IR: " + why);
-  }
+void compilePart(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o, const std::vector<uint64_t>& functions, bool drafted, std::atomic<size_t>& drafts) {
+  prepare(m, tm, o);
 #ifdef MONARCH_DRAFT
   if (drafted) {
     if (auto rest = takeForLlvm(m, o.hot)) compile(*rest, tm, path.substr(0, path.size() - 2) + ".full.o", o);
     optimise(m, tm, draftPasses());
+    addCounters(m, functions);
+    for (auto& f : m) if (!f.isDeclaration() && f.hasExternalLinkage()) f.setLinkage(GlobalValue::WeakAnyLinkage);  // refine() makes better ones
+    if (o.check) verify(m);
     if (o.dumpIr) dump(m, path);
     std::string object;
     if (draft(m, object)) {
@@ -130,7 +141,7 @@ void compilePart(Module& m, TargetMachine& tm, const std::string& path, const Bu
     if (o.check) throw std::runtime_error("internal error, TPDE has no code for something in " + path);
   }
 #else
-  (void)drafted, (void)drafts;
+  (void)functions, (void)drafted, (void)drafts;
 #endif
   compile(m, tm, path, o);
 }
@@ -170,7 +181,70 @@ void emitReplacement(Module& m, uint64_t addr, const std::string& routine) {
   b.CreateRetVoid();
 }
 
-void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions, const Contracts& contracts, bool program) {
+// Runs task(0) to task(count - 1) on several threads.
+void parallel(unsigned jobs, size_t count, function_ref<void(size_t)> task) {
+  std::atomic<size_t> next{0};
+  std::mutex mu;
+  std::string failure;
+  auto worker = [&] {
+    try {
+      for (size_t n; (n = next++) < count;) task(n);
+    } catch (std::exception& e) {
+      std::lock_guard g(mu);
+      if (failure.empty()) failure = e.what();
+      next = count;
+    }
+  };
+  std::vector<llvm::thread> pool;
+  constexpr unsigned kStack = 8 << 20;  // LLVM recurses deeply, and Android gives a thread 1 MB
+  for (unsigned i = 0; i < jobs; i++) pool.emplace_back(std::optional(kStack), worker);
+  for (auto& t : pool) t.join();
+  if (!failure.empty()) throw std::runtime_error(failure);
+}
+
+void initialise() { InitializeAllTargetInfos(); InitializeAllTargets(); InitializeAllTargetMCs(); InitializeAllAsmPrinters(); }
+
+unsigned jobsOf(const BuildOptions& o) { return o.jobs ? o.jobs : std::max(1u, std::thread::hardware_concurrency()); }
+
+// The target of the thread that asks.
+TargetMachine& targetOf(const BuildOptions& o) {
+  static thread_local std::unique_ptr<TargetMachine> tm;
+  if (!tm || tm->getTargetTriple().str() != o.triple) tm = makeTarget(o);
+  return *tm;
+}
+
+// Puts the function at `a` into the module.
+void emitFunction(Module& m, const ElfImage& img, uint64_t a, Function& f, const Contracts& contracts, const LiftOptions& how, LiftStats& stats) {
+  if (auto r = contracts.specials.replaced.find(a); r != contracts.specials.replaced.end()) return emitReplacement(m, a, r->second);
+  if (!f.error.empty()) return emitStub(m, a, img.base());
+  LiftStats one;
+  LiftOptions lo = how;
+  lo.holes = true;  // also for split-off parts that the analysis merged into this function
+  Unpacked code(f, img);
+  try {
+    liftFunction(m, img, f, contracts, lo, one);
+  } catch (LiftError&) {
+    emitStub(m, a, img.base());
+  }
+  stats += one;
+}
+
+// Calls to addresses that are not code (corrupt or unusual input) go to the runtime.
+void stubMissing(Module& m, const ElfImage& img, const Contracts& contracts) {
+  for (auto& fn : make_early_inc_range(m)) {
+    unsigned long long a;
+    if (!fn.isDeclaration() || sscanf(fn.getName().str().c_str(), "monarch_fn_%llx", &a) != 1) continue;
+    if (contracts.functions.count(a)) { fn.setVisibility(GlobalValue::HiddenVisibility); continue; }
+    fn.setName("dead");
+    emitStub(m, a, img.base());
+    auto* stub = m.getFunction(functionName(a));
+    stub->setLinkage(GlobalValue::LinkOnceODRLinkage);
+    fn.replaceAllUsesWith(stub);
+    fn.eraseFromParent();
+  }
+}
+
+void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& functions, const std::vector<uint64_t>& counted, const Contracts& contracts, bool program) {
   auto& c = m.getContext();
   IRBuilder<> b(c);
   auto *i32 = b.getInt32Ty(), *i64 = b.getInt64Ty();
@@ -194,7 +268,7 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
   image->setVisibility(GlobalValue::HiddenVisibility);
   image->setAlignment(Align(kPage));
 
-  auto* type = StructType::get(c, {i32, i32, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64});
+  auto* type = StructType::get(c, {i32, i32, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, i64});
   auto* module = new GlobalVariable(m, type, false, GlobalValue::ExternalLinkage, nullptr, "monarch_module");
   module->setVisibility(GlobalValue::HiddenVisibility);
 
@@ -232,10 +306,21 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
     for (auto& r : img.relocations) relocations.push_back(ConstantStruct::get(relocationType, {b.getInt64(r.offset - img.base()), b.getInt64(r.addend - img.base())}));
     for (auto& r : img.imports) imports.push_back(ConstantStruct::get(importType, {b.getInt64(r.offset - img.base()), b.CreateGlobalString(r.name, "", 0, &m), b.getInt64(r.addend)}));
   }
+  Constant *offsets = ConstantPointerNull::get(ptr), *counts = offsets;
+  if (!counted.empty()) {
+    std::vector<uint32_t> list;
+    for (uint64_t a : counted) list.push_back(uint32_t(a - img.base()));
+    auto* content = ConstantDataArray::get(c, list);
+    offsets = new GlobalVariable(m, content->getType(), true, GlobalValue::InternalLinkage, content, "");
+    auto* zero = ConstantAggregateZero::get(ArrayType::get(i64, counted.size()));
+    auto* room = new GlobalVariable(m, zero->getType(), false, GlobalValue::ExternalLinkage, zero, "monarch_counts");
+    room->setVisibility(GlobalValue::HiddenVisibility);
+    counts = room;
+  }
   module->setInitializer(ConstantStruct::get(type, {
       b.getInt32(MONARCH_ABI), b.getInt32(program), b.getInt64(img.fileHash()), image, b.getInt64(size), b.getInt64(img.base()),
       entries, b.getInt64(functions.size()), table(relocationType, relocations), b.getInt64(relocations.size()),
-      table(importType, imports), b.getInt64(imports.size()), offers, b.getInt64(offered.size()), b.getInt64(0)}));
+      table(importType, imports), b.getInt64(imports.size()), offers, b.getInt64(offered.size()), offsets, counts, b.getInt64(counted.size()), b.getInt64(0)}));
   // The only symbol a shared module exports.
   if (program) new GlobalVariable(m, ptr, true, GlobalValue::ExternalLinkage, module, "monarch_export");
 }
@@ -302,7 +387,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
 #ifndef MONARCH_DRAFT
   if (o.draft) throw std::runtime_error("this monarchc was built without TPDE and makes no drafts");
 #endif
-  InitializeAllTargetInfos(); InitializeAllTargets(); InitializeAllTargetMCs(); InitializeAllAsmPrinters();
+  initialise();
   if (!o.outputDir.empty()) if (auto ec = sys::fs::create_directories(o.outputDir)) throw std::runtime_error(ec.message());
 
   // Function discovery: unwind entries, exported symbols, then every direct call
@@ -338,26 +423,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   for (uint64_t a : byAddress) if (auto f = all.find(a); f != all.end() && f->second.errorAt) all.erase(f);
   BuildReport rep;
   rep.functions = all.size();
-  unsigned jobs = o.jobs ? o.jobs : std::max(1u, std::thread::hardware_concurrency());
-  auto parallel = [&](size_t count, auto&& task) {
-    std::atomic<size_t> next{0};
-    std::mutex mu;
-    std::string failure;
-    auto worker = [&] {
-      try {
-        for (size_t n; (n = next++) < count;) task(n);
-      } catch (std::exception& e) {
-        std::lock_guard g(mu);
-        if (failure.empty()) failure = e.what();
-        next = count;
-      }
-    };
-    std::vector<llvm::thread> pool;
-    constexpr unsigned kStack = 8 << 20;  // LLVM recurses deeply, and Android gives a thread 1 MB
-    for (unsigned i = 0; i < jobs; i++) pool.emplace_back(std::optional(kStack), worker);
-    for (auto& t : pool) t.join();
-    if (!failure.empty()) throw std::runtime_error(failure);
-  };
+  const unsigned jobs = jobsOf(o);
   constexpr size_t kChunk = 64;
   std::mutex mu;
 
@@ -366,7 +432,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   for (auto& [a, f] : all) order.push_back(a);
   std::set<uint64_t> unsupported;
   const Contracts none;
-  parallel((order.size() + kChunk - 1) / kChunk, [&](size_t n) {
+  parallel(jobs, (order.size() + kChunk - 1) / kChunk, [&](size_t n) {
     LLVMContext c;
     Module m("probe", c);
     for (size_t i = n * kChunk; i < std::min(order.size(), (n + 1) * kChunk); i++) {
@@ -406,6 +472,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
     for (auto& i : img.imports) rep.expected += contracts.slots.count(i.offset);
     if (!o.outputDir.empty()) writeOffers(img, contracts, o.outputDir + "/contracts.txt");
   }
+  if (o.draft && !o.outputDir.empty()) saveContracts(contracts, o.outputDir + "/analysis");
   std::vector<uint64_t> entries;  // functions reachable through monarch_dispatch
   std::vector<uint64_t> emitted;
   for (auto& [a, k] : contracts.functions) {
@@ -433,7 +500,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   size_t chunks = (emitted.size() + kChunk - 1) / kChunk, finished = 0;
   std::atomic<size_t> drafts{0};
   constexpr double kAnalysis = 0.1;  // of the time
-  parallel(chunks + 1, [&](size_t n) {
+  parallel(jobs, chunks + 1, [&](size_t n) {
     const std::string object = o.outputDir + "/part" + std::to_string(n) + ".o";
     auto count = [&] {
       std::lock_guard g(mu);
@@ -441,46 +508,19 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
       if (o.progress) o.progress(kAnalysis + (1 - kAnalysis) * double(++finished) / double(chunks + 1));
     };
     if (o.resume && sys::fs::exists(object)) return count();
-    static thread_local std::unique_ptr<TargetMachine> tm;
-    if (!tm) tm = makeTarget(o);
     LLVMContext c;
     Module m("monarch", c);
     LiftStats st;
     if (n == chunks) {
-      emitData(m, img, entries, contracts, o.program);
+      emitData(m, img, entries, o.draft ? emitted : std::vector<uint64_t>(), contracts, o.program);
       std::set<std::string> made;
       for (auto& [a, k] : contracts.functions)
         if (k.proven && k.addressTaken && !k.onlyEntry() && made.insert(entryRoutineName(k)).second) emitEntryRoutine(m, k);
     } else {
-      for (size_t i = n * kChunk; i < std::min(emitted.size(), (n + 1) * kChunk); i++) {
-        uint64_t a = emitted[i];
-        if (auto r = co.specials.replaced.find(a); r != co.specials.replaced.end()) { emitReplacement(m, a, r->second); continue; }
-        if (!all.at(a).error.empty()) { emitStub(m, a, img.base()); continue; }
-        LiftStats one;
-        LiftOptions lo = o.lift;
-        lo.holes = true;  // also for split-off parts that the analysis merged into this function
-        Unpacked code(all.at(a), img);
-        try {
-          liftFunction(m, img, all.at(a), contracts, lo, one);
-        } catch (LiftError&) {
-          emitStub(m, a, img.base());
-        }
-        st += one;
-      }
-      // Calls to addresses that are not code (corrupt or unusual input) go to the runtime.
-      for (auto& fn : make_early_inc_range(m)) {
-        unsigned long long a;
-        if (!fn.isDeclaration() || sscanf(fn.getName().str().c_str(), "monarch_fn_%llx", &a) != 1) continue;
-        if (seen.count(a)) { fn.setVisibility(GlobalValue::HiddenVisibility); continue; }
-        fn.setName("dead");
-        emitStub(m, a, img.base());
-        auto* stub = m.getFunction(functionName(a));
-        stub->setLinkage(GlobalValue::LinkOnceODRLinkage);
-        fn.replaceAllUsesWith(stub);
-        fn.eraseFromParent();
-      }
+      for (size_t i = n * kChunk; i < std::min(emitted.size(), (n + 1) * kChunk); i++) emitFunction(m, img, emitted[i], all.at(emitted[i]), contracts, o.lift, st);
+      stubMissing(m, img, contracts);
     }
-    if (!o.outputDir.empty()) compilePart(m, *tm, object, o, o.draft && n != chunks, drafts);
+    if (!o.outputDir.empty()) compilePart(m, targetOf(o), object, o, emitted, o.draft && n != chunks, drafts);
     count();
     std::lock_guard g(mu);
     rep.stats += st;
@@ -488,6 +528,33 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
   rep.drafts = drafts;
   rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return rep;
+}
+
+void refine(const ElfImage& img, const BuildOptions& o, const std::vector<uint64_t>& functions, const std::string& name) {
+  initialise();
+  const Contracts contracts = loadContracts(o.outputDir + "/analysis");
+  constexpr size_t kChunk = 8;  // these are often large
+  const size_t chunks = (functions.size() + kChunk - 1) / kChunk;
+  std::atomic<size_t> finished{0};
+  parallel(jobsOf(o), chunks, [&](size_t n) {
+    const std::string object = o.outputDir + "/" + name + "-" + std::to_string(n) + ".o";
+    if (!o.resume || !sys::fs::exists(object)) {
+      LLVMContext c;
+      Module m("monarch", c);
+      LiftStats ignored;
+      for (size_t i = n * kChunk; i < std::min(functions.size(), (n + 1) * kChunk); i++) {
+        if (!contracts.functions.count(functions[i])) continue;
+        auto parts = contracts.joined.find(functions[i]);
+        auto f = buildCfg(img, functions[i], parts == contracts.joined.end() ? std::set<uint64_t>() : parts->second);
+        emitFunction(m, img, functions[i], f, contracts, o.lift, ignored);
+      }
+      stubMissing(m, img, contracts);
+      auto& tm = targetOf(o);
+      prepare(m, tm, o);
+      compile(m, tm, object, o);
+    }
+    if (o.progress) o.progress(double(++finished) / double(chunks));
+  });
 }
 
 }  // namespace monarch

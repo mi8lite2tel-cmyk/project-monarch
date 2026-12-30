@@ -53,6 +53,8 @@ struct Contracts {
   // What the function behind a slot is expected to look like. The runtime
   // checks it before the first call, see monarch_import.
   std::map<uint64_t, Contract> slots;
+  // Function -> parts of it that the x86 compiler moved elsewhere, for buildCfg().
+  std::map<uint64_t, std::set<uint64_t>> joined;
   const Contract* proven(uint64_t a) const {
     auto it = functions.find(a);
     return it != functions.end() && it->second.proven ? &it->second : nullptr;

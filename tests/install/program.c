@@ -3,10 +3,17 @@
 #include <stddef.h>
 long triple(long);
 long twice(long);
+long mixed(long);
 #if defined ONE
+// Nearly all of the work is here, so a draft of this function has to be translated again.
+__attribute__((noinline)) static unsigned long mix(unsigned long v, long times) {
+  for (; times; times--) v = (v ^ v >> 7) * 0x9e3779b97f4a7c15 + 1;
+  return v;
+}
 long triple(long v) { return 3 * v; }
+long mixed(long v) { return (long)(mix((unsigned long)v, 300000) >> 20); }
 #elif defined TWO
-long twice(long v) { return 2 * triple(v); }
+long twice(long v) { return 2 * triple(v) + mixed(7); }
 #else
 static long call(long n, long a, long b, long c) {
   long r;

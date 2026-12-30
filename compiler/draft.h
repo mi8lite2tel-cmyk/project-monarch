@@ -17,6 +17,10 @@ namespace monarch {
 // start at an address in `hot`, and those that TPDE has no code for. Null without any.
 std::unique_ptr<llvm::Module> takeForLlvm(llvm::Module&, const std::set<uint64_t>& hot);
 
+// Lets the functions count the instructions they execute, for writeCounts() in the runtime.
+// `functions` are the addresses of all functions of the file, sorted.
+void addCounters(llvm::Module&, const std::vector<uint64_t>& functions);
+
 // Makes an object file. False if TPDE could not do it: LLVM still can, from the same module.
 bool draft(llvm::Module&, std::string& object);
 

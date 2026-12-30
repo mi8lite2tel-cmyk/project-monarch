@@ -1,6 +1,12 @@
 #include "draft.h"
 
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/StringExtras.h>
+#include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/IntrinsicsAArch64.h>
@@ -8,6 +14,9 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <tpde-llvm/LLVMCompiler.hpp>
+
+#include <algorithm>
+#include <optional>
 
 namespace monarch {
 using namespace llvm;
@@ -48,10 +57,11 @@ bool hasCode(const Instruction& i) {
   }
 }
 
-bool isHot(const Function& f, const std::set<uint64_t>& hot) {
+std::optional<uint64_t> addressOf(const Function& f) {
   unsigned long long a;
   const std::string name = f.getName().str();
-  return (sscanf(name.c_str(), "monarch_body_%llx", &a) == 1 || sscanf(name.c_str(), "monarch_fn_%llx", &a) == 1) && hot.count(a);
+  if (sscanf(name.c_str(), "monarch_body_%llx", &a) == 1 || sscanf(name.c_str(), "monarch_fn_%llx", &a) == 1) return a;
+  return {};
 }
 
 void dropUnused(Module& m) {
@@ -86,7 +96,8 @@ std::unique_ptr<Module> takeForLlvm(Module& m, const std::set<uint64_t>& hot) {
   for (auto& f : m) {
     if (f.isDeclaration()) continue;
     // After setjmp returns once more, the stack has to look as if nothing had been stored since.
-    if (isHot(f, hot) || returnsMuch(f.getReturnType()) || f.callsFunctionThatReturnsTwice() || any_of(f, [](auto& bb) { return any_of(bb, [](auto& i) { return !hasCode(i); }); })) out.insert(&f);
+    const auto a = addressOf(f);
+    if ((a && hot.count(*a)) || returnsMuch(f.getReturnType()) || f.callsFunctionThatReturnsTwice() || any_of(f, [](auto& bb) { return any_of(bb, [](auto& i) { return !hasCode(i); }); })) out.insert(&f);
   }
   if (out.empty()) return nullptr;
   ValueToValueMapTy map;
@@ -95,6 +106,39 @@ std::unique_ptr<Module> takeForLlvm(Module& m, const std::set<uint64_t>& hot) {
   dropUnused(*other);
   dropUnused(m);
   return other;
+}
+
+void addCounters(Module& m, const std::vector<uint64_t>& functions) {
+  auto* i64 = Type::getInt64Ty(m.getContext());
+  auto* type = ArrayType::get(i64, functions.size());
+  auto* counts = cast<GlobalVariable>(m.getOrInsertGlobal("monarch_counts", type));
+  counts->setVisibility(GlobalValue::HiddenVisibility);
+  for (auto& f : m) {
+    if (f.isDeclaration()) continue;
+    const auto a = addressOf(f);
+    if (!a || (f.getName().starts_with("monarch_fn_") && m.getFunction("monarch_body_" + utohexstr(*a, true)))) continue;  // only the way into a function
+    const auto at = std::lower_bound(functions.begin(), functions.end(), *a);
+    if (at == functions.end() || *at != *a) continue;
+    // Each loop counts the blocks that belong to no loop inside it, the start of the function all others.
+    DominatorTree tree(f);
+    LoopInfo loops(tree);
+    MapVector<BasicBlock*, uint64_t> work;
+    for (auto& bb : f) {
+      const Loop* l = loops.getLoopFor(&bb);
+      work[l ? l->getHeader() : &f.getEntryBlock()] += bb.size();
+    }
+    // Loops with several entries are not in that list. How long they are is a guess.
+    SmallVector<std::pair<const BasicBlock*, const BasicBlock*>, 8> back;
+    FindFunctionBackedges(f, back);
+    for (auto& [from, to] : back) if (auto* bb = const_cast<BasicBlock*>(to); !work.count(bb)) work[bb] = 4 * bb->size();
+    for (auto& [bb, n] : work) {
+      auto place = bb->getFirstNonPHIOrDbgOrAlloca();
+      if (place->isEHPad()) ++place;
+      IRBuilder<> b(bb, place);
+      auto* count = b.CreateConstInBoundsGEP2_64(type, counts, 0, uint64_t(at - functions.begin()));
+      b.CreateStore(b.CreateAdd(b.CreateLoad(i64, count), b.getInt64(n)), count);
+    }
+  }
 }
 
 bool draft(Module& m, std::string& object) {

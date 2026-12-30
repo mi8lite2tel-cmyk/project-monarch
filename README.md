@@ -88,6 +88,8 @@ cmake -S . -B build -G Ninja -DTPDE="$PWD/tpde" && ninja -C build
 MONARCH_OPTIONS=--draft tools/recompile.py build/monarchc modules /usr/games/openttd
 ```
 
+The functions of a draft count what they do, and the runtime writes that into `modules` when the program ends. Call `monarchc --install ... --draft` again after that, and it translates only the busy functions a second time, now with LLVM. This takes seconds, and no list is needed.
+
 Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types.
 
 With `MONARCH_CACHE=<folder>`, `recompile.py` keeps finished libraries there and reuses them for other programs. The tests share `build/cache` this way. The folder grows with every change of the compiler and can be deleted at any time.
@@ -115,12 +117,12 @@ ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/openttd.sh build/monarc
 ANDROID_NDK=/path/to/ndk tests/app/run.sh openttd.apk app-test   # tries it on Linux
 ```
 
-The phone can also translate the game itself. For that `monarchc` is built as a library for Android, together with LLVM, which takes about an hour once, and TPDE (see above). The app then contains only x86-64 files and translates them when it starts for the first time:
+The phone can also translate the game itself. For that `monarchc` is built as a library for Android, together with LLVM, which takes about an hour once, and TPDE (see above). The app then contains x86-64 files and translates them when it starts for the first time. With `MONARCHC` the system libraries come translated, so that only the game itself is left:
 
 ```sh
 android/translator.sh /path/to/llvm-20.1.2 /path/to/zydis-4.0.0 tpde translator libmonarchc.so   # needs ANDROID_NDK
 tests/android/install.sh build/monarchc translator check /usr/bin/true   # makes the same files as the PC
-android/openttd.sh libmonarchc.so app openttd.apk
+MONARCHC=build/monarchc android/openttd.sh libmonarchc.so app openttd.apk
 ```
 
 What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.txt`.
@@ -129,7 +131,7 @@ What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.
 
 | Path | Contents |
 |---|---|
-| `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end, drafts with TPDE |
+| `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end, drafts with TPDE, installer |
 | `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
 | `runner/` | `monarch-run`, which starts a recompiled program |
 | `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |

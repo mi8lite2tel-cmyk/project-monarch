@@ -20,8 +20,12 @@ install() { exec "$monarchc" --install "$1" --root "$PWD/root" --builtins "$(aar
 (install whole 4) > whole.log
 grep -q '^4 files, 4 translated now' whole.log || { echo "not the four files:"; tail -1 whole.log; exit 1; }
 root/game/program > expected || true
-code=0; MONARCH_ROOT="$PWD/root" "${QEMU:-qemu-aarch64-static}" ./monarch-run whole root/game/program > actual 2> errors || code=$?
-cmp expected actual && [ "$code" = 7 ] || { echo "exit code $code instead of 7"; head -5 errors; exit 1; }
+play() {
+  code=0; MONARCH_ROOT="$PWD/root" "${QEMU:-qemu-aarch64-static}" ./monarch-run "$1" root/game/program > actual 2> errors || code=$?
+  cmp expected actual && [ "$code" = 7 ] || { echo "exit code $code instead of 7"; head -5 errors; exit 1; }
+}
+play whole
+rm -f whole/*.counts
 
 install halves 1 > /dev/null & pid=$!
 while kill -0 $pid && ! ls halves/*.parts/part*.o > /dev/null 2>&1; do sleep 0.05; done
@@ -31,5 +35,30 @@ half=$(ls halves/*.parts/part*.o)
 (install halves 4) > halves.log
 diff -r whole halves
 again=$(install halves 4)
-case $again in "4 files, 0 translated now"*) ;; *) echo "translated again: $again"; exit 1;; esac
+case $again in "4 files, 0 translated now"*" 0 functions translated again"*) ;; *) echo "translated again: $again"; exit 1;; esac
 echo "install: 4 files translated, stopped after $(echo "$half" | wc -l) objects and finished, same result"
+
+# Libraries that come ready with the app.
+mkdir ready; one=$("$monarchc" root/game/libs/more/libone.so.1 --print-hash); cp "whole/$one.so" "whole/$one.contracts" ready/
+some=$(MONARCH_OPTIONS="${MONARCH_OPTIONS:-} --ready ready"; install some 4)
+case $some in *"4 files, 3 translated now"*) ;; *) echo "did not take the ready library: $some"; exit 1;; esac
+cmp "whole/$one.so" "some/$one.so"
+play some
+echo "install: 3 files translated, 1 taken ready"
+
+# The program shows which function of a draft does the work. Only that one gets better code.
+case ${MONARCH_OPTIONS:-} in *--draft*) ;; *) exit 0;; esac
+play whole
+one=whole/$one; mix=$(sed -n '2s/ .*//p' "$one.counts")
+sed -i '1s/.*/1/' "$one.counts"  # milliseconds: under QEMU a program needs many
+cp "$one.so" draft.so
+again=$(install whole 4)
+[ "$(cat "$one.hot")" = "$mix" ] && ! cmp -s "$one.so" draft.so && [ ! -e "$one.counts" ] || { echo "function $mix was not translated again: $again"; exit 1; }
+play whole
+if grep -q "^$mix " "$one.counts"; then echo "the draft of function $mix is still in use"; exit 1; fi
+# All at once, when the files have to be made anew, gives the same functions good code.
+cp "$one.hot" halves/; rm "halves/$(basename "$one").so"
+(install halves 4) > halves.log
+play halves
+if grep -q "^$mix " "halves/$(basename "$one").counts"; then echo "function $mix is a draft again"; exit 1; fi
+echo "install: function $mix of a draft was translated again after the program ran"

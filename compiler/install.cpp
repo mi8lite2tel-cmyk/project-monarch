@@ -11,10 +11,12 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
 #include "../runtime/file_hash.h"
+#include "busy.h"
 
 LLD_HAS_DRIVER(elf)
 
@@ -211,51 +213,89 @@ InstallReport install(const std::vector<std::string>& programs, const InstallOpt
   fs::create_directories(o.modules);
   const std::string version = compilerVersion(), stamp = o.modules + "/compiler";
   if (readFile(stamp) != version) {
-    for (auto& e : fs::directory_iterator(o.modules)) if (e.path().extension() == ".so" || e.path().extension() == ".parts") fs::remove_all(e.path());
+    for (auto& e : fs::directory_iterator(o.modules)) if (e.path().extension() == ".so" || e.path().extension() == ".parts" || e.path().extension() == ".draft" || e.path().extension() == ".again") fs::remove_all(e.path());
     writeFile(stamp, version);
   }
 
+  // <hash>.so       the file for the phone
+  // <hash>.draft/   what a better version of it can be made from, if it is a draft
+  // <hash>.counts   what the draft did while the program ran
+  // <hash>.again    functions that are being translated again because of that
+  // <hash>.hot      functions that LLVM has translated, or will if all is made anew
   std::vector<std::string> targets(files.all.size());
-  uint64_t total = 0, done = 0;
+  std::vector<std::vector<uint64_t>> again(files.all.size());
+  uint64_t total = 0, done = 0;  // in bytes of x86 code
+  constexpr uint64_t kAgain = 5000;  // a function translated again takes as long as so many bytes in a draft
   for (size_t i : files.order) {
-    targets[i] = o.modules + "/" + hex(hashOfFile(files.all[i].path));
-    if (!fs::exists(targets[i] + ".so")) total += files.all[i].code;
+    const std::string hash = hex(hashOfFile(files.all[i].path)), &target = targets[i] = o.modules + "/" + hash;
+    if (!o.ready.empty() && !fs::exists(target + ".so") && fs::exists(o.ready + "/" + hash + ".so"))
+      for (const char* kind : {".contracts", ".so"}) {
+        fs::remove(target + kind);  // a link to a file that is gone
+        fs::create_symlink(fs::absolute(o.ready + "/" + hash + kind), target + kind);
+      }
+    if (o.build.draft && (fs::exists(target + ".draft") || !fs::exists(target + ".so"))) {
+      again[i] = fs::exists(target + ".again") ? readList(target + ".again") : busyFunctions(target + ".counts");
+      if (!again[i].empty()) writeFile(target + ".again", listOf(again[i]));
+    }
+    total += fs::exists(target + ".so") ? kAgain * again[i].size() : files.all[i].code;
   }
   for (size_t i : files.order) {
     const Linked& f = files.all[i];
-    const std::string &target = targets[i], library = target + ".so", parts = target + ".parts", name = fs::path(f.path).filename().string();
+    const std::string &target = targets[i], library = target + ".so", parts = target + ".parts", kept = target + ".draft", name = fs::path(f.path).filename().string();
     report.files++;
-    if (fs::exists(library)) continue;
-    auto tell = [&](double part) { if (o.progress) o.progress(name, (double(done) + part * double(f.code)) / double(total)); };
+    const bool exists = fs::exists(library);
+    if (exists && again[i].empty()) continue;
+    const uint64_t work = exists ? kAgain * again[i].size() : f.code;
+    auto tell = [&](double part) { if (o.progress) o.progress(name, (double(done) + part * double(work)) / double(total)); };
     tell(0);
     BuildOptions b = o.build;
+    b.program = true;
+    b.resume = true;
+    b.check = b.lift.lines = false;  // for developers only
+    b.progress = [&](double part) { tell(0.97 * part); };
     std::string key;  // what the objects depend on besides the file and the compiler
     if (fs::exists(target + ".misaligned")) {
       readMisaligned(target + ".misaligned", b.lift);
       key = readFile(target + ".misaligned");
     }
-    for (size_t n : files.needs[i]) if (fs::exists(targets[n] + ".contracts")) {
-      b.needs.push_back(targets[n] + ".contracts");
-      key += readFile(b.needs.back());
+    std::vector<uint64_t> hot;
+    if (b.draft) {
+      hot = readList(target + ".hot");
+      const std::set<uint64_t> known(hot.begin(), hot.end());
+      for (uint64_t a : again[i]) if (!known.count(a)) hot.push_back(a);
     }
-    key = hex(monarch_file_hash(key.data(), key.size()));
-    if (readFile(parts + "/key") != key) {
-      fs::remove_all(parts);
-      fs::create_directory(parts);
-      writeFile(parts + "/key", key);
+    if (exists) {
+      b.outputDir = kept;
+      const std::string list = listOf(again[i]);
+      refine(ElfImage(f.path), b, again[i], "again-" + hex(monarch_file_hash(list.data(), list.size())));
+      link(kept, o.builtins, library + ".new");
+      report.refined += again[i].size();
+    } else {
+      b.hot.insert(hot.begin(), hot.end());
+      key += listOf(hot);
+      for (size_t n : files.needs[i]) if (fs::exists(targets[n] + ".contracts")) {
+        b.needs.push_back(targets[n] + ".contracts");
+        key += readFile(b.needs.back());
+      }
+      key = hex(monarch_file_hash(key.data(), key.size()));
+      if (fs::exists(kept)) fs::rename(kept, parts);  // it was complete, only the library was not
+      if (readFile(parts + "/key") != key) {
+        fs::remove_all(parts);
+        fs::create_directory(parts);
+        writeFile(parts + "/key", key);
+      }
+      b.outputDir = parts;
+      report.instructions += build(ElfImage(f.path), b).stats.instructions;
+      link(parts, o.builtins, library + ".new");
+      fs::rename(parts + "/contracts.txt", target + ".contracts");
+      if (b.draft) fs::rename(parts, kept);
+      report.built++;
     }
-    b.program = true;
-    b.outputDir = parts;
-    b.resume = true;
-    b.check = b.lift.lines = false;  // for developers only
-    b.progress = [&](double part) { tell(0.97 * part); };
-    report.instructions += build(ElfImage(f.path), b).stats.instructions;
-    link(parts, o.builtins, library + ".new");
-    fs::rename(parts + "/contracts.txt", target + ".contracts");
     fs::rename(library + ".new", library);
+    if (!hot.empty()) writeFile(target + ".hot", listOf(hot));
+    for (const char* used : {".counts", ".again"}) fs::remove(target + used);
     fs::remove_all(parts);
-    report.built++;
-    done += f.code;
+    done += work;
     tell(0);
   }
   report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();

@@ -12,6 +12,10 @@ g++ -std=c++20 -O2 -no-pie "$here/../programs/exceptions.cpp" -o exceptions
 g++ -std=c++20 -O2 "$here/../programs/threads.cpp" -o threads
 gcc -O2 "$here/../programs/system.c" -o system -lm
 
+# Another compiler makes other code.
+version=$(sha256sum < "$monarchc")
+[ "$(cat compiler 2> /dev/null)" = "$version" ] || { rm -f ./*.o ./*.contracts; echo "$version" > compiler; }
+
 mkdir -p modules; : > files.inc; objects=; needs=
 for f in $(ldd exceptions | grep -o '/lib[^ ]*' | sort -u) ./system ./threads ./exceptions; do
   hash=$("$monarchc" "$(realpath "$f")" --print-hash)

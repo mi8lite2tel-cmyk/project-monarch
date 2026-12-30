@@ -783,6 +783,8 @@ Contracts Analysis::run() {
   }
   Contracts out;
   out.specials = opt.specials;
+  std::erase_if(inlined, [](auto& f) { return f.second.empty(); });
+  out.joined = std::move(inlined);
   for (auto& [a, u] : units) if (u.c.addressTaken && u.c.usesReturnAddress) out.returnAddressMatters = true;
   // A return address is only written for functions that look at it, directly or
   // through a tail jump.

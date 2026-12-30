@@ -693,6 +693,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::exit: endThread(a);
     case x86::exit_group:
       writeProfile();
+      writeCounts();
       if (g_onExit) g_onExit(int(a));
       if (t_thread) releaseLocks(*t_thread);  // those of other threads only the system can release
       for (;;) hostCall(SYS_exit_group, a);

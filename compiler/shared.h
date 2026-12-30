@@ -6,7 +6,7 @@
 struct monarch_translation {
   const char* const* programs;
   size_t count;
-  const char *root, *modules, *builtins;  // as in install.h
+  const char *root, *modules, *ready, *builtins;  // as in install.h
   // The file at work and how much of everything is done, 0 to 1. Any thread may call it.
   void (*progress)(void* self, const char* file, double done);
   void* self;

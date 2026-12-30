@@ -432,7 +432,11 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     monarch_x11::refresh();
   };
   on.onNativeWindowDestroyed = [](ANativeActivity*, ANativeWindow*) { g_surface.set(nullptr); };
-  on.onPause = [](ANativeActivity*) { monarch_pause_sound(true); fputs(kHidden, stderr); };
+  on.onPause = [](ANativeActivity*) {
+    monarch_pause_sound(true);
+    if (g_running) monarch_runtime::writeCounts();  // Android may end the app without another word
+    fputs(kHidden, stderr);
+  };
   on.onResume = [](ANativeActivity* a) {
     monarch_pause_sound(false);
     if (!g_brokenLog.empty()) {  // the game starts when the player comes back from this

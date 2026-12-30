@@ -19,9 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <vector>
 
 #include "file_hash.h"
@@ -159,13 +161,14 @@ static std::string g_directory = ".";
 void setModuleDirectory(const std::string& d) { g_directory = d; }
 const std::string& moduleDirectory() { return g_directory; }
 
+static std::mutex g_filesMutex;
+static std::map<std::pair<dev_t, ino_t>, MonarchModule*> g_files;
+
 MonarchModule* moduleForFile(int fd, const char* name) {
-  static std::mutex mutex;
-  static std::map<std::pair<dev_t, ino_t>, MonarchModule*> known;
-  std::lock_guard lock(mutex);
+  std::lock_guard lock(g_filesMutex);
   struct stat st;
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !st.st_size) return nullptr;
-  auto& m = known[{st.st_dev, st.st_ino}];
+  auto& m = g_files[{st.st_dev, st.st_ino}];
   if (m) return m;
   void* p = mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
   if (p == MAP_FAILED) return nullptr;
@@ -183,6 +186,47 @@ MonarchModule* moduleForFile(int fd, const char* name) {
     return nullptr;
   }
   return m = *symbol;
+}
+
+// A child after fork() would count the work of its parent again.
+static const pid_t g_process = getpid();
+
+void writeCounts() {
+  struct Earlier { uint64_t ms = 0; std::map<uint64_t, uint64_t> counts; };  // of runs before this one, by address
+  static std::map<MonarchModule*, Earlier> earlier;
+  static std::mutex mutex;
+  std::lock_guard one(mutex);
+  if (getpid() != g_process) return;
+  timespec used{};
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+  std::vector<MonarchModule*> modules;
+  {
+    std::lock_guard lock(g_filesMutex);
+    for (auto& [file, m] : g_files) if (m && m->counted_count) modules.push_back(m);
+  }
+  for (MonarchModule* m : modules) {
+    char file[32];
+    snprintf(file, sizeof file, "/%016llx.counts", (unsigned long long)m->file_hash);
+    const std::string path = g_directory + file;
+    auto [old, first] = earlier.try_emplace(m);
+    if (first) {
+      std::ifstream in(path);
+      in >> old->second.ms;
+      for (uint64_t a, n; in >> std::hex >> a >> std::dec >> n;) old->second.counts[a] = n;
+    }
+    auto sum = old->second.counts;
+    for (uint64_t i = 0; i < m->counted_count; i++) if (m->counts[i]) sum[m->image_base + m->counted[i]] += m->counts[i];
+    if (sum.empty()) continue;
+    std::vector<std::pair<uint64_t, uint64_t>> order(sum.begin(), sum.end());
+    std::sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    {
+      std::ofstream out(path + ".new");
+      out << old->second.ms + uint64_t(used.tv_sec) * 1000 + uint64_t(used.tv_nsec) / 1'000'000 << '\n';
+      for (auto& [a, n] : order) out << std::hex << a << ' ' << std::dec << n << '\n';
+      if (!out.flush()) continue;
+    }
+    rename((path + ".new").c_str(), path.c_str());
+  }
 }
 
 // ---- faults

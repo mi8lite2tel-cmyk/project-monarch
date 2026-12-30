@@ -16,7 +16,7 @@ cxx=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-andro
 work=$(mktemp -d); trap 'rm -r "$work"' EXIT
 
 mkdir -p "$work/apk/lib/arm64-v8a" "$work/apk/assets/game" "$work/res/mipmap"
-set -- "$here"/*.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/server.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
+set -- "$here"/*.cpp "$root"/compiler/busy.cpp "$root"/runtime/*.cpp "$root"/bridge/x11/server.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
 xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}
 if [ -e "$xml" ]; then
   "$root/bridge/vulkan/generate.py" "$xml" "$work"
@@ -34,7 +34,7 @@ if [ -n "${TRANSLATOR:-}" ]; then
 else
   unused='*.misaligned'
 fi
-(cd "$game" && find . -type f ! -name '*.contracts' ! -name '*.log' ! -path "./$unused" | sed 's|^\./||' | sort) > "$work/names"
+(cd "$game" && find . -type f ! -path './modules/*.contracts' ! -name '*.log' ! -path "./$unused" | sed 's|^\./||' | sort) > "$work/names"
 (cd "$game" && xargs -d '\n' cp -L --parents -t "$work/apk/assets/game" < "$work/names")
 (cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names") > "$work/apk/assets/game/files"
 

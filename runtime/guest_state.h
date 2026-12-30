@@ -60,7 +60,7 @@ typedef struct { uint64_t target; const void* body; } MonarchBinding;
 
 // What monarchc emits for one x86 file. The compiler builds it field by field in
 // emit.cpp, so both must change together.
-enum { MONARCH_ABI = 2 };
+enum { MONARCH_ABI = 3 };
 typedef struct {
   uint32_t abi, needs_file;          // needs_file: `image` is empty and the x86 file has to be mapped there
   uint64_t file_hash;                // see file_hash.h
@@ -74,6 +74,9 @@ typedef struct {
   uint64_t import_count;
   const MonarchOffer* offers;        // sorted by offset
   uint64_t offer_count;
+  const uint32_t* counted;           // offsets of functions, sorted. Those with the quick code of a draft count
+  uint64_t* counts;                  // the instructions they execute: see addCounters() in compiler/draft.cpp
+  uint64_t counted_count;
   uint64_t base;                     // set by the runtime: x86 address of the image
 } MonarchModule;
 

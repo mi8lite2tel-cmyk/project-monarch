@@ -44,6 +44,9 @@ MonarchModule* findModule(uint64_t address);
 void setModuleDirectory(const std::string&);
 const std::string& moduleDirectory();
 MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
+// Adds what the functions of drafts have executed so far to <hash>.counts beside each module,
+// for busyFunctions() in compiler/install.cpp. Without a draft there is nothing to write.
+void writeCounts();
 
 // ---- faults
 // Caused by the code that was running, not sent by somebody.
