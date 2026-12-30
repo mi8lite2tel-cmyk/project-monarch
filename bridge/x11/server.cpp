@@ -37,6 +37,7 @@ enum Event : uint8_t { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, Mot
 enum Mask : uint32_t { KeyPressMask = 1, KeyReleaseMask = 2, ButtonPressMask = 4, ButtonReleaseMask = 8, EnterMask = 0x10, LeaveMask = 0x20, MotionMask = 0x40, ButtonMotionMask = 0x2000, ExposureMask = 0x8000, StructureMask = 0x20000, SubstructureMask = 0x80000, FocusMask = 0x200000, PropertyMask = 0x400000 };
 enum Error : uint8_t { BadValue = 2, BadWindow = 3, BadAtom = 5, BadMatch = 8, BadDrawable = 9, BadAccess = 10, BadName = 15, BadLength = 16, BadImplementation = 17 };
 enum Atom : uint32_t { None = 0, ATOM = 4, CARDINAL = 6, WINDOW = 33 };
+constexpr uint32_t kBiggest = 64 << 20;  // bytes of one request
 constexpr uint8_t kBigRequests = 133, kSharedMemory = 134, kShmCompletion = 65, kBadSegment = 128;
 constexpr uint8_t kGl = 135, kGlEvents = 66, kGlErrors = 129, kDisplays = 136, kDisplayEvents = 90, kDisplayErrors = 150;
 constexpr int kMinKey = 8, kMaxKey = 255;
@@ -112,7 +113,7 @@ struct Picture {
   int width = 0, height = 0, depth = 24;
   std::vector<uint32_t> pixels;  // empty: nothing was drawn, or not in true colour
   bool draw() {
-    if (depth < 24) return false;
+    if (depth < 24 || int64_t(width) * height > 1 << 25) return false;  // no screen is that large
     if (pixels.empty()) pixels.resize(size_t(width) * size_t(height));
     return true;
   }
@@ -663,13 +664,13 @@ class Server {
     Rect s = clip({r.x - tx + fx, r.y - ty + fy, r.width, r.height}, from.width, from.height);
     tx += s.x - fx; ty += s.y - fy;
     auto line = [&](int y) { memmove(&to.pixels[size_t(ty + y) * size_t(to.width) + size_t(tx)], &from.pixels[size_t(s.y + y) * size_t(from.width) + size_t(s.x)], size_t(s.width) * 4); };
-    if (s.width <= 0) return;
+    if (s.width <= 0 || from.pixels.empty() || to.pixels.empty()) return;
     if (&from == &to && ty > s.y) for (int y = s.height; y-- > 0;) line(y);
     else for (int y = 0; y < s.height; y++) line(y);
   }
   static void fill(Picture& p, Rect r, uint32_t colour) {
     r = clip(r, p.width, p.height);
-    for (int y = r.y; y < r.y + r.height; y++) std::fill_n(&p.pixels[size_t(y) * size_t(p.width) + size_t(r.x)], r.width, colour);
+    if (r.width) for (int y = r.y; y < r.y + r.height; y++) std::fill_n(&p.pixels[size_t(y) * size_t(p.width) + size_t(r.x)], r.width, colour);
   }
   void compose(const Window& w, int x, int y, Rect limits) {
     limits = [&] {
@@ -739,7 +740,7 @@ class Server {
       size = size_t(big) * 4;
       head = 8;
     }
-    if (size < head) { c.gone = true; return 0; }
+    if (size < head || size > kBiggest) { c.gone = true; return 0; }
     if (left < size) { c.in.reserve(at + size + 4096); return 0; }
     c.sequence++;
     if (trace) fprintf(stderr, "x11: request %d, %zu bytes\n", p[0], size);
@@ -780,6 +781,7 @@ class Server {
       case 5: while (!w->children.empty()) destroy(w->children.back()->id); return;
       case 7: {  // ReparentWindow
         Window* parent = find(r.u32());
+        for (Window* p = parent; p; p = p->parent) if (p == w) parent = nullptr;
         if (!parent || w == root) return error(c, BadMatch, w->id, opcode);
         bool mapped = w->mapped;
         unmap(*w);
@@ -837,6 +839,7 @@ class Server {
         uint32_t property = r.u32(), type = r.u32();
         uint8_t format = r.u8();
         r.skip(3);
+        if (format != 8 && format != 16 && format != 32) return error(c, BadValue, format, opcode);
         size_t bytes = std::min(size_t(r.u32()) * (format / 8), r.left());
         Property& p = w->properties[property];
         if (data == 0 || p.data.empty()) p = {type, format, {r.at, r.at + bytes}};
@@ -937,8 +940,8 @@ class Server {
       case 53: {  // CreatePixmap
         uint32_t id = r.u32();
         r.skip(4);
-        Picture& p = pixmaps[id];
-        p.width = r.u16(); p.height = r.u16(); p.depth = data;
+        const int width = r.u16(), height = r.u16();
+        pixmaps[id] = {width, height, data, {}};
         return;
       }
       case 54: pixmaps.erase(r.u32()); return;
@@ -1059,7 +1062,7 @@ class Server {
       case kGl: return openGl(c, data, r);
       case kDisplays: return displays(c, data);
       case kSharedMemory: return shareMemory(c, data, r);
-      case kBigRequests: c.bigRequests = true; return reply(c, 0, Message().u32(64 << 20 >> 2));
+      case kBigRequests: c.bigRequests = true; return reply(c, 0, Message().u32(kBiggest >> 2));
       // Without effect here: access control, colour maps, cursors, clipping, drawing lines and text, the bell.
       case 6: case 13: case 28: case 29: case 30: case 32: case 33: case 34: case 35: case 36: case 37: case 46: case 51: case 57: case 58: case 59: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 71:
       case 74: case 75: case 76: case 77: case 78: case 79: case 80: case 81: case 82: case 88: case 89: case 90: case 93: case 94: case 95: case 96: case 100: case 102: case 104: case 105: case 107: case 109: case 111:
@@ -1073,7 +1076,7 @@ class Server {
   // Lines of `from`, `stride` bytes apart, become the part `to` of the picture.
   static void put(Picture& p, const uint8_t* from, size_t stride, Rect to) {
     const Rect inside = clip(to, p.width, p.height);
-    for (int y = inside.y; y < inside.y + inside.height; y++)
+    if (inside.width) for (int y = inside.y; y < inside.y + inside.height; y++)
       memcpy(&p.pixels[size_t(y) * size_t(p.width) + size_t(inside.x)], from + size_t(y - to.y) * stride + size_t(inside.x - to.x) * 4, size_t(inside.width) * 4);
   }
 

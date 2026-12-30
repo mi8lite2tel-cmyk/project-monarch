@@ -222,6 +222,10 @@ static void programs(const char* self) {
   CHECK(put("/tmp/a/shell", "#!/bin/sh\necho \"$0 $1\" > /tmp/a/said\nexit 7\n", 0755));
   child[0] = (char*)"/tmp/a/shell";
   CHECK(run(child, environ) == 7 && has("/tmp/a/said", "/tmp/a/shell child\n"));
+  // The wrapper that Steam puts before a game is not needed, only what comes behind it.
+  char* wrapped[] = {(char*)"/tmp/a/steam-launch-wrapper", (char*)"--no-scope", (char*)"--", (char*)"/usr/bin/test", (char*)"child", (char*)"two words", 0};
+  CHECK(put(wrapped[0], "not a program", 0755));
+  CHECK(run(wrapped, environment) == 42);
   CHECK(!chdir("/tmp/a"));
   child[0] = (char*)"./shell";
   CHECK(run(child, environ) == 7 && has("/tmp/a/said", "./shell child\n"));

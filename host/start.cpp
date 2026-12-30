@@ -200,10 +200,25 @@ void tellAboutGames(const char* program, char* const* arguments) {
   call(__NR_write, 2, text.data, text.size);
 }
 
+// The client starts every game with its steam-launch-wrapper. That only sets up what SteamOS has
+// (systemd, its journal), and needs a newer C library than the one that Valve gives the client.
+// So the command behind it runs at once.
+void skipWrapper(const char*& path, char* const*& arguments) {
+  const char* name = path;
+  for (const char* p = path; *p; ++p) if (*p == '/') name = p + 1;
+  if (!same(name, "steam-launch-wrapper") || !arguments || !arguments[0]) return;
+  size_t i = 1;
+  while (arguments[i] && !same(arguments[i], "--")) ++i;
+  if (!arguments[i] || !arguments[i + 1] || arguments[i + 1][0] != '/') return;
+  arguments += i + 1;
+  path = arguments[0];
+}
+
 }  // namespace
 
 long execute(const char* path, char* const* arguments, char* const* environment) {
   if (!path) return -EFAULT;
+  skipWrapper(path, arguments);
   Text<kPath> settings;
   char buffer[256];
   char* extra[8];  // the interpreters of scripts and their options, last one first
