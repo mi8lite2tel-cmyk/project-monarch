@@ -37,3 +37,5 @@ check() {
 check tso cases.so offsets.txt --memory=tso
 check relaxed cases.so offsets.txt --memory=relaxed
 check fixed cases-fixed offsets-fixed.txt --memory=relaxed
+# Once more with the quick code of a draft, if monarchc was built for that.
+[ -z "${MONARCH_DRAFT:-}" ] || check draft cases.so offsets.txt --memory=tso --draft

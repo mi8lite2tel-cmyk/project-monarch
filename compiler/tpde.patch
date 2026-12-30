@@ -1,0 +1,388 @@
+Changes to TPDE (https://github.com/tpde2/tpde, commit 0f48fc63dad71364ad91c10c6de69cd56e7fc6da),
+which tools/tpde.sh applies. TPDE and these changes: Apache License 2.0 with LLVM Exceptions.
+
+- LLVM 20: the triple of a module is a string, two later additions are not there.
+- The `swiftself` argument, which holds the state of the x86 thread, stays in x20 for the
+  whole function. Nothing else uses x20, or x18, which belongs to Android.
+- Intrinsics for CRC-32 and memory barriers.
+- Loops with several entries: their blocks stay in reverse post-order. The order chosen
+  before could place a block in front of one that defines its values.
+- Undefined values are not copied into phi nodes.
+
+diff --git a/tpde-encodegen/src/main.cpp b/tpde-encodegen/src/main.cpp
+index a61d26b..1ac4fdc 100644
+--- a/tpde-encodegen/src/main.cpp
++++ b/tpde-encodegen/src/main.cpp
+@@ -105,8 +105,8 @@ int main(const int argc, char *argv[]) {
+   const int opt_level{3};
+ 
+   assert(!modules.empty());
+-  const llvm::Triple &triple = modules[0]->getTargetTriple();
+-  const llvm::Triple &the_triple = triple;
++  const std::string triple = modules[0]->getTargetTriple();
++  const llvm::Triple the_triple(triple);
+ 
+   // Required so that our target triple is actually found
+ #ifdef TPDE_ARCH_X86_64
+diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
+index 3ab7728..5235b8e 100644
+--- a/tpde-llvm/src/LLVMAdaptor.hpp
++++ b/tpde-llvm/src/LLVMAdaptor.hpp
+@@ -475,7 +475,7 @@ public:
+ 
+   bool cur_arg_is_sret(const u32 idx) const {
+     return cur_func->hasParamAttribute(idx,
+-                                       llvm::Attribute::AttrKind::StructRet);
++                                       llvm::Attribute::AttrKind::SwiftSelf);
+   }
+ 
+   static void start_compile() {}
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 88b40a0..25f5152 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -291,7 +291,12 @@ struct LLVMCompilerBase : public LLVMCompiler,
+ 
+   SymRef cur_personality_func() const;
+ 
+-  static bool try_force_fixed_assignment(IRValueRef) { return false; }
++  static bool is_self(IRValueRef v) {
++    auto *arg = llvm::dyn_cast<llvm::Argument>(v);
++    return arg && arg->hasAttribute(llvm::Attribute::SwiftSelf);
++  }
++  static bool try_force_fixed_assignment(IRValueRef v) { return is_self(v); }
++  static bool is_undefined(IRValueRef v) { return llvm::isa<llvm::UndefValue>(v); }
+ 
+   void analysis_start();
+   void analysis_end();
+@@ -1494,7 +1499,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_inst(
+     res[llvm::Instruction::FPTrunc] = {&Derived::compile_float_ext_trunc, 0};
+     res[llvm::Instruction::FPExt] = {&Derived::compile_float_ext_trunc, 0};
+     res[llvm::Instruction::PtrToInt] = {&Derived::compile_ptr_to_int, 0};
+-    res[llvm::Instruction::PtrToAddr] = {&Derived::compile_ptr_to_int, 0};
+     res[llvm::Instruction::IntToPtr] = {&Derived::compile_int_to_ptr, 0};
+     res[llvm::Instruction::BitCast] = {&Derived::compile_bitcast, 0};
+     // TODO: AddrSpaceCast
+@@ -4042,7 +4046,7 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::handle_call(
+         } else {
+           arg.byval_align = data_layout.getABITypeAlign(byval_ty).value();
+         }
+-      } else if (call->paramHasAttr(i, llvm::Attribute::AttrKind::StructRet)) {
++      } else if (call->paramHasAttr(i, llvm::Attribute::AttrKind::SwiftSelf)) {
+         arg.flag = CallArg::Flag::sret;
+       }
+       break;
+@@ -5028,7 +5032,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+     LibFunc func = is_double ? LibFunc::lround : LibFunc::lroundf;
+     return derived()->handle_call(inst, info, get_libfunc_sym(func));
+   }
+-  case llvm::Intrinsic::modf:
+   case llvm::Intrinsic::frexp: {
+     llvm::Value *arg = inst->getArgOperand(0);
+     const auto is_double = arg->getType()->isDoubleTy();
+@@ -5039,7 +5042,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+     LibFunc func;
+     switch (intrin_id) {
+       using enum llvm::Intrinsic::IndependentIntrinsics;
+-    case modf: func = is_double ? LibFunc::modf : LibFunc::modff; break;
+     case frexp: func = is_double ? LibFunc::frexp : LibFunc::frexpf; break;
+     default: TPDE_UNREACHABLE("invalid library fp intrinsic");
+     }
+diff --git a/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp b/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp
+index 20e0cc2..3cbe354 100644
+--- a/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp
++++ b/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp
+@@ -594,6 +594,27 @@ bool LLVMCompilerArm64::handle_intrin(const llvm::IntrinsicInst *inst) {
+     res_ref.set_modified();
+     return true;
+   }
++  case llvm::Intrinsic::aarch64_crc32cb:
++  case llvm::Intrinsic::aarch64_crc32ch:
++  case llvm::Intrinsic::aarch64_crc32cw: {
++    auto [lhs_vr, lhs_ref] = this->val_ref_single(inst->getOperand(0));
++    auto [rhs_vr, rhs_ref] = this->val_ref_single(inst->getOperand(1));
++    auto [res_vr, res_ref] = this->result_ref_single(inst);
++    auto lhs_reg = lhs_ref.load_to_reg();
++    auto rhs_reg = rhs_ref.load_to_reg();
++    auto res_reg = res_ref.alloc_try_reuse(lhs_ref);
++    switch (inst->getIntrinsicID()) {
++    case llvm::Intrinsic::aarch64_crc32cb: ASM(CRC32CB, res_reg, lhs_reg, rhs_reg); break;
++    case llvm::Intrinsic::aarch64_crc32ch: ASM(CRC32CH, res_reg, lhs_reg, rhs_reg); break;
++    default: ASM(CRC32CW, res_reg, lhs_reg, rhs_reg); break;
++    }
++    res_ref.set_modified();
++    return true;
++  }
++  case llvm::Intrinsic::aarch64_dmb: {
++    ASM(DMB, llvm::cast<llvm::ConstantInt>(inst->getOperand(0))->getZExtValue());
++    return true;
++  }
+   case llvm::Intrinsic::aarch64_neon_umull: {
+     auto *vec_ty = llvm::cast<llvm::FixedVectorType>(inst->getType());
+     unsigned nelem = vec_ty->getNumElements();
+diff --git a/tpde-llvm/tools/tpde-llc.cpp b/tpde-llvm/tools/tpde-llc.cpp
+index ad82df9..2d96a1a 100644
+--- a/tpde-llvm/tools/tpde-llc.cpp
++++ b/tpde-llvm/tools/tpde-llc.cpp
+@@ -163,7 +163,7 @@ int main(int argc, char *argv[]) {
+     res = read(perf_control_ack_fd, buf, 5);
+   }
+ 
+-  std::string triple_str = mod->getTargetTriple().str();
++  std::string triple_str = mod->getTargetTriple();
+   if (target) {
+     triple_str = target.Get();
+   } else if (triple_str.empty()) {
+diff --git a/tpde/include/tpde/Analyzer.hpp b/tpde/include/tpde/Analyzer.hpp
+index 9297500..89ba17a 100644
+--- a/tpde/include/tpde/Analyzer.hpp
++++ b/tpde/include/tpde/Analyzer.hpp
+@@ -146,6 +146,11 @@ protected:
+ 
+   void build_block_layout();
+ 
++  /// Layout for irreducible control-flow, see the definition.
++  void build_flat_layout(
++      const util::SmallVector<IRBlockRef, SMALL_BLOCK_NUM> &block_rpo);
++  mutable bool irreducible = false;
++
+   void build_loop_tree_and_block_layout(
+       const util::SmallVector<IRBlockRef, SMALL_BLOCK_NUM> &block_rpo,
+       const util::SmallVector<u32, SMALL_BLOCK_NUM> &loop_parent,
+@@ -260,7 +265,12 @@ void Analyzer<Adaptor>::build_block_layout() {
+   util::SmallBitSet<256> loop_heads{};
+ 
+   // TODO(ts): print out this step?
++  irreducible = false;
+   identify_loops(block_rpo, loop_parent, loop_heads);
++  if (irreducible) {
++    build_flat_layout(block_rpo);
++    return;
++  }
+   assert(loop_parent.size() == block_rpo.size());
+   // the entry block is always the loop head for the root loop
+   loop_heads.mark_set(0);
+@@ -268,6 +278,76 @@ void Analyzer<Adaptor>::build_block_layout() {
+   build_loop_tree_and_block_layout(block_rpo, loop_parent, loop_heads);
+ }
+ 
++/// With irreducible control-flow, placing the blocks of a loop next to each other
++/// can put a block before its dominator. Therefore, keep the reverse post-order.
++/// The loops are the smallest ranges of blocks that are properly nested and
++/// contain both ends of every backward edge. For the liveness analysis this is
++/// all that is needed: a value that is live inside of such a range, but defined
++/// before it, stays alive until its end. A definition inside of the range
++/// dominates the use, so no path leads over the start of the range to the use
++/// without passing the definition again.
++template <IRAdaptor Adaptor>
++void Analyzer<Adaptor>::build_flat_layout(
++    const util::SmallVector<IRBlockRef, SMALL_BLOCK_NUM> &block_rpo) {
++  const u32 count = block_rpo.size();
++  // For every block, the last block that jumps back to it, or 0.
++  util::SmallVector<u32, SMALL_BLOCK_NUM> last;
++  last.resize(count);
++  for (u32 i = 0; i < count; ++i) {
++    for (IRBlockRef succ : adaptor->block_succs(block_rpo[i])) {
++      if (u32 to = adaptor->block_info(succ); to <= i) {
++        last[to] = i + 1;
++      }
++    }
++  }
++  // Ranges that overlap without one containing the other grow to a common end.
++  for (bool changed = true; changed;) {
++    changed = false;
++    util::SmallVector<u32, 16> open;
++    for (u32 i = 0; i < count; ++i) {
++      while (!open.empty() && last[open.back()] <= i) {
++        open.pop_back();
++      }
++      if (!last[i]) {
++        continue;
++      }
++      for (u32 k = 0; k < open.size(); ++k) {
++        if (last[open[k]] < last[i]) {
++          last[open[k]] = last[i];
++          changed = true;
++        }
++      }
++      open.push_back(i);
++    }
++  }
++
++  loops.clear();
++  loops.push_back(Loop{.level = 0,
++                       .parent = 0,
++                       .begin = static_cast<BlockIndex>(0),
++                       .end = static_cast<BlockIndex>(count),
++                       .num_blocks = count});
++  block_layout.resize_uninitialized(count);
++  block_loop_map.resize_uninitialized(count);
++  u32 loop = 0;
++  for (u32 i = 0; i < count; ++i) {
++    while (static_cast<u32>(loops[loop].end) <= i) {
++      loop = loops[loop].parent;
++    }
++    if (last[i] && i != 0) {
++      loops.push_back(Loop{.level = loops[loop].level + 1,
++                           .parent = loop,
++                           .begin = static_cast<BlockIndex>(i),
++                           .end = static_cast<BlockIndex>(last[i]),
++                           .num_blocks = last[i] - i});
++      loop = loops.size() - 1;
++    }
++    block_layout[i] = block_rpo[i];
++    block_loop_map[i] = loop;
++    adaptor->block_set_info(block_rpo[i], i);
++  }
++}
++
+ template <IRAdaptor Adaptor>
+ void Analyzer<Adaptor>::build_loop_tree_and_block_layout(
+     const util::SmallVector<IRBlockRef, SMALL_BLOCK_NUM> &block_rpo,
+@@ -619,7 +699,7 @@ void Analyzer<Adaptor>::identify_loops(
+ 
+     // we found an irreducible loop
+     if (!KnownIrreducible) {
+-      identify_loops<true>(block_rpo, loop_parent, loop_heads);
++      irreducible = true;
+       return true;
+     }
+ 
+diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
+index cd6429d..a7efd1b 100644
+--- a/tpde/include/tpde/CompilerBase.hpp
++++ b/tpde/include/tpde/CompilerBase.hpp
+@@ -588,6 +588,8 @@ public:
+   BlockIndex next_block() const;
+ 
+   bool try_force_fixed_assignment(IRValueRef) const { return false; }
++  bool is_self(IRValueRef) const { return false; }
++  bool is_undefined(IRValueRef) const { return false; }
+ 
+   bool hook_post_func_sym_init() { return true; }
+ 
+@@ -631,6 +633,19 @@ void CompilerBase<Adaptor, Derived, Config>::CallBuilderBase<
+   }
+ 
+   assigner.assign_arg(cca);
++  if (cca.sret) {
++    if (!vp.is_in_reg(cca.reg)) {
++      assert(!compiler.register_file.is_used(cca.reg));
++      if (vp.can_salvage()) {
++        compiler.mov(cca.reg, vp.salvage(&compiler), 8);
++      } else {
++        vp.reload_into_specific_fixed(&compiler, cca.reg);
++      }
++      compiler.register_file.mark_clobbered(cca.reg);
++    }
++    vp.reset(&compiler);
++    return;
++  }
+   bool needs_ext = cca.int_ext != 0;
+   bool ext_sign = cca.int_ext >> 7;
+   unsigned ext_bits = cca.int_ext & 0x3f;
+@@ -990,14 +1005,17 @@ void CompilerBase<Adaptor, Derived, Config>::init_assignment(
+         ap.set_fixed_assignment(true);
+         register_file.mark_used(reg, local_idx, 0);
+         register_file.inc_lock_count(reg); // fixed assignments always locked
+-        register_file.mark_clobbered(reg);
++        if (!derived()->is_self(value)) {
++          register_file.mark_clobbered(reg);
++        }
+         ++assignments.cur_fixed_assignment_count[ap.bank().id()];
+       }
+     }
+   }
+ 
+   const auto last_full = liveness.last_full;
+-  const auto ref_count = liveness.ref_count;
++  // The register of the self argument never becomes free.
++  const auto ref_count = liveness.ref_count + derived()->is_self(value);
+ 
+   assert(max_part_size <= 256);
+   assignment->max_part_size = max_part_size;
+@@ -1210,7 +1228,7 @@ void CompilerBase<Adaptor, Derived, Config>::prologue_assign_arg(
+     CCAssignment cca{
+         .sret = true, .bank = vp.bank(), .size = Config::PLATFORM_POINTER_SIZE};
+     cc_assigner->assign_arg(cca);
+-    derived()->prologue_assign_arg_part(std::move(vp), cca);
++    // The value stays in its register for the whole function.
+     return;
+   }
+ 
+@@ -2060,6 +2078,17 @@ void CompilerBase<Adaptor, Derived, Config>::move_to_phi_nodes_impl(
+     if (phi == incoming_val) {
+       return;
+     }
++    if (derived()->is_undefined(incoming_val)) {
++      // Whatever is there will do, but there has to be a place.
++      for (u32 i = 0; i < phi_vr.assignment()->part_count; ++i) {
++        AssignmentPartRef phi_ap{phi_vr.assignment(), i};
++        if (!phi_ap.fixed_assignment()) {
++          allocate_spill_slot(phi_ap);
++          phi_ap.set_stack_valid();
++        }
++      }
++      return;
++    }
+ 
+     u32 part_count = phi_vr.assignment()->part_count;
+     for (u32 i = 0; i < part_count; ++i) {
+@@ -2447,6 +2476,14 @@ bool CompilerBase<Adaptor, Derived, Config>::compile_func(const IRFuncRef func,
+     }
+   }
+ 
++  for (const IRValueRef arg : this->adaptor->cur_args()) {
++    if (derived()->is_self(arg)) {
++      auto &ptr = assignments.value_ptrs[u32(adaptor->val_local_idx(arg))];
++      assert(ptr && ptr->references_left == 1);
++      ptr = nullptr;
++    }
++  }
++
+   // Reset all variable-ref assignment pointers to nullptr.
+   ValLocalIdx variable_ref_list = assignments.variable_ref_list;
+   while (variable_ref_list != INVALID_VAL_LOCAL_IDX) {
+diff --git a/tpde/include/tpde/arm64/CompilerA64.hpp b/tpde/include/tpde/arm64/CompilerA64.hpp
+index 0be7af6..8611d81 100644
+--- a/tpde/include/tpde/arm64/CompilerA64.hpp
++++ b/tpde/include/tpde/arm64/CompilerA64.hpp
+@@ -164,7 +164,7 @@ class CCAssignerAAPCS : public CCAssigner {
+       // we reserve SP,FP,R16 and R17 for our special use cases
+       .allocatable_regs =
+           0xFFFF'FFFF'FFFF'FFFF &
+-          ~create_bitmask({AsmReg::SP, AsmReg::FP, AsmReg::R16, AsmReg::R17}),
++          ~create_bitmask({AsmReg::SP, AsmReg::FP, AsmReg::R16, AsmReg::R17, AsmReg::R18, AsmReg::R20}),
+       // callee-saved registers
+       .callee_saved_regs = create_bitmask({
+           AsmReg::R19,
+@@ -195,7 +195,6 @@ class CCAssignerAAPCS : public CCAssigner {
+           AsmReg::R5,
+           AsmReg::R6,
+           AsmReg::R7,
+-          AsmReg::R8, // sret register
+           AsmReg::V0,
+           AsmReg::V1,
+           AsmReg::V2,
+@@ -230,7 +229,7 @@ public:
+     }
+ 
+     if (arg.sret) [[unlikely]] {
+-      arg.reg = AsmReg{AsmReg::R8};
++      arg.reg = AsmReg{AsmReg::R20};
+       return;
+     }
+ 
+@@ -1507,8 +1506,11 @@ template <IRAdaptor Adaptor,
+           typename Config>
+ AsmReg
+     CompilerA64<Adaptor, Derived, BaseTy, Config>::select_fixed_assignment_reg(
+-        AssignmentPartRef ap, IRValueRef) {
++        AssignmentPartRef ap, IRValueRef value) {
+   RegBank bank = ap.bank();
++  if (this->derived()->is_self(value)) {
++    return AsmReg{AsmReg::R20};
++  }
+   if (bank == Config::FP_BANK && ap.part_size() > 8) {
+     // FP registers can not in general be fixed registers, as only the lowest 8
+     // bytes are callee-saved.

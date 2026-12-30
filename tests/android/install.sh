@@ -9,8 +9,8 @@ ndk=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*); builtins=$(echo "$ndk
 "$ndk/bin/aarch64-linux-android30-clang++" -static "$built/main.o" $(ls "$built"/objects/*.o | grep -v /shared.o) \
   -Wl,--start-group "$built"/llvm/lib/*.a -Wl,--end-group -Wl,--gc-sections -Wl,-s -ldl -o "$work/monarchc-android"
 rm -rf "$work/here" "$work/android"
-"$monarchc" --install "$work/here" --builtins "$builtins" "$@" | tail -1
-"${QEMU:-qemu-aarch64-static}" "$work/monarchc-android" --install "$work/android" --builtins "$builtins" "$@" | tail -1
+"$monarchc" --install "$work/here" --builtins "$builtins" ${MONARCH_OPTIONS:-} "$@" | tail -1
+"${QEMU:-qemu-aarch64-static}" "$work/monarchc-android" --install "$work/android" --builtins "$builtins" ${MONARCH_OPTIONS:-} "$@" | tail -1
 rm "$work/here/compiler" "$work/android/compiler"
 # Only the linkers sign with different names.
 for f in "$work"/here/*.so "$work"/android/*.so; do aarch64-linux-gnu-objcopy --remove-section .comment "$f"; done

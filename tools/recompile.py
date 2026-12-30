@@ -15,6 +15,8 @@ MONARCH_PROFILE=<profile>, learn, then build again. What was learned stays in
 
 With MONARCH_CACHE=<dir> finished libraries are also kept there and shared between
 output directories. Two builds that need the same library at once build it once.
+
+MONARCH_OPTIONS holds more options for monarchc, for example --draft.
 """
 import fcntl
 import functools
@@ -120,6 +122,7 @@ def main():
     if "--" in args:
         i = args.index("--")
         args, options = args[:i], options + args[i + 1 :]
+    options += os.environ.get("MONARCH_OPTIONS", "").split()
     if len(args) < 3:
         sys.exit(__doc__)
     monarchc, out, roots = os.path.abspath(args[0]), os.path.abspath(args[1]), [os.path.realpath(p) for p in args[2:]]

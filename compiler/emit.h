@@ -1,5 +1,6 @@
 #pragma once
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,9 @@ struct BuildOptions {
   std::string triple = "aarch64-linux-android30";
   std::string cpu = "cortex-x1";
   unsigned jobs = 0;
+  // Quick code instead of good code, except for the functions at these addresses.
+  bool draft = false;
+  std::set<uint64_t> hot;
   bool dumpIr = false;
   bool check = true;  // let LLVM verify what the lifter made
   // Objects that an earlier run with the same input left in outputDir are kept.
@@ -29,6 +33,7 @@ struct BuildOptions {
 
 struct BuildReport {
   size_t functions = 0, lifted = 0, objects = 0;
+  size_t drafts = 0;                            // functions with quick code
   size_t proven = 0, dropped = 0, entries = 0;  // see contracts.h
   size_t imports = 0, expected = 0;             // imported functions, and those whose contract is known
   double averageIn = 0, averageOut = 0;
@@ -43,5 +48,8 @@ BuildReport build(const ElfImage&, const BuildOptions&);
 // Adds a profile of misaligned accesses, see docs/architecture.md 6.4. Each line
 // holds the image offset of an instruction, or an address and a kind of access: "1234 l4".
 void readMisaligned(const std::string& path, LiftOptions&);
+
+// Each line starts with the address of a function, in hexadecimal digits.
+void readHot(const std::string& path, std::set<uint64_t>&);
 
 }  // namespace monarch

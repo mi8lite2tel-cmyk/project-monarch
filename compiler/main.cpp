@@ -15,10 +15,12 @@ using namespace monarch;
 
 static int usage() {
   fputs("usage: monarchc <x86-64 ELF> [-o DIR] [--target TRIPLE] [--cpu CPU] [--jobs N]\n"
-        "                [--memory=tso|relaxed] [--misaligned FILE] [--needs CONTRACTS]... [--program] [--keep-flags] [--junk] [--dump-ir] [--print-hash]\n"
+        "                [--memory=tso|relaxed] [--misaligned FILE] [--needs CONTRACTS]... [--program]\n"
+        "                [--draft] [--hot FILE] [--keep-flags] [--junk] [--dump-ir] [--print-hash]\n"
         "Without -o the file is only analysed and a coverage report is printed.\n"
+        "--draft translates several times as fast, but the program runs slower; --hot lists the functions that are worth more.\n"
 #ifdef MONARCH_INSTALL
-        "       monarchc --install MODULES --builtins LIBRARY [--root DIR] [--target TRIPLE] [--jobs N] <program>...\n"
+        "       monarchc --install MODULES --builtins LIBRARY [--root DIR] [--target TRIPLE] [--jobs N] [--draft] <program>...\n"
         "Translates programs with all their libraries, as the phone does.\n"
 #endif
         , stderr);
@@ -49,6 +51,8 @@ int main(int argc, char** argv) try {
     else if (a == "--keep-flags") o.lift.keepFlags = true;
     else if (a == "--junk") o.lift.junk = true;
     else if (a == "--dump-ir") o.dumpIr = true;
+    else if (a == "--draft") o.draft = true;
+    else if (a == "--hot") readHot(value(), o.hot);
 #ifdef MONARCH_INSTALL
     else if (a == "--install") install.modules = value();
     else if (a == "--root") install.root = value();
@@ -85,6 +89,7 @@ int main(int argc, char** argv) try {
   printf("x86 code    %llu instructions\n", (unsigned long long)r.stats.instructions);
   size_t mem = r.stats.heap + r.stats.stack + r.stats.constant;
   printf("memory      %zu operands: %.1f%% ordered, %.1f%% private stack, %.1f%% constant\n", mem, pct(r.stats.heap, mem), pct(r.stats.stack, mem), pct(r.stats.constant, mem));
+  if (o.draft) printf("draft       %zu functions have quick code\n", r.drafts);
   if (r.stats.misaligned) printf("profile     %llu operands built for misaligned addresses\n", (unsigned long long)r.stats.misaligned);
   printf("jump tables %llu of %llu indirect jumps resolved, %llu import stubs\n", (unsigned long long)r.stats.resolvedJumps, (unsigned long long)r.stats.indirectJumps, (unsigned long long)r.stats.importStubs);
   if (img.skippedRelocations && !o.program) printf("warning     %zu thread-local, ifunc or copy relocations are not applied\n", img.skippedRelocations);

@@ -1,6 +1,9 @@
 #include "emit.h"
 
 #include "../runtime/guest_state.h"
+#ifdef MONARCH_DRAFT
+#include "draft.h"
+#endif
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/IRBuilder.h>
@@ -60,30 +63,76 @@ FunctionPassManager passes() {
   return pm;
 }
 
+// Little is worth its time in a draft. InstCombinePass would save another seventh of the
+// instructions that a program executes, but take as long as TPDE itself.
+[[maybe_unused]] FunctionPassManager draftPasses() {
+  FunctionPassManager pm;
+  pm.addPass(EarlyCSEPass(true));
+  pm.addPass(SimplifyCFGPass());
+  pm.addPass(ADCEPass());
+  return pm;
+}
+
+void optimise(Module& m, TargetMachine& tm, FunctionPassManager pm) {
+  LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
+  PassBuilder pb(&tm);
+  pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam); pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cam, mam);
+  createModuleToFunctionPassAdaptor(std::move(pm)).run(m, mam);
+}
+
+void dump(const Module& m, const std::string& path) {
+  std::error_code ec;
+  raw_fd_ostream ir(path + ".ll", ec);
+  m.print(ir, nullptr);
+}
+
+// Under its real name only when it is complete: a phone may stop the app at any moment.
+void writeObject(const std::string& path, function_ref<void(raw_pwrite_stream&)> content) {
+  std::error_code ec;
+  raw_fd_ostream out(path + ".new", ec, sys::fs::OF_None);
+  if (ec) throw std::runtime_error("cannot write " + path);
+  content(out);
+  out.close();
+  if (out.has_error() || sys::fs::rename(path + ".new", path)) throw std::runtime_error("cannot write " + path);
+}
+
 void compile(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o) {
+  optimise(m, tm, passes());
+  if (o.dumpIr) dump(m, path);
+  writeObject(path, [&](raw_pwrite_stream& out) {
+    legacy::PassManager pm;
+    if (tm.addPassesToEmitFile(pm, out, nullptr, CodeGenFileType::ObjectFile, !o.check)) throw std::runtime_error("target cannot emit objects");
+    pm.run(m);
+  });
+}
+
+size_t countFunctions(const Module& m) { return size_t(count_if(m, [](auto& f) { return !f.isDeclaration(); })); }
+
+// The functions of one part, in one or two objects.
+void compilePart(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o, bool drafted, std::atomic<size_t>& drafts) {
   m.setTargetTriple(tm.getTargetTriple().str());
   m.setDataLayout(tm.createDataLayout());
   if (std::string why; o.check) {
     raw_string_ostream os(why);
     if (verifyModule(m, &os)) throw std::runtime_error("internal error, invalid IR: " + why);
   }
-
-  LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
-  PassBuilder pb(&tm);
-  pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam); pb.registerLoopAnalyses(lam);
-  pb.crossRegisterProxies(lam, fam, cam, mam);
-  createModuleToFunctionPassAdaptor(passes()).run(m, mam);
-
-  std::error_code ec;
-  if (o.dumpIr) { raw_fd_ostream ir(path + ".ll", ec); m.print(ir, nullptr); }
-  // Under its real name only when it is complete: a phone may stop the app at any moment.
-  raw_fd_ostream out(path + ".new", ec, sys::fs::OF_None);
-  if (ec) throw std::runtime_error("cannot write " + path);
-  legacy::PassManager pm;
-  if (tm.addPassesToEmitFile(pm, out, nullptr, CodeGenFileType::ObjectFile, !o.check)) throw std::runtime_error("target cannot emit objects");
-  pm.run(m);
-  out.close();
-  if (out.has_error() || sys::fs::rename(path + ".new", path)) throw std::runtime_error("cannot write " + path);
+#ifdef MONARCH_DRAFT
+  if (drafted) {
+    if (auto rest = takeForLlvm(m, o.hot)) compile(*rest, tm, path.substr(0, path.size() - 2) + ".full.o", o);
+    optimise(m, tm, draftPasses());
+    if (o.dumpIr) dump(m, path);
+    std::string object;
+    if (draft(m, object)) {
+      drafts += countFunctions(m);
+      return writeObject(path, [&](raw_pwrite_stream& out) { out << object; });
+    }
+    if (o.check) throw std::runtime_error("internal error, TPDE has no code for something in " + path);
+  }
+#else
+  (void)drafted, (void)drafts;
+#endif
+  compile(m, tm, path, o);
 }
 
 llvm::Function* newEntry(Module& m, uint64_t addr) {
@@ -241,8 +290,18 @@ void readMisaligned(const std::string& path, LiftOptions& o) {
   }
 }
 
+void readHot(const std::string& path, std::set<uint64_t>& hot) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot open " + path);
+  for (uint64_t a; in >> std::hex >> a; in.ignore(1000, '\n')) hot.insert(a);
+  if (!in.eof()) throw std::runtime_error(path + " is not a list of functions");
+}
+
 BuildReport build(const ElfImage& img, const BuildOptions& o) {
   auto t0 = std::chrono::steady_clock::now();
+#ifndef MONARCH_DRAFT
+  if (o.draft) throw std::runtime_error("this monarchc was built without TPDE and makes no drafts");
+#endif
   InitializeAllTargetInfos(); InitializeAllTargets(); InitializeAllTargetMCs(); InitializeAllAsmPrinters();
   if (!o.outputDir.empty()) if (auto ec = sys::fs::create_directories(o.outputDir)) throw std::runtime_error(ec.message());
 
@@ -372,6 +431,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
 
   // Pass 3: generate code.
   size_t chunks = (emitted.size() + kChunk - 1) / kChunk, finished = 0;
+  std::atomic<size_t> drafts{0};
   constexpr double kAnalysis = 0.1;  // of the time
   parallel(chunks + 1, [&](size_t n) {
     const std::string object = o.outputDir + "/part" + std::to_string(n) + ".o";
@@ -420,11 +480,12 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
         fn.eraseFromParent();
       }
     }
-    if (!o.outputDir.empty()) compile(m, *tm, object, o);
+    if (!o.outputDir.empty()) compilePart(m, *tm, object, o, o.draft && n != chunks, drafts);
     count();
     std::lock_guard g(mu);
     rep.stats += st;
   });
+  rep.drafts = drafts;
   rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return rep;
 }

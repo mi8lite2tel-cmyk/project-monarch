@@ -80,6 +80,14 @@ With the package `liblld-20-dev`, `monarchc` can also do all of this itself: it 
 build/monarchc --install modules --builtins "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)" --target aarch64-linux-gnu /usr/games/openttd
 ```
 
+Most functions of a game hardly ever run. With [TPDE](https://github.com/tpde2/tpde), a very fast code generator, `monarchc --draft` translates four to six times as fast; `--hot` names the functions that still get the good code of LLVM (needs CMake 3.25):
+
+```sh
+tools/tpde.sh tpde
+cmake -S . -B build -G Ninja -DTPDE="$PWD/tpde" && ninja -C build
+MONARCH_OPTIONS=--draft tools/recompile.py build/monarchc modules /usr/games/openttd
+```
+
 Without an X server, `MONARCH_SCREEN=1280x720:<folder>` makes `monarch-run` one: the picture is the file `screen` in that folder, and `tests/common/screen.py` saves it, clicks and types.
 
 With `MONARCH_CACHE=<folder>`, `recompile.py` keeps finished libraries there and reuses them for other programs. The tests share `build/cache` this way. The folder grows with every change of the compiler and can be deleted at any time.
@@ -107,10 +115,10 @@ ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/openttd.sh build/monarc
 ANDROID_NDK=/path/to/ndk tests/app/run.sh openttd.apk app-test   # tries it on Linux
 ```
 
-The phone can also translate the game itself. For that `monarchc` is built as a library for Android, together with LLVM, which takes about an hour once. The app then contains only x86-64 files and translates them when it starts for the first time:
+The phone can also translate the game itself. For that `monarchc` is built as a library for Android, together with LLVM, which takes about an hour once, and TPDE (see above). The app then contains only x86-64 files and translates them when it starts for the first time:
 
 ```sh
-android/translator.sh /path/to/llvm-20.1.2 /path/to/zydis-4.0.0 translator libmonarchc.so   # needs ANDROID_NDK
+android/translator.sh /path/to/llvm-20.1.2 /path/to/zydis-4.0.0 tpde translator libmonarchc.so   # needs ANDROID_NDK
 tests/android/install.sh build/monarchc translator check /usr/bin/true   # makes the same files as the PC
 android/openttd.sh libmonarchc.so app openttd.apk
 ```
@@ -121,13 +129,13 @@ What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.
 
 | Path | Contents |
 |---|---|
-| `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end |
+| `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end, drafts with TPDE |
 | `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
 | `runner/` | `monarch-run`, which starts a recompiled program |
 | `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |
 | `android/` | The app: files, screen, fingers, APK |
 | `tests/` | Comparison with a real x86-64 processor |
-| `tools/` | `recompile.py` for a program with all its libraries, `count` to count executed ARM64 instructions |
+| `tools/` | `recompile.py` for a program with all its libraries, `tpde.sh` to get TPDE, `count` to count executed ARM64 instructions |
 | `upscaler/` | Temporal upscaler for Vulkan with latency correction, tested on Adreno 660 but not in a game ([design and measurements, Russian](docs/upscaler.md)) |
 | `docs/architecture.md` | The design, its measurements and known weak spots |
 | `experiments/` | Small programs behind the first measurements |

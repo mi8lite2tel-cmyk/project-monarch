@@ -45,6 +45,7 @@ struct State {
 // end to the start.
 struct Flow {
   static constexpr uint32_t kNone = ~0u;
+  static constexpr uint32_t kOpaque = kNone - 1;  // a function of this file without a contract
   enum class Kind : uint8_t {
     Plain,    // registers used, perhaps used, and written by instructions in a row
     Save,     // the same for one instruction that saves register `reg` in the frame
@@ -78,6 +79,7 @@ struct Unit {
   RegSet preserved = kCalleeSaved;         // see run()
   RegSet inStrong = 0, inWeak = 0;         // grow until stable
   RegSet demand = 0;                       // registers callers look at after the call
+  RegSet junk = 0;                         // registers that hold anything after the call, see findJunk()
   std::set<uint64_t> callers;
   std::map<uint64_t, int> saves, restores; // instruction -> register
   RegSet saved = 0, slotRead = 0;          // registers saved; registers whose saved copy is also read as data
@@ -113,6 +115,7 @@ class Analysis {
   bool step(Unit& u, State& s, const Insn& i, bool record);
   void leave(Unit& u, const State& s, std::optional<uint64_t> tailTarget, RegSet& preserved, bool& ok);
   void summarise(Unit& u);
+  void findJunk();
   void liveness(Unit& u, std::set<uint64_t>& changedCallees, bool& selfChanged);
 
   const ElfImage& img;
@@ -446,7 +449,7 @@ void Analysis::summarise(Unit& u) {
   const Function& f = code(u);
   Flow& flow = u.flow;
   using Kind = Flow::Kind;
-  auto unitAt = [&](const Unit* g) { return g ? g->index : Flow::kNone; };
+  auto unitAt = [&](const Unit* g, std::optional<uint64_t> target) { return g ? g->index : target && units.count(*target) ? Flow::kOpaque : Flow::kNone; };
 
   if (auto first = f.insns.begin(); first != f.insns.end()) {
     if (first->second.d.mnemonic == M(ENDBR64) && f.insns.size() == 2) ++first;
@@ -487,7 +490,7 @@ void Analysis::summarise(Unit& u) {
     size_t n = body.size() - 1;
     if (cat == ZYDIS_CATEGORY_RET) add(Kind::Return);
     else if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR) {
-      auto to = [&](uint64_t t) { if (f.insns.count(t)) next(t); else add(Kind::Leave).unit = unitAt(known(t)); };
+      auto to = [&](uint64_t t) { if (f.insns.count(t)) next(t); else add(Kind::Leave).unit = unitAt(known(t), t); };
       if (auto t = last.target()) to(*t);
       else {
         if (auto sw = f.switches.find(last.addr); sw != f.switches.end()) for (uint64_t t : sw->second) to(t);
@@ -507,7 +510,7 @@ void Analysis::summarise(Unit& u) {
         auto pad = f.pads.find(i.addr);
         auto& s = add(Kind::Call);
         s.used = e.strong | gprBit(RSP);
-        s.unit = unitAt(callee(i));
+        s.unit = unitAt(callee(i), i.target());
         s.block = pad != f.pads.end() && pad->second ? block(pad->second) : Flow::kNone;
         joined = false;
         continue;
@@ -535,17 +538,66 @@ void Analysis::summarise(Unit& u) {
   flow.steps.shrink_to_fit();
 }
 
+// Functions written in assembly return values in any register, compilers do that only in
+// those of the convention. Which kind of function it is shows in what it calls: where a
+// call to unknown code may have been the last to touch a register, its caller cannot
+// make sense of it. Such a register is no result, even if some caller seems to read it.
+// That happens with variables that are set and used only under the same condition.
+void Analysis::findJunk() {
+  if (opt.observeAll) return;
+  constexpr RegSet kConvention = kReturnRegs | kCalleeSaved;
+  std::set<uint32_t> work;
+  for (Unit* u : byIndex) work.insert(u->index);
+  while (!work.empty()) {
+    Unit& u = *byIndex[*work.begin()];
+    work.erase(work.begin());
+    const Flow& flow = u.flow;
+    // Registers that no instruction writes between here and some return.
+    std::vector<RegSet> at(flow.blocks.size());
+    RegSet junk = u.junk;
+    auto call = [&](uint32_t unit, RegSet left) {
+      if (unit == Flow::kOpaque) return left & kCalleeSaved;
+      if (unit == Flow::kNone) { junk |= left & ~kConvention; return left & kCalleeSaved; }
+      junk |= left & byIndex[unit]->junk;
+      return left & byIndex[unit]->preserved;
+    };
+    for (bool again = true; again;) {
+      again = false;
+      const Flow::Step* s = flow.steps.data();
+      for (size_t b = 0; b < flow.blocks.size(); b++) {
+        RegSet left = 0;
+        for (auto* end = flow.steps.data() + flow.blocks[b]; s != end; s++) {
+          switch (s->kind) {
+            case Flow::Kind::Return: left = ~0u; break;
+            case Flow::Kind::Next: left |= at[s->block]; break;
+            case Flow::Kind::Leave: left |= call(s->unit, ~0u); break;
+            case Flow::Kind::Call:
+              left = call(s->unit, left);
+              if (s->block != Flow::kNone) junk |= at[s->block] & ~kConvention;  // the unwinder came by
+              break;
+            default: left &= ~s->def;
+          }
+        }
+        if (left & ~at[b]) { at[b] |= left; again = true; }
+      }
+    }
+    if (junk == u.junk) continue;
+    u.junk = junk;
+    for (uint64_t c : u.callers) work.insert(units.at(c).index);
+  }
+}
+
 void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged) {
   const Flow& flow = u.flow;
   struct Live { RegSet strong = 0, weak = 0; bool operator==(const Live&) const = default; };
-  RegSet out = u.demand & ~u.preserved;
+  RegSet out = u.demand & ~(u.preserved | u.junk);
   RegSet elide = u.c.proven ? u.saved & ~u.slotRead : 0;
   std::vector<Live> at(flow.blocks.size());
 
   auto merge = [](Live& a, const Live& b) { a.strong |= b.strong; a.weak |= b.weak; };
   auto callTo = [&](uint32_t unit, Live after, bool tail) {
-    if (unit == Flow::kNone && opt.observeAll) return Live{~0u, 0};
-    if (unit == Flow::kNone) {
+    if (unit >= Flow::kOpaque && opt.observeAll) return Live{~0u, 0};
+    if (unit >= Flow::kOpaque) {
       after.strong = (after.strong & kCalleeSaved) | gprBit(RSP);
       after.weak = (after.weak & kCalleeSaved) | kArgumentRegs;
       return after;
@@ -553,10 +605,13 @@ void Analysis::liveness(Unit& u, std::set<uint64_t>& changed, bool& selfChanged)
     RegSet want = tail ? out : after.strong | (after.weak & kReturnRegs);
     Unit& to = *byIndex[unit];
     if (want & ~to.demand) { to.demand |= want; changed.insert(to.f->entry); }
+    // Unknown callers leave anything in the registers that are neither arguments nor
+    // saved by callees. A function that also works for them does not need these.
+    RegSet given = to.c.addressTaken && !opt.observeAll ? kArgumentRegs | kCalleeSaved : ~0u;
     // An argument that nobody set is not an argument: variadic functions store
     // all of them. So these uses do not oblige an earlier callee to return them.
-    after.strong = (after.strong & to.preserved) | (to.inStrong & ~kArgumentRegs);
-    after.weak = (after.weak & to.preserved) | to.inWeak | (to.inStrong & kArgumentRegs);
+    after.strong = (after.strong & to.preserved) | (to.inStrong & given & ~kArgumentRegs);
+    after.weak = (after.weak & to.preserved) | (to.inWeak & given) | (to.inStrong & kArgumentRegs);
     return after;
   };
   auto pass = [&](RegSet& spoiled) {
@@ -699,6 +754,8 @@ Contracts Analysis::run() {
   for (auto& [a, u] : units) { u.callers.clear(); u.c.called = false; }
   for (uint64_t a : alive) link(a);
 
+  findJunk();
+
   RegSet outside = opt.observeAll ? ~0u : kReturnRegs | kCalleeSaved;
   for (auto& [a, u] : units) if (taken.count(a)) { u.c.addressTaken = true; u.demand = outside; }
   // A function without a contract still shows what it reads after its calls,
@@ -783,8 +840,9 @@ RegEffect effectOf(const Insn& i) {
     if (o.type != ZYDIS_OPERAND_TYPE_REGISTER) continue;
     RegSet r = bitOf(o.reg.value);
     if (!r) continue;
-    // Compilers also push arbitrary registers just to align the stack.
-    if ((o.actions & ZYDIS_OPERAND_ACTION_MASK_READ) && !constant) (mn == M(PUSH) && k == 0 ? e.weak : e.strong) |= r;
+    // Compilers also push arbitrary registers just to align the stack, and leave
+    // anything in the part of a vector register that they do not write.
+    if ((o.actions & ZYDIS_OPERAND_ACTION_MASK_READ) && !constant) ((mn == M(PUSH) || upper) && k == 0 ? e.weak : e.strong) |= r;
     if (o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
       e.def |= r;
       if (keeps) e.strong |= r;

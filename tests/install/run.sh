@@ -1,6 +1,7 @@
 #!/bin/sh
 # Lets monarchc translate a program with its loader and libraries by itself, as the
 # phone does, stops it in the middle and lets it go on. Usage: run.sh <monarchc> <work dir>
+# MONARCH_OPTIONS holds more options for monarchc.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 monarchc=$(realpath "$1"); work=$2
@@ -14,7 +15,7 @@ ln -s libone.so.1.5 root/game/libs/more/libone.so.1
 gcc -O2 -fPIC -shared -nostdlib -DTWO "$here/program.c" root/game/libs/more/libone.so.1 -Wl,-soname,libtwo.so,--enable-new-dtags,-rpath,'$ORIGIN/more' -o root/game/libs/libtwo.so
 gcc -O2 -fPIE -pie -nostdlib "$here/program.c" root/game/libs/libtwo.so -Wl,--allow-shlib-undefined,--enable-new-dtags,-rpath,'$ORIGIN/libs' -o root/game/program
 "$here/../common/build-runner.sh" monarch-run
-install() { exec "$monarchc" --install "$1" --root "$PWD/root" --builtins "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)" --target aarch64-linux-gnu --jobs "$2" root/game/program; }
+install() { exec "$monarchc" --install "$1" --root "$PWD/root" --builtins "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)" --target aarch64-linux-gnu --jobs "$2" ${MONARCH_OPTIONS:-} root/game/program; }
 
 (install whole 4) > whole.log
 grep -q '^4 files, 4 translated now' whole.log || { echo "not the four files:"; tail -1 whole.log; exit 1; }
