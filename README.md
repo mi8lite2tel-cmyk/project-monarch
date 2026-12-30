@@ -127,6 +127,13 @@ MONARCHC=build/monarchc android/openttd.sh libmonarchc.so app openttd.apk
 
 What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.txt`.
 
+Steam's own client for ARM64 is an ordinary Linux program. `monarch-host` runs such programs inside an app: it loads them itself, moves their file names into the folder of the app and replaces what Android forbids. The test starts a real ARM64 kernel in QEMU with the limits of an Android app. It needs `qemu-system-arm`, `cpio`, a kernel image and a static `busybox` for ARM64, both from Ubuntu's packages:
+
+```sh
+CXX=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++ host/build.sh monarch-host
+TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh host-test
+```
+
 ## What is in here
 
 | Path | Contents |
@@ -134,6 +141,7 @@ What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.
 | `compiler/` | `monarchc`: ELF reader, control flow, register contracts, lifter, LLVM back end, drafts with TPDE, installer |
 | `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
 | `runner/` | `monarch-run`, which starts a recompiled program |
+| `host/` | `monarch-host`: runs ordinary ARM64 programs for Linux inside an Android app without root |
 | `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |
 | `android/` | The app: files, screen, fingers, APK |
 | `tests/` | Comparison with a real x86-64 processor |
