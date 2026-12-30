@@ -14,6 +14,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 #include "../runtime/file_hash.h"
 #include "busy.h"
@@ -180,6 +181,10 @@ void link(const std::string& parts, const std::string& builtins, const std::stri
   std::vector<const char*> args{"ld.lld", "-shared", "-m", "aarch64linux", "--eh-frame-hdr", "-z", "max-page-size=16384", "--strip-debug", "-o", to.c_str()};
   for (auto& n : names) args.push_back(n.c_str());
   if (!builtins.empty()) args.push_back(builtins.c_str());
+  // The linker makes its threads once and gives each a list, but counts the processors anew for every
+  // file. Android takes some away at any time. Then the last threads would write behind the lists.
+  static const std::string threads = "--threads=" + std::to_string(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
+  args.push_back(threads.c_str());
   std::string said;
   llvm::raw_string_ostream out(said);
   if (lld::lldMain(args, out, out, {{lld::Gnu, &lld::elf::link}}).retCode) throw std::runtime_error("cannot link " + to + ": " + said);

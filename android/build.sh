@@ -40,7 +40,7 @@ else
 fi
 (cd "$game" && find . -type f ! -path './modules/*.contracts' ! -name '*.log' ! -path "./$unused" | sed 's|^\./||' | sort) > "$work/names"
 (cd "$game" && xargs -d '\n' cp -L --parents -t "$work/apk/assets/game" < "$work/names")
-(cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names" || true) > "$work/apk/assets/game/files"
+(cd "$game" && { xargs -d '\n' sha256sum < "$work/names"; [ -z "${TRANSLATOR:-}" ] || sha256sum < "$TRANSLATOR"; } | sha256sum | cut -c1-32; grep -vx start "$work/names" || true) > "$work/apk/assets/game/files"
 
 debuggable=false
 if [ -n "${LOW:-}" ]; then
