@@ -594,7 +594,8 @@ void Analysis::summarise(Unit& u) const {
   using Kind = Flow::Kind;
   auto unitAt = [&](const Unit* g, std::optional<uint64_t> target) { return g ? g->index : target && find(*target) ? Flow::kOpaque : Flow::kNone; };
 
-  if (auto first = f.insns.begin(); first != f.insns.end()) {
+  // Not the lowest address: the stub that a function jumps to can lie below it and be part of it.
+  if (auto first = f.insns.find(f.entry); first != f.insns.end()) {
     if (first->second.d.mnemonic == M(ENDBR64) && f.insns.size() == 2) ++first;
     if (first->second.d.mnemonic == M(JMP)) u.c.importSlot = first->second.slot();
   }
