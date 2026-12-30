@@ -13,12 +13,17 @@ namespace monarch {
 using RegSet = uint32_t;
 constexpr RegSet gprBit(int i) { return RegSet(1) << i; }
 constexpr RegSet xmmBit(int i) { return RegSet(1) << (16 + i); }
+constexpr RegSet kGeneralRegs = 0x0000ffffu, kVectorRegs = 0xffff0000u, kAllRegs = kGeneralRegs | kVectorRegs;
+// All 32 bits are taken. The flags are not among them: no compiler expects them to survive
+// a call or a return, and LiftOptions::keepFlags is there for code that does. The registers
+// of AVX-512 will need a wider type, and Flow::Step in contracts.cpp says so when it changes.
+static_assert(gprBit(15) < xmmBit(0) && (kGeneralRegs & kVectorRegs) == 0 && kAllRegs == RegSet(~RegSet(0)));
 
 // The System V x86-64 convention. It is only relied on where the callee is not
 // known: indirect calls, imports, and code monarchc could not analyse.
 constexpr RegSet kReturnRegs = gprBit(0) | gprBit(2) | xmmBit(0) | xmmBit(1);
 constexpr RegSet kCalleeSaved = gprBit(3) | gprBit(4) | gprBit(5) | gprBit(12) | gprBit(13) | gprBit(14) | gprBit(15);
-constexpr RegSet kArgumentRegs = gprBit(7) | gprBit(6) | gprBit(2) | gprBit(1) | gprBit(8) | gprBit(9) | gprBit(0) | gprBit(10) | 0x00ff0000u;
+constexpr RegSet kArgumentRegs = gprBit(7) | gprBit(6) | gprBit(2) | gprBit(1) | gprBit(8) | gprBit(9) | gprBit(0) | gprBit(10) | (kVectorRegs & 0x00ff0000u);
 
 // What one function really needs from its callers and gives back to them.
 struct Contract {
