@@ -110,7 +110,7 @@ VULKAN_XML=/none MONARCH_LINKER=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_
 ANDROID_NDK=/path/to/ndk tests/android/run.sh build/monarchc android-test
 ```
 
-To put OpenTTD into an Android app (Android 11 or newer), install `openttd`, `openttd-opengfx`, `openttd-opensfx`, `aapt`, `apksigner`, `zipalign` and `android-framework-res`:
+To put OpenTTD into an Android app (Android 11 or newer), install `openttd`, `openttd-opengfx`, `openttd-opensfx`, `aapt`, `apksigner`, `zipalign`, `android-framework-res`, `dalvik-exchange`, `libandroid-23-java` and a JDK:
 
 ```sh
 ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/openttd.sh build/monarchc app openttd.apk
@@ -134,11 +134,10 @@ CXX=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh host-test
 ```
 
-The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs and starts. Its sign-in form has been seen only in an emulated system with the limits of Android so far:
+The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs, starts and signs in. Steam starts Brick Rigs with Monarch as its compatibility tool. The game opens in a window and a process of its own. Before the first start the app translates it. This way has been tested in an emulated system with the limits of Android, not on a phone yet:
 
 ```sh
-mkdir steam-app && printf 'height 720\nsteam\n' > steam-app/start
-PACKAGE=org.projectmonarch.steam LABEL="Monarch Steam" ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/build.sh steam-app monarch-steam.apk
+MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/steam.sh libmonarchc.so steam-app monarch-steam.apk
 ```
 
 ## What is in here
@@ -150,8 +149,8 @@ PACKAGE=org.projectmonarch.steam LABEL="Monarch Steam" ANDROID_NDK=/path/to/ndk 
 | `runner/` | `monarch-run`, which starts a recompiled program |
 | `host/` | `monarch-host`: runs ordinary ARM64 programs for Linux inside an Android app without root |
 | `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |
-| `steam/` | Loads, checks and unpacks Valve's Steam client |
-| `android/` | The app: files, screen, fingers, keyboard, Steam client, APK |
+| `steam/` | Loads, checks and unpacks Valve's Steam client, and offers Monarch to it as a compatibility tool |
+| `android/` | The app: files, screen, fingers, keyboard, Steam client and its games, APK |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | `recompile.py` for a program with all its libraries, `tpde.sh` to get TPDE, `count` to count executed ARM64 instructions |
 | `upscaler/` | Temporal upscaler for Vulkan with latency correction, tested on Adreno 660 but not in a game ([design and measurements, Russian](docs/upscaler.md)) |

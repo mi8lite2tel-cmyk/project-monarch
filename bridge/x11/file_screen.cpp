@@ -75,6 +75,7 @@ void readInput(FileScreen* screen, std::string path) {
     if (kind == "button") send({Input::Button, 0, 0, a, b != 0});
     if (kind == "key") send({Input::Key, 0, 0, a, b != 0});
     if (kind == "close") send({Input::Close});
+    if (kind == "next") send({Input::Next});
     if (kind == "pad") monarch_gamepad::send({{a, b}});
     if (kind == "background") screen->hide(a != 0);
   }

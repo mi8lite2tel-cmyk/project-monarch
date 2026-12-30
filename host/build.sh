@@ -7,4 +7,4 @@ here=$(cd "$(dirname "$0")" && pwd)
 ${CXX:-clang++-20 --target=aarch64-linux-gnu} -std=c++20 -O2 -Wall -Wextra -Werror -ffreestanding -fno-exceptions -fno-rtti \
   -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -fno-asynchronous-unwind-tables -mno-outline-atomics \
   -nostdlib -static -fuse-ld=lld -Wl,--image-base=0x2000000000,-z,max-page-size=16384,--build-id=none,-z,noexecstack \
-  -o "$1" "$here/start.cpp" "$here/paths.cpp" "$here/filter.cpp" "$here/calls.cpp" "$here/systemv.cpp" "$here/connections.cpp"
+  -o "$1" "$here/start.cpp" "$here/paths.cpp" "$here/filter.cpp" "$here/calls.cpp" "$here/systemv.cpp" "$here/connections.cpp" "$here/games.cpp"

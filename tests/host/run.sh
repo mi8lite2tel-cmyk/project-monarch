@@ -6,7 +6,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"; work=$(realpath "$1"); system=$work/system
 rm -rf "$system"; root=$system/data/app/root
-mkdir -p "$system/bin" "$system/proc" "$system/dev" "$system/sys" "$root/tmp" "$root/dev/shm" "$root/bin" "$root/lib" "$root/usr/bin"
+mkdir -p "$system/bin" "$system/proc" "$system/dev" "$system/sys" "$root/tmp" "$root/dev/shm" "$root/bin" "$root/lib" "$root/usr/bin" "$root/run"
 "$here/../../host/build.sh" "$system/bin/monarch-host"
 aarch64-linux-gnu-gcc -O1 -Wall -static -o "$system/bin/app" "$here/app.c"
 aarch64-linux-gnu-gcc -O1 -Wall -pthread -o "$root/usr/bin/test" "$here/test.c" -lrt

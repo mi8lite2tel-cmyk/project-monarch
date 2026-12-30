@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -127,6 +129,43 @@ template <class Info> uint64_t createWithCallback(uint32_t function, const uint6
   return callDriver(function, driver().functions[function], changed);
 }
 
+// ---- for the log: what the driver can do and what it refuses
+
+const bool g_report = getenv("MONARCH_VULKAN_REPORT");
+
+void reportDevices(VkInstance instance) {
+  auto get = [&](const char* name) { return driver().find(instance, name); };
+  VkPhysicalDevice devices[4];
+  uint32_t count = 4;
+  reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get("vkEnumeratePhysicalDevices"))(instance, &count, devices);
+  for (uint32_t i = 0; i < count; i++) {
+    VkPhysicalDeviceProperties p;
+    reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get("vkGetPhysicalDeviceProperties"))(devices[i], &p);
+    fprintf(stderr, "monarch: Vulkan %u.%u.%u on %s, driver %x\nmonarch: it does not have:", VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.deviceName, p.driverVersion);
+    VkPhysicalDeviceFeatures features;
+    reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(get("vkGetPhysicalDeviceFeatures"))(devices[i], &features);
+    static_assert(sizeof features == std::size(kFeatures) * sizeof(VkBool32));
+    for (size_t f = 0; f < std::size(kFeatures); f++) if (!reinterpret_cast<const VkBool32*>(&features)[f]) fprintf(stderr, " %s", kFeatures[f]);
+    auto list = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(get("vkEnumerateDeviceExtensionProperties"));
+    uint32_t n = 0;
+    list(devices[i], nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> extensions(n);
+    list(devices[i], nullptr, &n, extensions.data());
+    fprintf(stderr, "\nmonarch: it has:");
+    for (auto& e : extensions) fprintf(stderr, " %s", e.extensionName);
+    fprintf(stderr, "\n");
+  }
+}
+
+// Errors of functions that return a VkResult; each kind only the first few times.
+void reportError(uint32_t function, uint64_t result) {
+  static std::atomic<int> told[kCommands];
+  if (function >= kCommands || int32_t(result) >= 0) return;
+  const std::string_view name = kNames[function];
+  for (std::string_view kind : {"vkCreate", "vkAllocate", "vkBind", "vkQueue", "vkWait", "vkBegin", "vkEnd", "vkMap", "vkAcquire", "vkGetPhysicalDeviceImageFormat"})
+    if (name.starts_with(kind) && told[function]++ < 5) fprintf(stderr, "monarch: %s says %d\n", kNames[function], int32_t(result));
+}
+
 // ---- instances
 
 uint64_t createInstance(const uint64_t* a) {
@@ -157,7 +196,12 @@ uint64_t createInstance(const uint64_t* a) {
   info.ppEnabledExtensionNames = extensions.data();
   const uint64_t changed[] = {number(&info), 0, a[2]};
   uint64_t result = callDriver(k_vkCreateInstance, driver().functions[k_vkCreateInstance], changed);
-  if (int32_t(result) == VK_SUCCESS) driver().learn(*take<VkInstance*>(a[2]));
+  if (int32_t(result) == VK_SUCCESS) {
+    const VkInstance made = *take<VkInstance*>(a[2]);
+    driver().learn(made);
+    static std::atomic<bool> told = false;
+    if (g_report && !told.exchange(true)) reportDevices(made);
+  }
   return result;
 }
 
@@ -484,6 +528,7 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
       if (!f) fail("the driver does not have Vulkan function", function);
       result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
   }
+  if (g_report) reportError(function, result);
   t_arguments = outer;
   return result;
 }

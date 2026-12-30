@@ -511,6 +511,12 @@ class Server {
     }
     cross();
   }
+  void bringUp(Window& w) {
+    raise(w);
+    if (managed(w)) shown = &w;
+    setFocus(&w);
+    cross();
+  }
   void unmap(Window& w) {
     if (!w.mapped) return;
     w.mapped = false;
@@ -630,6 +636,13 @@ class Server {
         if (Window* w = focus ? focus : under) tell(*w, i.down ? KeyPressMask : KeyReleaseMask, i.down ? KeyPress : KeyRelease, key, pointerMessage(*w, before).u8(1));
         break;
       }
+      case Input::Next:
+        for (Window* c : root->children)
+          if (c->mapped && managed(*c)) {
+            if (c != shown) bringUp(*c);
+            break;
+          }
+        break;
       case Input::Close: {
         uint32_t protocols = atom("WM_PROTOCOLS"), close = atom("WM_DELETE_WINDOW");
         if (focus && hasAtom(*focus, protocols, close)) for (auto& c : clients) if (focus->id - c->ids < kIdsPerClient) event(*c, ClientMessage, 32, Message().u32(focus->id).u32(protocols).u32(close).u32(now()));
@@ -1245,7 +1258,7 @@ class Server {
     uint32_t type = r.u32(), action = r.u32(), first = r.u32(), second = r.u32();
     if (!w) return;
     if (type == netState && (first == netFullscreen || second == netFullscreen)) setFullscreen(*w, action == 2 ? !w->fullscreen : action == 1);
-    if (type == netActive && w->mapped) { raise(*w); setFocus(w); }
+    if (type == netActive && w->mapped) bringUp(*w);
   }
 };
 

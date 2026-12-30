@@ -40,7 +40,7 @@ void Keyboard::down(int finger, float x, float y) {
   fingers_[finger] = which;
   if (which < 0) return;
   const int code = keys_[size_t(which)].code;
-  if (!code) { closed_ = true; return; }
+  if (code <= 0) { (code ? logWanted_ : closed_) = true; return; }
   if (code == KEY_LEFTSHIFT) {  // one tap for one letter, two for more of them
     if (shift_ == Shift::Off) send(code, true);
     if (shift_ == Shift::Locked) send(code, false);
@@ -55,7 +55,7 @@ bool Keyboard::up(int finger) {
   auto f = fingers_.find(finger);
   if (f == fingers_.end()) return false;
   const int code = f->second < 0 ? 0 : keys_[size_t(f->second)].code;
-  if (code && code != KEY_LEFTSHIFT) send(code, false);
+  if (code > 0 && code != KEY_LEFTSHIFT) send(code, false);
   fingers_.erase(f);
   return true;
 }

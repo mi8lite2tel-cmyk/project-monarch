@@ -83,7 +83,7 @@ int64_t sharedMemoryCall(long nr, uint64_t a, uint64_t b, uint64_t c) {
         forgetUnused(id);
         return 0;
       }
-  return hostCall(nr, a, b, c);
+  return steamCall(nr, a, b, c, 0);
 }
 
 }  // namespace monarch_runtime

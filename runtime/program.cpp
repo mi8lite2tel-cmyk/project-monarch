@@ -11,12 +11,16 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "internal.h"
@@ -41,6 +45,7 @@ const char* pathInRoot(const char* path) {
   if (!path || *path != '/') return nullptr;
   const std::map<std::string, std::string, std::less<>>& bridges = bridgeLibraries();
   if (auto b = bridges.find(std::string_view(strrchr(path, '/') + 1)); b != bridges.end()) return b->second.c_str();
+  if (const char* shared = pathInSteam(path)) return shared;
   if (!root) return nullptr;
   static thread_local char full[PATH_MAX];
   if (size_t(snprintf(full, sizeof full, "%s%s", root, path)) >= sizeof full) return nullptr;
@@ -68,6 +73,21 @@ void* mapAt(uint64_t at, uint64_t size, int prot, int flags, int fd, uint64_t of
   return p;
 }
 
+// Many programs can only run at the low addresses that they were linked for.
+constexpr uint64_t kLowest = 0x200000, kHighest = 0x12000000;
+std::vector<std::pair<uint64_t, uint64_t>> g_kept;  // begin and end
+
+struct Mapping { uint64_t begin, end; std::string line; };
+std::vector<Mapping> lowMappings() {
+  std::vector<Mapping> all;
+  std::ifstream maps("/proc/self/maps");
+  for (std::string line; std::getline(maps, line);) {
+    uint64_t begin, end;
+    if (sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64, &begin, &end) == 2 && begin < kHighest && end > kLowest) all.push_back({begin, end, line});
+  }
+  return all;
+}
+
 Image mapFile(const std::string& path) {
   int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) refuse(path, strerror(errno));
@@ -78,7 +98,11 @@ Image mapFile(const std::string& path) {
   if (i.header.e_phentsize != sizeof(Elf64_Phdr) || pread(fd, i.parts.data(), bytes, off_t(i.header.e_phoff)) != ssize_t(bytes)) refuse(path, "damaged file");
   MonarchModule* m = moduleForFile(fd, path.c_str());
   if (!m) refuse(path, "this file has not been recompiled");
-  if (m->image_base) mapAt(m->image_base, m->image_size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  if (m->image_base) {
+    for (auto [begin, end] : std::exchange(g_kept, {})) munmap(reinterpret_cast<void*>(begin), end - begin);
+    for (auto& l : lowMappings()) if (l.begin < m->image_base + m->image_size && l.end > m->image_base) refuse(path, ("its addresses are taken: " + l.line).c_str());
+    mapAt(m->image_base, m->image_size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  }
   m->base = m->image_base ? m->image_base : reinterpret_cast<uint64_t>(m->image);
   i.bias = m->base - m->image_base;
   for (auto& p : i.parts) {
@@ -118,6 +142,19 @@ class StackBuilder {
 };
 
 }  // namespace
+
+void keepLowAddresses() {
+  uint64_t free = kLowest;
+  auto keep = [&](uint64_t end) {
+    if (end > free && mmap(reinterpret_cast<void*>(free), end - free, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == reinterpret_cast<void*>(free)) g_kept.push_back({free, end});
+  };
+  for (auto& l : lowMappings()) {
+    fprintf(stderr, "monarch: a low address is taken: %s\n", l.line.c_str());
+    keep(l.begin);
+    free = std::max(free, l.end);
+  }
+  keep(kHighest);
+}
 
 void loadProgram(const std::string& path, int argc, char** argv, char** envp) {
   char full[PATH_MAX];

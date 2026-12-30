@@ -28,7 +28,7 @@ class Screen {
 };
 
 struct Input {
-  enum Kind { Motion, Place, Move, Button, Key, Close } kind;
+  enum Kind { Motion, Place, Move, Button, Key, Close, Next } kind;  // Next: the lowest window comes to the top
   int x = 0, y = 0;   // Motion, Place: where in the main window; Move: how far
   int code = 0;       // Button: 1 left, 2 middle, 3 right, 4 and 5 wheel; Key: number from linux/input-event-codes.h
   bool down = false;

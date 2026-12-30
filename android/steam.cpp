@@ -21,6 +21,7 @@
 
 #include "../bridge/x11/server.h"
 #include "../steam/install.h"
+#include "../steam/tool.h"
 #include "progress.h"
 #include "web.h"
 
@@ -134,6 +135,7 @@ void prepareSteam(JavaVM* vm, const std::string& files, std::vector<std::string>
   endProgress();
   if (nameServers.empty()) nameServers = {"8.8.8.8", "1.1.1.1"};
   monarch_steam::describeComputer(g_root, {getuid(), nameServers});
+  monarch_steam::offerMonarch(g_root);
 }
 
 void startSteam() {

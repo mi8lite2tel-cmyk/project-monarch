@@ -25,7 +25,7 @@ check() {
   rm -rf "$name"
   "$monarchc" "$program" -o "$name" --target aarch64-linux-gnu --keep-flags "$@" > "$name.log" || { cat "$name.log"; exit 1; }
   sed -n '/partly translated/,$p' "$name.log"
-  aarch64-linux-gnu-g++ -std=c++20 -O1 -static -I. "$here/driver.cpp" "$here"/../../runtime/*.cpp "$name"/*.o -o "arm-$name"
+  aarch64-linux-gnu-g++ -std=c++20 -O1 -static -I. "$here/driver.cpp" "$here"/../../runtime/*.cpp "$here"/../../host/paths.cpp "$here"/../../host/systemv.cpp "$here"/../../host/connections.cpp "$name"/*.o -o "arm-$name"
   "${QEMU:-qemu-aarch64-static}" "./arm-$name" "$rounds" -1 "$offsets" > "actual-$name.txt" || { tail -1 "actual-$name.txt"; exit 1; }
   if diff expected.txt "actual-$name.txt" > "diff-$name.txt"; then
     echo "$name: all $(wc -l < expected.txt) cases match on $rounds inputs each"

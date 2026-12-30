@@ -4,9 +4,9 @@
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false"/>
-  <!-- hasCode: there is no Java in this app, only libmonarch.so. -->
-  <application android:label="Monarch" android:icon="@mipmap/icon" android:hasCode="false" android:extractNativeLibs="true" android:appCategory="game" android:allowBackup="false" android:allowNativeHeapPointerTagging="false">
-    <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="sensorLandscape"
+  <!-- The only Java is what Android wants to have for a second window: android/java. -->
+  <application android:label="Monarch" android:icon="@mipmap/icon" android:hasCode="true" android:extractNativeLibs="true" android:appCategory="game" android:allowBackup="false" android:allowNativeHeapPointerTagging="false">
+    <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode">
       <meta-data android:name="android.app.lib_name" android:value="monarch"/>
       <intent-filter>
@@ -14,5 +14,10 @@
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <activity android:name="org.projectmonarch.Game" android:process=":game" android:exported="false" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode">
+      <meta-data android:name="android.app.lib_name" android:value="monarch"/>
+    </activity>
+    <service android:name="org.projectmonarch.Steam" android:exported="false"/>
   </application>
 </manifest>

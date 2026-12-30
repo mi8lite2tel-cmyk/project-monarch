@@ -15,7 +15,7 @@ check() {
   name=$1; shift
   rm -rf "$name"
   "$monarchc" "$lib" -o "$name" --target aarch64-linux-gnu "$@" > "$name.log" || { cat "$name.log"; exit 1; }
-  aarch64-linux-gnu-g++ -std=c++20 -O1 -w -static "$driver" "$here"/../../runtime/*.cpp "$name"/*.o -o "arm-$name"
+  aarch64-linux-gnu-g++ -std=c++20 -O1 -w -static "$driver" "$here"/../../runtime/*.cpp "$here"/../../host/paths.cpp "$here"/../../host/systemv.cpp "$here"/../../host/connections.cpp "$name"/*.o -o "arm-$name"
   "${QEMU:-qemu-aarch64-static}" "./arm-$name" exports.txt "$name.addresses" > "actual-$name.txt"
   cmp expected.txt "actual-$name.txt"
   echo "$name: output of $(basename "$lib") is identical ($(wc -l < expected.txt) lines)"

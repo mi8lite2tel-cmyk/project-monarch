@@ -211,6 +211,8 @@ static JNINativeInterface javaFunctions() {
     return jint(!strcmp(name, "getWidth") ? g_window.width : !strcmp(name, "getHeight") ? g_window.height : 0);
   };
   f.NewStringUTF = [](JNIEnv*, const char* s) { fprintf(stderr, "text for Java: %.200s\n", s); return static_cast<jstring>(anything()); };
+  f.GetStringUTFChars = [](JNIEnv*, jstring, jboolean*) { return "text from Java"; };
+  f.ReleaseStringUTFChars = [](JNIEnv*, jstring, const char*) {};
   f.NewObjectV = [](JNIEnv*, jclass, jmethodID, va_list) { return anything(); };
   f.CallStaticObjectMethodV = [](JNIEnv*, jclass, jmethodID, va_list) { return anything(); };
   f.NewGlobalRef = [](JNIEnv*, jobject o) { return o; };
@@ -244,19 +246,19 @@ static void act(const char* line) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 5) return 2;
+  if (argc < 5) return 2;  // more: the name of a second process like ":game", and a folder for its screen and input
   setSignalStack();
   signal(SIGSEGV, SIG_DFL);
   startSignalCatcher();
-  const std::string folder = argv[2];
+  const std::string folder = argv[2], window = argc > 6 ? argv[6] : folder;
   g_window.width = atoi(argv[3]);
   g_window.height = atoi(argv[4]);
   const size_t size = 16 + size_t(g_window.width) * size_t(g_window.height) * 4;
-  int file = open((folder + "/screen").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int file = open((window + "/screen").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
   if (file < 0 || ftruncate(file, off_t(size))) return 2;
   g_window.file = static_cast<uint32_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
-  mkfifo((folder + "/input").c_str(), 0600);
-  int input = open((folder + "/input").c_str(), O_RDWR | O_CLOEXEC);
+  mkfifo((window + "/input").c_str(), 0600);
+  int input = open((window + "/input").c_str(), O_RDWR | O_CLOEXEC);
 
   static AAssetManager assets{argv[1]};
   static ANativeActivityCallbacks callbacks = {};

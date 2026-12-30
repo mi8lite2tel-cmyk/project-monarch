@@ -17,6 +17,7 @@
 #include <sys/ptrace.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <elf.h>
 #include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -247,6 +248,40 @@ static void programs(const char* self) {
   waitpid(p, 0, 0);
 }
 
+// A program for x86-64 goes to the app; this thread is the app.
+struct app { int server, answer; char texts[256]; size_t size; unsigned head[5]; };
+static void* appOf(void* data) {
+  struct app* a = data;
+  const int c = accept(a->server, 0, 0);
+  if (c < 0) return 0;
+  if (recv(c, a->head, sizeof a->head, MSG_WAITALL) == sizeof a->head && a->head[4] <= sizeof a->texts) a->size = recv(c, a->texts, a->head[4], MSG_WAITALL);
+  if (a->answer >= 0) CHECK(write(c, &a->answer, sizeof a->answer) == sizeof a->answer);
+  close(c);
+  return 0;
+}
+static void games(void) {
+  Elf64_Ehdr header = {.e_ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, 1}, .e_type = ET_EXEC, .e_machine = EM_X86_64, .e_phentsize = sizeof(Elf64_Phdr)};
+  const int f = open("/tmp/a/game", O_WRONLY | O_CREAT, 0755);
+  CHECK(write(f, &header, sizeof header) == sizeof header);
+  close(f);
+  char* child[] = {(char*)"/tmp/a/game", (char*)"two words", (char*)"", 0};
+  char* environment[] = {(char*)"ONE=1", 0};
+  CHECK(run(child, environment) == 127);  // no app
+  struct sockaddr_un at = {.sun_family = AF_UNIX, .sun_path = "/run/monarch-games"};
+  struct app a = {.server = socket(AF_UNIX, SOCK_STREAM, 0)};
+  CHECK(!bind(a.server, (struct sockaddr*)&at, sizeof at) && !listen(a.server, 4));
+  static const char expected[] = "/tmp/a\0/tmp/a/game\0/tmp/a/game\0two words\0\0ONE=1";
+  for (a.answer = 5; a.answer >= -1; a.answer -= 6) {  // an exit code, and an app that ends
+    pthread_t t;
+    a.size = 0;
+    CHECK(!pthread_create(&t, 0, appOf, &a) && !chdir("/tmp/a"));
+    CHECK(run(child, environment) == (a.answer < 0 ? 127 : 5));
+    pthread_join(t, 0);
+    CHECK(a.head[0] == 0x3147474d && a.head[2] == 3 && a.head[3] == 1 && a.size == sizeof expected && !memcmp(a.texts, expected, sizeof expected));
+  }
+  close(a.server);
+}
+
 static int change(int set, int number, int by, int flags) {
   struct sembuf o = {number, by, flags};
   return semop(set, &o, 1);
@@ -338,6 +373,7 @@ int main(int argc, char** argv) {
   connections();
   signals();
   programs("/usr/bin/test");
+  games();
   semaphores();
   memory();
   forbidden();

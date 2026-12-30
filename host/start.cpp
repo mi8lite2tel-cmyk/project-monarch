@@ -7,6 +7,7 @@
 // of it happens at one fixed address, so that the filter knows the host again after every start.
 // docs/architecture.md 10.4 has the whole picture.
 #include "calls.h"
+#include "games.h"
 #include "paths.h"
 
 #include <asm/unistd.h>
@@ -80,7 +81,7 @@ unsigned long g_page = kPage;  // of the kernel, from the auxiliary vector
 unsigned long down(unsigned long a) { return a & -g_page; }
 unsigned long up(unsigned long a) { return down(a + g_page - 1); }
 
-struct Loaded { unsigned long entry, headers, count, base; };
+struct Loaded { unsigned long entry, headers, count, base; bool forX86; };
 
 Loaded load(const char* path, Text<kPath>* interpreter) {
   Text<kPath> name;
@@ -92,6 +93,7 @@ Loaded load(const char* path, Text<kPath>* interpreter) {
   if (call(__NR_pread64, file, &header, sizeof header, 0) != sizeof header || header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum > 32 ||
       call(__NR_pread64, file, parts, header.e_phnum * sizeof(Elf64_Phdr), header.e_phoff) != static_cast<long>(header.e_phnum * sizeof(Elf64_Phdr)))
     stop("not a program that can be loaded", path);
+  if (header.e_machine != EM_AARCH64) return call(__NR_close, file), Loaded{0, 0, 0, 0, true};
 
   unsigned long low = ~0ul, high = 0, align = g_page;
   for (int i = 0; i < header.e_phnum; ++i) {
@@ -126,7 +128,7 @@ Loaded load(const char* path, Text<kPath>* interpreter) {
     stop("its addresses are taken", path);
   }
 
-  Loaded result{base + header.e_entry, 0, header.e_phnum, base};
+  Loaded result{base + header.e_entry, 0, header.e_phnum, base, false};
   for (int i = 0; i < header.e_phnum; ++i) {
     const Elf64_Phdr& p = parts[i];
     if (p.p_type != PT_LOAD) continue;
@@ -181,6 +183,25 @@ void readOwnFile() {
 
 }  // namespace
 
+namespace {
+
+// For the log: with which commands the client starts a game.
+void tellAboutGames(const char* program, char* const* arguments) {
+  bool game = false;
+  static constexpr const char* kFolders[] = {"/steamapps/", "/compatibilitytools.d/"};
+  for (const char* folder : kFolders) for (const char* p = program; *p && !game; ++p) game = startsWith(p, folder);
+  for (size_t i = 0; arguments && arguments[i] && !game; ++i) game = same(arguments[i], "SteamLaunch");
+  if (!game) return;
+  Text<2048> all, text;
+  text.add("monarch-host: Steam runs ").add(program);
+  for (size_t i = 1; arguments && arguments[i] && (all = text).good; ++i) text.add(" ").add(arguments[i]);
+  if (!text.good) text = all;
+  text.add("\n");
+  call(__NR_write, 2, text.data, text.size);
+}
+
+}  // namespace
+
 long execute(const char* path, char* const* arguments, char* const* environment) {
   if (!path) return -EFAULT;
   Text<kPath> settings;
@@ -227,7 +248,7 @@ long execute(const char* path, char* const* arguments, char* const* environment)
     buffer[n] = 0;
     if (n >= 64 && startsWith(buffer, "\177ELF")) {
       const auto* header = reinterpret_cast<const Elf64_Ehdr*>(buffer);
-      if (header->e_ident[EI_CLASS] != ELFCLASS64 || header->e_machine != EM_AARCH64) return -ENOEXEC;
+      if (header->e_ident[EI_CLASS] != ELFCLASS64 || (header->e_machine != EM_AARCH64 && header->e_machine != EM_X86_64)) return -ENOEXEC;
       break;
     }
     if (buffer[0] != '#' || buffer[1] != '!') return -ENOEXEC;
@@ -254,6 +275,7 @@ long execute(const char* path, char* const* arguments, char* const* environment)
     program = words[depth] + (first - buffer);
   }
 
+  tellAboutGames(named.data, arguments);
   settings.add(kVariable).add(g_settings.root).add("\n").add(named.data).add("\n").add(path);
   if (!settings.good) return -ENAMETOOLONG;
   size_t argumentCount = 0, variableCount = 0;
@@ -316,7 +338,8 @@ extern "C" unsigned long monarchHostStart(unsigned long* stack) {
 
   Text<kPath> interpreter;
   const Loaded program = load(g_settings.program, &interpreter);
-  Loaded linker{program.entry, 0, 0, 0};
+  if (program.forX86) handOver(g_settings.program, arguments, environment);
+  Loaded linker{program.entry, 0, 0, 0, false};
   if (interpreter.size) linker = load(interpreter.data, nullptr);
   for (values = reinterpret_cast<unsigned long*>(p); values[0] != AT_NULL; values += 2) switch (values[0]) {
     case AT_PHDR: values[1] = program.headers; break;

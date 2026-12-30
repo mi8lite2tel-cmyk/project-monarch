@@ -27,9 +27,9 @@ constexpr char kAgain[] = "Making the parts of the game faster that it uses most
 
 }  // namespace
 
-void monarch_app::translate(const std::vector<std::string>& programs, const std::string& game) {
+void monarch_app::translate(const std::vector<std::string>& programs, const std::string& game, const std::string& version, const std::string& mark) {
   // Looking whether every file is still the same would take a second of each start.
-  const std::string ready = game + "/modules/translated", version = readFile(game + "/.unpacked");
+  const std::string ready = game + "/modules/" + mark;
   const bool again = readFile(ready) == version;
   if (again && !monarch::hasBusyFunctions(game + "/modules")) return;
   beginProgress("Preparing the game");

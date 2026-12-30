@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
@@ -34,6 +35,7 @@
 #include "../bridge/gamepad/gamepad.h"
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
+#include "games.h"
 #include "java.h"
 #include "keyboard.h"
 #include "progress.h"
@@ -56,6 +58,8 @@ int64_t now() {
 monarch_app::Surface g_surface;
 std::atomic<bool> g_running = false;
 std::string g_brokenLog;
+std::function<void()> g_sendLog;  // for a key of the keyboard
+bool g_isGame = false;  // the process for a game that Steam started (games.h)
 
 // ---- input, all of it on the main thread
 
@@ -76,6 +80,7 @@ class Hands {
   void offerKeyboard(std::vector<monarch_app::Key> keys) {
     keyboard_.set(std::move(keys));
     touch_.setPages(true);
+    pages_ = true;
   }
 
   bool take(const AInputEvent* e) {
@@ -108,6 +113,7 @@ class Hands {
     if (p.on == p.Button) open_ = true, keyboard_.down(finger, -1, -1);
     else keyboard_.down(finger, p.keyX, p.keyY);
     if (keyboard_.takeClosed()) open_ = false;
+    if (keyboard_.takeLogWanted() && g_sendLog) g_sendLog();
     showKeys();
     return true;
   }
@@ -118,6 +124,12 @@ class Hands {
 
   bool key(const AInputEvent* e) {
     const int32_t action = AKeyEvent_getAction(e);
+    if (pages_ && AKeyEvent_getKeyCode(e) == AKEYCODE_BACK) {  // closes the keyboard, or goes to another window
+      if (action != AKEY_EVENT_ACTION_UP) return true;
+      if (open_) open_ = false, showKeys();
+      else monarch_x11::send({Input::Next});
+      return true;
+    }
     int code = AKeyEvent_getScanCode(e);  // a number of linux/input-event-codes.h already
     switch (AKeyEvent_getKeyCode(e)) {
       case AKEYCODE_VOLUME_UP: case AKEYCODE_VOLUME_DOWN: case AKEYCODE_VOLUME_MUTE: case AKEYCODE_POWER: return false;
@@ -214,6 +226,7 @@ class Hands {
   Touch touch_{monarch_x11::send, 12, monarch_x11::looksAround};
   monarch_app::Keyboard keyboard_{monarch_x11::send};
   bool open_ = false;  // the keyboard
+  bool pages_ = false;
   int timer_ = -1;
   int32_t buttons_ = 0;
   bool triggers_ = false;  // the gamepad tells how far they are pressed
@@ -276,6 +289,11 @@ std::string replaced(std::string s, const std::vector<std::pair<std::string, std
   return s;
 }
 
+std::string textOf(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(f), {}};
+}
+
 struct Start { AAssetManager* assets; std::string files; JavaVM* java; std::vector<std::string> nameServers; };
 
 // Lines of `game/start`: "height 720", "set NAME=value", "run <program>", "with <argument>",
@@ -289,14 +307,42 @@ void startGame(const Start& s) {
   mkdir(home.c_str(), 0700);
   fprintf(stderr, "monarch: files are ready after %lld ms\n", static_cast<long long>(now() - began));
 
+  const std::string client = s.files + "/steam/root";
   std::vector<std::string> lines, arguments, translated, environment{"HOME=" + home, "TMPDIR=" + home, "LANG=C", "DISPLAY=:0", "PATH=/usr/bin:/bin",
                                                              std::string("SDL_JOYSTICK_DEVICE=") + monarch_gamepad::kPath};
   std::istringstream text(readAsset(s.assets, "game/start"));
   for (std::string line; std::getline(text, line);) lines.push_back(line);
   for (auto& l : lines) if (l.starts_with("translate ")) translated.push_back(replaced(l.substr(10), {{"{game}", game}}));
-  if (!translated.empty()) monarch_app::translate(translated, game);
-  const bool steam = std::find(lines.begin(), lines.end(), "steam") != lines.end();
+  if (!translated.empty()) monarch_app::translate(translated, game, textOf(game + "/.unpacked"));
+  std::string folder = home;
+  const bool steam = !g_isGame && std::find(lines.begin(), lines.end(), "steam") != lines.end();
   if (steam) monarch_app::prepareSteam(s.java, s.files, s.nameServers);
+  if (g_isGame) {
+    // Steam has started it: the program, its arguments and most of its variables come from there.
+    const monarch_app::Game played = monarch_app::takeGame([] {
+      fprintf(stderr, "%s0\n", kEnded);
+      _exit(0);
+    });
+    fprintf(stderr, "monarch: the game is %s\n", played.program.c_str());
+    const std::vector<std::string> programs = monarch_app::programsOf(played, client);
+    std::string version = textOf(game + "/.unpacked");
+    for (auto& p : programs) {
+      struct stat info{};
+      stat(p.c_str(), &info);
+      version += "\n" + p + " " + std::to_string(info.st_size) + " " + std::to_string(info.st_mtime);
+    }
+    monarch_app::translate(programs, game, version, "translated-" + std::to_string(std::hash<std::string>{}(programs[0])));
+    for (auto& v : monarch_app::environmentOf(played)) if (!v.starts_with("HOME=") && !v.starts_with("LANG=")) environment.push_back(v);
+    environment[0] = "HOME=/home/steam";
+    environment[1] = "TMPDIR=/tmp";
+    environment.push_back("SDL_VIDEODRIVER=x11");
+    environment.push_back("SDL_AUDIODRIVER=alsa");
+    setenv("MONARCH_STEAM", client.c_str(), 1);
+    arguments = played.arguments;
+    if (arguments.empty()) arguments.push_back(played.program);
+    arguments[0] = client + played.program;
+    folder = client + played.folder;
+  }
   int width, height, wanted = 720;
   g_surface.size(width, height);
   for (auto& l : lines) if (l.starts_with("height ")) wanted = atoi(l.c_str() + 7);
@@ -313,7 +359,7 @@ void startGame(const Start& s) {
       std::error_code ignored;
       std::filesystem::copy_file(game + "/" + l.substr(5, space - 5), to, std::filesystem::copy_options::skip_existing, ignored);
     }
-    if (l.starts_with("run ") || l.starts_with("with ")) arguments.push_back(replaced(l.substr(l.find(' ') + 1), values));
+    if (!g_isGame && (l.starts_with("run ") || l.starts_with("with "))) arguments.push_back(replaced(l.substr(l.find(' ') + 1), values));
   }
   if (arguments.empty() && !steam) throw std::runtime_error("game/start does not say what to run");
 
@@ -324,6 +370,7 @@ void startGame(const Start& s) {
     if (!monarch_app::readKeys(readAsset(s.assets, "keyboard.keys"), keys)) throw std::runtime_error("the app has no keyboard");
     g_hands.offerKeyboard(std::move(keys));
     g_surface.offerKeyboard(readAsset(s.assets, "keyboard.gray"));
+    monarch_app::acceptGames(client);
     monarch_app::startSteam();
     if (arguments.empty()) {
       g_running = true;
@@ -338,7 +385,7 @@ void startGame(const Start& s) {
   monarch_gamepad::plugIn();
   g_running = true;
   setenv("MONARCH_ROOT", (game + "/root").c_str(), 1);
-  if (chdir(home.c_str())) throw std::runtime_error("cannot enter " + home);
+  if (chdir(folder.c_str())) throw std::runtime_error("cannot enter " + folder);
   std::vector<char*> argv, envp;
   for (auto& a : arguments) argv.push_back(a.data());
   for (auto& e : environment) envp.push_back(e.data());
@@ -358,17 +405,25 @@ void* gameThread(void* p) try {
   fprintf(stderr, "%s%s\n", kFailed, e.what());
   __android_log_print(ANDROID_LOG_ERROR, "monarch", "%s", e.what());
   monarch_app::endProgress("Monarch cannot go on", std::string(e.what()) + "\nStart the app again to send its log.", "OK");
+  if (g_isGame) _exit(1);  // Steam waits for the end of the game
   return nullptr;
 }
 
-// The end of the last log if the game could not go on or broke off while it was visible, else nothing.
-std::string brokenLog(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  std::string text{std::istreambuf_iterator<char>(f), {}};
-  const size_t visible = text.rfind(kVisible), hidden = text.rfind(kHidden);
-  if (text.find(kFailed) == std::string::npos && (visible == std::string::npos || text.find(kEnded) != std::string::npos || (hidden != std::string::npos && hidden > visible))) return {};
+// The end of a log without what nobody needs.
+std::string forSending(std::string text) {
   std::erase_if(text, [](char c) { return c != '\n' && (c < 32 || c > 126); });  // what Java takes as it is
-  return text.substr(text.size() - std::min<size_t>(text.size(), 60000));
+  // Steam looks for USB devices every second and never finds any: Android hides them.
+  std::string rest, line;
+  for (std::istringstream lines(text); std::getline(lines, line);) if (!line.empty() && line.find("EnumerateUSBDevices") == line.npos) rest += line + '\n';
+  return rest.substr(rest.size() - std::min<size_t>(rest.size(), 60000));
+}
+
+// The end of the last log if the game could not go on, failed or broke off while it was visible, else nothing.
+std::string brokenLog(const std::string& path) {
+  const std::string text = textOf(path);
+  const size_t visible = text.rfind(kVisible), hidden = text.rfind(kHidden), ended = text.find(kEnded);
+  if (text.find(kFailed) == std::string::npos && (visible == std::string::npos || (ended != std::string::npos && text.compare(ended + strlen(kEnded), 2, "0\n") == 0) || (hidden != std::string::npos && hidden > visible))) return {};
+  return forSending(text);
 }
 
 // What the game prints goes to a file that a PC can fetch: adb pull <logs>/log.txt.
@@ -388,6 +443,23 @@ void measure(ANativeActivity* a) {
   auto size = [&](const char* name) { return int(e->CallIntMethod(view, e->GetMethodID(e->GetObjectClass(view), name, "()I"))); };
   const int width = size("getWidth"), height = size("getHeight");
   if (width > 0 && height > 0) g_surface.measured(width, height);
+}
+
+// How the last processes of the app ended, in Android's words: no log of the app can say that itself.
+std::string lastEnds(ANativeActivity* a) {
+  JNIEnv* e = a->env;
+  std::string text;
+  jobject manager = call(e, a->clazz, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", e->NewStringUTF("activity"));
+  if (jobject list = manager ? call(e, manager, "getHistoricalProcessExitReasons", "(Ljava/lang/String;II)Ljava/util/List;", jstring(nullptr), 0, 4) : nullptr) {
+    auto all = static_cast<jstring>(call(e, list, "toString", "()Ljava/lang/String;"));
+    if (const char* letters = all ? e->GetStringUTFChars(all, nullptr) : nullptr) {
+      text = letters;
+      e->ReleaseStringUTFChars(all, letters);
+    }
+  }
+  forgetExceptions(e);
+  std::erase_if(text, [](char c) { return c < 32 || c > 126; });
+  return text;
 }
 
 // Lets the player send a text with another app.
@@ -436,7 +508,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   on.onResume = [](ANativeActivity* a) {
     monarch_pause_sound(false);
     if (!g_brokenLog.empty()) {  // the game starts when the player comes back from this
-      share(a, "The game broke off last time. Send its log?", std::exchange(g_brokenLog, {}));
+      share(a, "The game broke off last time. Send its log?", std::exchange(g_brokenLog, {}) + "monarch: how the app ended: " + lastEnds(a) + '\n');
       return;
     }
     fputs(kVisible, stderr);
@@ -461,15 +533,33 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   };
   on.onInputQueueDestroyed = [](ANativeActivity*, AInputQueue* q) { AInputQueue_detachLooper(q); };
   on.onWindowFocusChanged = [](ANativeActivity* a, int focused) { if (focused) useWholeScreen(a); };
-  on.onDestroy = [](ANativeActivity*) { monarch_app::stopSteam(); _exit(0); };  // the game cannot go on without its screen
+  on.onDestroy = [](ANativeActivity*) {
+    if (!g_isGame) monarch_app::stopSteam();
+    _exit(0);
+  };  // the game cannot go on without its screen
   ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
 
   static bool started = false;
   if (std::exchange(started, true)) return;
-  const std::string logs = activity->externalDataPath ? activity->externalDataPath : activity->internalDataPath;
+  g_isGame = monarch_app::isGameProcess();
+  if (g_isGame) monarch_app::meetSteam(activity->internalDataPath + std::string("/steam/root"));  // before any question to the player
+  std::string logs = activity->externalDataPath ? activity->externalDataPath : activity->internalDataPath;
+  if (g_isGame) mkdir((logs += "/game").c_str(), 0700);
   g_brokenLog = brokenLog(logs + "/log.txt");
   redirectOutput(logs);
-  monarch_runtime::g_onExit = [](int code) { fprintf(stderr, "%s%d\n", kEnded, code); };
+  g_sendLog = [activity, logs] {
+    auto end = [](std::string text) { return text.substr(text.size() - std::min<size_t>(text.size(), 30000)); };
+    share(activity, "Send the log?", end(forSending(textOf(logs + "/log.txt"))) + "monarch: how the app ended before: " + lastEnds(activity) + "\nmonarch: the last game:\n" + end(forSending(textOf(logs + "/game/log.txt"))));
+  };
+  monarch_runtime::g_onExit = [](int code) {
+    fprintf(stderr, "%s%d\n", kEnded, code);
+    monarch_app::tellGameEnded(code);
+  };
+  if (g_isGame) {
+    monarch_runtime::keepLowAddresses();
+    setenv("MONARCH_VULKAN_REPORT", "1", 1);
+  }
   g_hands.attach(ALooper_forThread());
   monarch_app::attachProgress(activity, ALooper_forThread());
+  if (!g_isGame) monarch_app::attachGames(activity, ALooper_forThread());
 }

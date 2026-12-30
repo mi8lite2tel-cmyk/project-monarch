@@ -22,7 +22,7 @@ struct Arrangement {
 Arrangement arrange(int pictureWidth, int pictureHeight, int screenWidth, int screenHeight, bool keyboard);
 
 struct Key {
-  int code;  // of linux/input-event-codes.h; 0 closes the keyboard
+  int code;  // of linux/input-event-codes.h; 0 closes the keyboard, -1 offers to send the log
   float x, y, width, height;  // parts of the keyboard
 };
 // Reads what keyboard.py wrote beside the picture of the keys.
@@ -37,6 +37,7 @@ class Keyboard {
   // False: this finger is not on the keyboard.
   bool up(int finger);
   bool takeClosed() { return std::exchange(closed_, false); }
+  bool takeLogWanted() { return std::exchange(logWanted_, false); }
   bool shifted() const { return shift_ != Shift::Off; }
   std::vector<Key> pressed() const;
 
@@ -47,7 +48,7 @@ class Keyboard {
   std::vector<Key> keys_;
   std::map<int, int> fingers_;  // which key each holds, -1: none
   Shift shift_ = Shift::Off;
-  bool closed_ = false;
+  bool closed_ = false, logWanted_ = false;
 };
 
 }  // namespace monarch_app

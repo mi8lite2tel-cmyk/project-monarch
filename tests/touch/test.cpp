@@ -94,7 +94,7 @@ int main() {
   expect("a phone held upright", "1600x3555 0,1417 0");
 
   std::vector<monarch_app::Key> keys;
-  if (!monarch_app::readKeys("cells 15 5\n30 0 1 1.5 1\n42 1.5 1 2 1\n0 0 4 3 1\n28 13 3 2 1\n", keys)) printf("the list of keys is not read\n"), g_failed = 1;
+  if (!monarch_app::readKeys("cells 15 5\n30 0 1 1.5 1\n42 1.5 1 2 1\n0 0 4 1 1\n-1 1 4 2 1\n28 13 3 2 1\n", keys)) printf("the list of keys is not read\n"), g_failed = 1;
   monarch_app::Keyboard board(send);
   board.set(keys);
   auto at = [&](int finger, double x, double y, bool down) { if (down) board.down(finger, float(x / 15), float(y / 5)); else board.up(finger); };
@@ -106,7 +106,9 @@ int main() {
   for (int i = 0; i < 2; i++) at(0, 1, 1.5, true), at(0, 0, 0, false);
   at(0, 2, 1.5, true); at(0, 0, 0, false);
   expect("shift twice stays", "+42 +30 -30 +30 -30 -42");
-  if (at(0, 1, 4.5, true); !board.takeClosed()) printf("the keyboard does not close\n"), g_failed = 1;
+  if (at(0, 1.5, 4.5, true); board.takeClosed() || !board.takeLogWanted()) printf("the keyboard does not offer the log\n"), g_failed = 1;
+  at(0, 1.5, 4.5, false);
+  if (at(0, 0.5, 4.5, true); !board.takeClosed()) printf("the keyboard does not close\n"), g_failed = 1;
   at(0, 0, 0, false); at(0, 9, 0.5, true); at(0, 0, 0, false);
   expect("no key", "");
 

@@ -117,6 +117,7 @@ Files collect(const std::vector<std::string>& programs, const std::string& root)
   };
   for (auto& p : programs) add(p);
   std::vector<std::vector<size_t>> direct;
+  std::map<size_t, std::string> missing;
   for (size_t i = 0; i < files.all.size(); i++) {
     std::vector<size_t> to;
     for (const std::string& name : std::vector<std::string>(files.all[i].needed)) {
@@ -131,7 +132,7 @@ Files collect(const std::vector<std::string>& programs, const std::string& root)
       }
       std::error_code no;
       auto at = std::find_if(places.begin(), places.end(), [&](auto& p) { return fs::is_regular_file(p, no); });
-      if (at == places.end()) throw std::runtime_error(files.all[i].path + " needs " + name + ", which is not there");
+      if (at == places.end()) { missing.try_emplace(i, name); continue; }
       size_t n = add(*at);
       byName.try_emplace(name, n);
       to.push_back(n);
@@ -145,6 +146,13 @@ Files collect(const std::vector<std::string>& programs, const std::string& root)
     found.erase(found.begin());
     files.needs.push_back(std::move(found));
     files.order.push_back(i);
+  }
+  // What the first program cannot do without has to be there. A game may bring other libraries that
+  // it never opens on this system.
+  for (auto& [i, name] : missing) {
+    const std::string what = files.all[i].path + " needs " + name + ", which is not there";
+    if (i == 0 || std::find(files.needs[0].begin(), files.needs[0].end(), i) != files.needs[0].end()) throw std::runtime_error(what);
+    fprintf(stderr, "%s\n", what.c_str());
   }
   std::stable_sort(files.order.begin(), files.order.end(), [&](size_t a, size_t b) { return files.needs[a].size() < files.needs[b].size(); });
   return files;

@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/sem.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -472,9 +473,34 @@ uint64_t realPath(uint64_t path) {
   return moved ? reinterpret_cast<uint64_t>(moved) : path;
 }
 
+// /proc/cpuinfo looks different on ARM. The program gets the processor that monarch_cpuid() and
+// monarch_time() describe (runtime.cpp).
+int64_t openProcessor() {
+  const int fd = int(hostCall(SYS_memfd_create, reinterpret_cast<uint64_t>("cpuinfo"), MFD_CLOEXEC));
+  if (fd < 0) return fd;
+  const long count = std::max(1l, sysconf(_SC_NPROCESSORS_CONF));
+  std::string text;
+  for (long i = 0; i < count; i++) {
+    char one[800];
+    snprintf(one, sizeof one,
+             "processor\t: %ld\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 26\nmodel name\t: Monarch Recompiler\nstepping\t: 5\n"
+             "cpu MHz\t\t: 1000.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: %ld\ncore id\t\t: %ld\ncpu cores\t: %ld\napicid\t\t: %ld\ninitial apicid\t: %ld\n"
+             "fpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 4\nwp\t\t: yes\n"
+             "flags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 syscall lm constant_tsc nonstop_tsc pni ssse3 cx16 sse4_1 popcnt lahf_lm\n"
+             "bogomips\t: 2000.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 39 bits physical, 48 bits virtual\n\n",
+             i, count, i, count, i, i);
+    text += one;
+  }
+  if (write(fd, text.data(), text.size()) != ssize_t(text.size())) return close(fd), -EIO;
+  lseek(fd, 0, SEEK_SET);
+  return fd;
+}
+
 int64_t openAt(uint64_t dir, uint64_t path, uint64_t flags, uint64_t mode) {
   if (isGamepad(path)) return g_gamepad->open(int(openFlags(flags, true)));
-  return hostCall(SYS_openat, dir, realPath(path), openFlags(flags, true), mode);
+  if (path && !strcmp(reinterpret_cast<const char*>(path), "/proc/cpuinfo")) return openProcessor();
+  int64_t r = hostCall(SYS_openat, dir, realPath(path), openFlags(flags, true), mode);
+  return r == -EACCES ? steamCall(SYS_openat, dir, path, flags, mode) : r;
 }
 
 int64_t deviceControl(uint64_t fd, uint64_t request, uint64_t argument) {
@@ -560,7 +586,22 @@ int64_t connectTo(uint64_t fd, uint64_t address, uint64_t size) {
       return r < 0 ? r : 0;
     }
   }
-  return hostCall(SYS_connect, fd, address, size);
+  return steamCall(SYS_connect, fd, address, size, 0);
+}
+
+int64_t semaphoreControl(uint64_t id, uint64_t number, uint64_t command, uint64_t argument) {
+  if ((command & 0xff) != IPC_STAT) return steamCall(SYS_semctl, id, number, command, argument);
+  struct semid_ds own;
+  int64_t r = steamCall(SYS_semctl, id, number, command, reinterpret_cast<uint64_t>(&own));
+  if (r < 0) return r;
+  // x86-64 has a gap behind each time. The rights in front are alike.
+  uint64_t out[13] = {};
+  memcpy(out, &own.sem_perm, 48);
+  out[6] = uint64_t(own.sem_otime);
+  out[8] = uint64_t(own.sem_ctime);
+  out[10] = own.sem_nsems;
+  memcpy(reinterpret_cast<void*>(argument), out, sizeof out);
+  return r;
 }
 
 int64_t archControl(GuestState* s, uint64_t code, uint64_t address) {
@@ -600,9 +641,9 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(read) SAME(write) SAME(close) SAME(lseek) SAME(pread64) SAME(pwrite64) SAME(readv) SAME(writev) SAME(preadv) SAME(pwritev)
     SAME(preadv2) SAME(pwritev2) SAME(sched_yield) SAME(mremap) SAME(msync) SAME(mincore) SAME(madvise)
     SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket)
-    SAME(accept) SAME(accept4) SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown) SAME(bind)
-    SAME(listen) SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
-    SAME(semget) SAME(semop) SAME(semctl) SAME(semtimedop) SAME(flock) SAME(fsync) SAME(fdatasync) SAME(truncate) SAME(ftruncate) SAME(getcwd)
+    SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown)
+    SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
+    SAME(flock) SAME(fsync) SAME(fdatasync) SAME(truncate) SAME(ftruncate) SAME(getcwd)
     SAME(chdir) SAME(fchdir) SAME(fchmod) SAME(fchmodat) SAME(fchown) SAME(fchownat) SAME(umask) SAME(getrlimit) SAME(setrlimit)
     SAME(prlimit64) SAME(getrusage) SAME(sysinfo) SAME(times) SAME(getuid) SAME(getgid) SAME(geteuid) SAME(getegid) SAME(setpgid) SAME(getpgid)
     SAME(getppid) SAME(getsid) SAME(setsid) SAME(getgroups) SAME(getresuid) SAME(getresgid) SAME(rt_sigpending) SAME(rt_sigtimedwait) SAME(rt_sigqueueinfo)
@@ -673,6 +714,14 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::uname: return name(a);
     case x86::arch_prctl: return archControl(s, a, b);
     // Memory, threads and signals.
+    case x86::bind: return steamCall(SYS_bind, a, b, c, 0);
+    case x86::listen: return steamCall(SYS_listen, a, b, 0, 0);
+    case x86::accept: return steamCall(SYS_accept4, a, b, c, 0);  // Android forbids the older call
+    case x86::accept4: return steamCall(SYS_accept4, a, b, c, d);
+    case x86::semget: return steamCall(SYS_semget, a, b, c, 0);
+    case x86::semop: return steamCall(SYS_semop, a, b, c, 0);
+    case x86::semtimedop: return steamCall(SYS_semtimedop, a, b, c, d);
+    case x86::semctl: return semaphoreControl(a, b, c, d);
     case x86::shmget: return sharedMemoryCall(SYS_shmget, a, b, c);
     case x86::shmat: return sharedMemoryCall(SYS_shmat, a, b, c);
     case x86::shmctl: return sharedMemoryCall(SYS_shmctl, a, b, c);
@@ -728,7 +777,13 @@ uint64_t monarch_syscall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uin
   if (nr >= kBridgeCalls) return callBridge(nr, a);
   static const bool trace = getenv("MONARCH_TRACE");
   int64_t r = dispatchCall(s, nr, a, b, c, d, e, f);
-  if (trace) fprintf(stderr, "[%lld] syscall %llu(%llx, %llx, %llx, %llx, %llx, %llx) = %lld\n", (long long)hostCall(SYS_gettid), (unsigned long long)nr, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long long)e, (unsigned long long)f, (long long)r);
+  if (trace) {
+    const bool first = nr == x86::open || nr == x86::stat || nr == x86::lstat || nr == x86::access || nr == x86::unlink || nr == x86::readlink || nr == x86::mkdir || nr == x86::execve;
+    const bool second = nr == x86::openat || nr == x86::newfstatat || nr == x86::faccessat || nr == x86::readlinkat;
+    const char* path = reinterpret_cast<const char*>(first ? a : second ? b : 0);
+    fprintf(stderr, "[%lld] syscall %llu(%llx, %llx, %llx, %llx, %llx, %llx) = %lld %s\n", (long long)hostCall(SYS_gettid), (unsigned long long)nr, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long long)e,
+            (unsigned long long)f, (long long)r, path ? path : "");
+  }
   return uint64_t(r);
 }
 

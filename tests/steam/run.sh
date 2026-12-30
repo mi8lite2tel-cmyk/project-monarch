@@ -33,5 +33,9 @@ for size in 0 55 56 63 64 65 100000; do head -c $size /dev/urandom > piece; [ "$
 mkdir -p deb; echo control > deb/control.tar.xz; printf 2.0 > deb/debian-binary; head -c 1001 /dev/urandom > deb/data.tar.xz
 (cd deb && ar rc ../p.deb debian-binary control.tar.xz data.tar.xz); ./archive data p.deb | cmp - deb/data.tar.xz
 head -c 500 p.deb > cut.deb; ./archive data cut.deb > /dev/null && fail "a broken package was read"
+"${CXX:-clang++-20}" -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror "$here/tool.cpp" "$here"/../../steam/tool.cpp "$here"/../../steam/archive.cpp -lz -o tool
+rm -rf ./client; ./tool client || fail "Monarch does not get into the settings"
+[ "$(client/home/steam/client/compatibilitytools.d/monarch/run waitforexitandrun printf '%s,' 'a b' c)" = "a b,c," ] || fail "the tool does not start the game"
+[ "$(stat -c %a client/home/steam/client/config/config.vdf)" = 600 ] || fail "others may read the settings"
 if [ -n "${JAVA_HOME:-}" ]; then "$here/web.sh" web; fi
-echo "steam: packages are unpacked, damaged and dangerous ones are not"
+echo "steam: packages are unpacked, damaged and dangerous ones are not, Monarch starts the games"

@@ -86,6 +86,11 @@ extern int (*g_connectToDisplay)();
 // Shared memory of the program by its number, for that server. Null: no such number.
 std::shared_ptr<uint8_t> sharedMemory(int id, size_t& size);
 int64_t sharedMemoryCall(long nr, uint64_t a, uint64_t b, uint64_t c);  // shmget() and its family
+// A game beside Steam's client gets the name of the client's folder in MONARCH_STEAM. Files that both share
+// are there. Null: `path` is not one of them. The result lasts until the next call.
+const char* pathInSteam(const char* path);
+// The calls through which it meets the client, with the numbers of ARM64. openat: the kernel said EACCES.
+int64_t steamCall(long nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 // A device file that only the program sees (bridge/gamepad). Null: there is none.
 struct Device {
   const char* path;
@@ -111,6 +116,8 @@ extern Program g_program;
 // in the subdirectory `bridge` of the module directory replace all of that name.
 // Null: use the path as it is. The result lasts until the next call.
 const char* pathInRoot(const char* path);
+// Keeps the low addresses free until loadProgram: others in this process would take them meanwhile.
+void keepLowAddresses();
 void loadProgram(const std::string& path, int argc, char** argv, char** envp);
 [[noreturn]] void runProgram();
 

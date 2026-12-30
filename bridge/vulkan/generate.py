@@ -23,7 +23,8 @@ def usable(element, attribute):
 
 def read(path):
     """[(name, return type, [(declaration, type, name)])] for all functions of vulkan_core.h, and the
-    structures that may hang on VkInstanceCreateInfo: [(name, structure type)]."""
+    structures that may hang on VkInstanceCreateInfo: [(name, structure type)], and the names in
+    VkPhysicalDeviceFeatures."""
     root = ElementTree.parse(path).getroot()
     everything = {}
     for c in root.findall("commands/command"):
@@ -48,11 +49,12 @@ def read(path):
         if t.get("name") in known and "VkInstanceCreateInfo" in t.get("structextends", "").split(","):
             kind = next(m.get("values") for m in t.findall("member") if m.get("values"))
             chained.append((t.get("name"), kind))
-    return commands, chained
+    features = next(t for t in root.findall("types/type") if t.get("name") == "VkPhysicalDeviceFeatures")
+    return commands, chained, [m.find("name").text for m in features.findall("member")]
 
 
 def main():
-    commands, chained = read(sys.argv[1])
+    commands, chained, features = read(sys.argv[1])
     check = zlib.crc32("\n".join(f"{n} {r} {[d for d, _, _ in a]}" for n, r, a in commands).encode())
     note = "// Written by bridge/vulkan/generate.py.\n"
 
@@ -68,6 +70,7 @@ def main():
 
     host = [note, f"enum : uint32_t {{ kCommands = {len(commands)}, kCheckNumber = {check}u }};\n"]
     host.append("const char* const kNames[kCommands] = {\n" + "".join(f'  "{n}",\n' for n, _, _ in commands) + "};\n")
+    host.append("const char* const kFeatures[] = {" + ", ".join(f'"{f}"' for f in features) + "};\n")
     host.append("enum : uint32_t {\n" + "".join(f"  k_{n} = {i},\n" for i, (n, _, _) in enumerate(commands)) + "};\n")
     host.append("size_t chainedSize(VkStructureType type) {\n  switch (type) {\n" + "".join(f"    case {k}: return sizeof({n});\n" for n, k in chained) + "    default: return 0;\n  }\n}\n")
     host.append("uint64_t callDriver(uint32_t function, PFN_vkVoidFunction f, const uint64_t* a) {\n  switch (function) {\n")

@@ -5,14 +5,19 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 monarchc=$(realpath "$1"); mkdir -p "$2"; cd "$2"
-# shellcheck disable=SC2046
-gcc -O2 -Wall "$here/player.c" -o player $(${SDL2_CONFIG:-sdl2-config} --cflags --libs)
+for program in player windows; do
+  # shellcheck disable=SC2046
+  gcc -O2 -Wall "$here/$program.c" -o $program $(${SDL2_CONFIG:-sdl2-config} --cflags --libs)
+done
 "$here/../common/build-runner.sh" monarch-run 2> build.txt || { cat build.txt; exit 1; }
-"$here/../../tools/recompile.py" "$monarchc" modules player
+"$here/../../tools/recompile.py" "$monarchc" modules player windows
 
-rm -rf ./screen; mkdir screen
-env -i HOME="$PWD" MONARCH_SCREEN="640x360:$PWD/screen" SDL_VIDEODRIVER=x11 QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}" \
-  "${QEMU:-qemu-aarch64-static}" ./monarch-run modules ./player > got.txt 2> errors.txt & player=$!
+start() {
+  rm -rf ./screen; mkdir screen
+  env -i HOME="$PWD" MONARCH_SCREEN="640x360:$PWD/screen" SDL_VIDEODRIVER=x11 QEMU_LD_PREFIX="${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}" \
+    "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$1" > got.txt 2> errors.txt & player=$!
+}
+start player
 trap 'kill -KILL $player 2>/dev/null || true' EXIT
 for try in $(seq 300); do grep -q "relative mode" got.txt && break; sleep 0.1; done
 grep -q "relative mode" got.txt || { echo "the program does not get as far as its window"; cat got.txt errors.txt; exit 1; }
@@ -31,3 +36,19 @@ say "key 1 1"
 for try in $(seq 50); do kill -0 $player 2>/dev/null || break; sleep 0.1; done
 diff "$here/expected.txt" got.txt || { echo "the program got something else"; exit 1; }
 echo "input: the mouse, a finger that turns the camera and all buttons and sticks of the gamepad arrive"
+
+# The Back button of the phone goes from one window to the next.
+start windows
+shows() {  # the colour in the middle of the screen
+  for try in $(seq 100); do
+    python3 "$here/../common/screen.py" screen picture seen.ppm 2>/dev/null && [ "$(convert seen.ppm -format '%[hex:p{320,180}]' info:)" = "$1" ] && return
+    sleep 0.1
+  done
+  echo "the window with colour $1 does not come to the front"; exit 1
+}
+shows 800000; say "button 1 1" "button 1 0"
+for colour in 008000 800000; do say "next 0 0"; shows $colour; say "button 1 1" "button 1 0"; done
+say "key 1 1"
+wait $player || { echo "the program with two windows failed"; cat got.txt errors.txt; exit 1; }
+printf 'a click in the %s window\n' second first second | diff - got.txt || { echo "the clicks went to another window"; exit 1; }
+echo "windows: the player goes from one to the other"
