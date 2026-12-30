@@ -27,8 +27,11 @@ if [ -e "$xml" ]; then
   mkdir "$work/include"; ln -s "${VULKAN_INCLUDE:-/usr/include}"/vulkan "${VULKAN_INCLUDE:-/usr/include}"/vk_video "$work/include"
   set -- "$@" "$root/bridge/vulkan/host.cpp" -I"$work" -I"$work/include"
 fi
+# The number grows with every commit; the "+" stands for changes that are in none.
+number=$(git -C "$root" rev-list --count HEAD 2> /dev/null || echo 1)
+build="$number ($(git -C "$root" describe --always --dirty=+ 2> /dev/null || echo unknown))"
 # -z global: the recompiled files find the runtime although nothing in them names this library.
-"$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror "$@" -o "$work/apk/lib/arm64-v8a/libmonarch.so" \
+"$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror -DMONARCH_BUILD="\"$build\"" "$@" -o "$work/apk/lib/arm64-v8a/libmonarch.so" \
   -static-libstdc++ -Wl,-z,global -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl -lz
 
 if [ -n "${TRANSLATOR:-}" ]; then
@@ -54,10 +57,10 @@ javac -nowarn --release 8 -classpath "${ANDROID_JAR:-/usr/lib/android-sdk/platfo
 (cd "$work/classes" && dalvik-exchange --dex --min-sdk-version=26 --output="$work/apk/classes.dex" org/projectmonarch/*.class)
 
 cp "$root/assets/icon.png" "$work/res/mipmap/icon.png"
-sed "s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|; s|debuggable=\"false\"|debuggable=\"$debuggable\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
+sed "s|versionCode=\"1\"|versionCode=\"$number\"|; s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|; s|debuggable=\"false\"|debuggable=\"$debuggable\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
 aapt package -f -M "$work/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
 (cd "$work/apk" && zip -qr ../app.zip lib assets classes.dex)
 rm -f "$apk"; zipalign -p 4 "$work/app.zip" "$apk"
 [ -e "$keys" ] || keytool -genkeypair -keystore "$keys" -storepass android -alias monarch -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Project Monarch"
 apksigner sign --ks "$keys" --ks-pass pass:android --min-sdk-version 30 "$apk"
-echo "$(basename "$apk"): $(du -m "$apk" | cut -f1) MB, $(wc -l < "$work/names") files of the game"
+echo "$(basename "$apk"), build $build: $(du -m "$apk" | cut -f1) MB, $(wc -l < "$work/names") files of the game"

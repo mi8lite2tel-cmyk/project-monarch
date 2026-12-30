@@ -423,12 +423,18 @@ std::string forSending(std::string text) {
 
 std::string lastOf(const std::string& text, size_t size) { return text.substr(text.size() - std::min(text.size(), size)); }
 
+#ifndef MONARCH_BUILD
+#define MONARCH_BUILD "unknown"
+#endif
+constexpr char kBuild[] = "monarch: build " MONARCH_BUILD "\n";  // the first line of each log
+
 // The end of the last log if the game could not go on, failed or broke off while it was visible, else nothing.
 std::string brokenLog(const std::string& path) {
   const std::string text = textOf(path);
+  if (!text.starts_with(kBuild)) return {};  // what an older version of the app did says nothing about this one
   const size_t visible = text.rfind(kVisible), hidden = text.rfind(kHidden), ended = text.find(kEnded);
   if (text.find(kFailed) == std::string::npos && (visible == std::string::npos || (ended != std::string::npos && text.compare(ended + strlen(kEnded), 2, "0\n") == 0) || (hidden != std::string::npos && hidden > visible))) return {};
-  return lastOf(forSending(text), 40000);
+  return kBuild + lastOf(forSending(text.substr(strlen(kBuild))), 40000);
 }
 
 // What the game prints goes to a file that a PC can fetch: adb pull <logs>/log.txt.
@@ -440,6 +446,7 @@ void redirectOutput(const std::string& logs) {
   dup2(fd, 2);
   close(fd);
   setvbuf(stdout, nullptr, _IOLBF, 0);
+  fputs(kBuild, stderr);
 }
 
 void measure(ANativeActivity* a) {
@@ -580,7 +587,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   redirectOutput(logs);
   reportAborts();
   g_sendLog = [activity, logs] {
-    share(activity, "Send the log?", lastOf(forSending(textOf(logs + "/log.txt")), 15000) + "monarch: how the app ended before: " + lastEnds(activity) + "\nmonarch: the last game:\n" + lastOf(forSending(textOf(logs + "/game/log.txt")), 25000) + "monarch: the system says:\n" + lastOf(systemLog(), 20000));
+    share(activity, "Send the log?", kBuild + lastOf(forSending(textOf(logs + "/log.txt")), 15000) + "monarch: how the app ended before: " + lastEnds(activity) + "\nmonarch: the last game:\n" + lastOf(forSending(textOf(logs + "/game/log.txt")), 25000) + "monarch: the system says:\n" + lastOf(systemLog(), 20000));
   };
   monarch_runtime::g_onExit = [](int code) {
     fprintf(stderr, "%s%d\n", kEnded, code);
