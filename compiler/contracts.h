@@ -32,6 +32,7 @@ struct Contract {
   bool offered = false;         // other files may call it with this contract
   uint64_t importSlot = 0;      // the function is only `jmp [slot]`
   std::set<uint64_t> elided;    // saves and restores of registers it never uses otherwise
+  bool onlyEntry() const { return addressTaken && !called && !offered; }  // nobody uses the contract to call it
 };
 
 struct RegEffect { RegSet strong = 0, weak = 0, def = 0; };

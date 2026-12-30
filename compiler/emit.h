@@ -21,6 +21,7 @@ struct BuildOptions {
   std::string cpu = "cortex-x1";
   unsigned jobs = 0;
   bool dumpIr = false;
+  bool check = true;  // let LLVM verify what the lifter made
   // Objects that an earlier run with the same input left in outputDir are kept.
   bool resume = false;
   std::function<void(double)> progress;  // 0 to 1, called by any thread

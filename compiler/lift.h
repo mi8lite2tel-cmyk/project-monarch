@@ -15,6 +15,7 @@ struct LiftOptions {
   bool junk = false;       // fill registers that should not matter with a pattern instead of leaving them undefined
   bool holes = false;      // an unsupported instruction only stops the path that reaches it
   bool keepFlags = false;  // pass flags across function boundaries (tests only)
+  bool lines = true;       // give every ARM instruction the image offset of its x86 instruction as line number
   // Accesses seen with misaligned addresses: image offsets of instructions, and kinds of access
   // ("l4": load of 4 bytes, "s8": store of 8) in functions where the profile knows no more than that.
   std::set<uint64_t> misaligned;
@@ -41,6 +42,9 @@ struct LiftError : std::runtime_error {
 
 std::string functionName(uint64_t addr);  // void(GuestState*), for callers that do not know the function
 std::string bodyName(uint64_t addr);      // native signature derived from its contract
+// void(GuestState*, body): calls a body for callers that do not know its contract.
+std::string entryRoutineName(const Contract&);
+void emitEntryRoutine(llvm::Module&, const Contract&);
 llvm::GlobalVariable* imageSymbol(llvm::Module&);
 llvm::GlobalVariable* moduleSymbol(llvm::Module&);                   // the MonarchModule of this file
 llvm::Constant* distance(llvm::Constant* to, llvm::Constant* from);  // 32 bits, resolved by the linker

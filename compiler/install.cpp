@@ -247,6 +247,7 @@ InstallReport install(const std::vector<std::string>& programs, const InstallOpt
     b.program = true;
     b.outputDir = parts;
     b.resume = true;
+    b.check = b.lift.lines = false;  // for developers only
     b.progress = [&](double part) { tell(0.97 * part); };
     report.instructions += build(ElfImage(f.path), b).stats.instructions;
     link(parts, o.builtins, library + ".new");

@@ -13,6 +13,12 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Support/thread.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/ADCE.h>
+#include <llvm/Transforms/Scalar/DeadStoreElimination.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 
 #include <malloc.h>
 
@@ -36,26 +42,45 @@ std::unique_ptr<TargetMachine> makeTarget(const BuildOptions& o) {
   return std::unique_ptr<TargetMachine>(t->createTargetMachine(o.triple, o.cpu, "+reserve-x18", {}, Reloc::PIC_, {}, CodeGenOptLevel::Default));
 }
 
-void compile(Module& m, TargetMachine& tm, const std::string& path, bool dumpIr) {
+// The compiler of the program has optimised this code already. What is left to do
+// comes from the translation: addresses that are calculated twice, values that pass
+// through GuestState or the x86 stack, conditions made of flags. The usual -O2 took
+// three times as long and made programs less than 1% faster.
+FunctionPassManager passes() {
+  FunctionPassManager pm;
+  auto combine = [&] { pm.addPass(InstCombinePass()); };
+  pm.addPass(EarlyCSEPass(true));
+  combine();
+  pm.addPass(SimplifyCFGPass());
+  pm.addPass(GVNPass());
+  pm.addPass(DSEPass());
+  combine();
+  pm.addPass(SimplifyCFGPass());
+  pm.addPass(ADCEPass());
+  return pm;
+}
+
+void compile(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o) {
   m.setTargetTriple(tm.getTargetTriple().str());
   m.setDataLayout(tm.createDataLayout());
-  std::string why;
-  raw_string_ostream os(why);
-  if (verifyModule(m, &os)) throw std::runtime_error("internal error, invalid IR: " + why);
+  if (std::string why; o.check) {
+    raw_string_ostream os(why);
+    if (verifyModule(m, &os)) throw std::runtime_error("internal error, invalid IR: " + why);
+  }
 
   LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
   PassBuilder pb(&tm);
   pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam); pb.registerLoopAnalyses(lam);
   pb.crossRegisterProxies(lam, fam, cam, mam);
-  pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2).run(m, mam);
+  createModuleToFunctionPassAdaptor(passes()).run(m, mam);
 
   std::error_code ec;
-  if (dumpIr) { raw_fd_ostream ir(path + ".ll", ec); m.print(ir, nullptr); }
+  if (o.dumpIr) { raw_fd_ostream ir(path + ".ll", ec); m.print(ir, nullptr); }
   // Under its real name only when it is complete: a phone may stop the app at any moment.
   raw_fd_ostream out(path + ".new", ec, sys::fs::OF_None);
   if (ec) throw std::runtime_error("cannot write " + path);
   legacy::PassManager pm;
-  if (tm.addPassesToEmitFile(pm, out, nullptr, CodeGenFileType::ObjectFile)) throw std::runtime_error("target cannot emit objects");
+  if (tm.addPassesToEmitFile(pm, out, nullptr, CodeGenFileType::ObjectFile, !o.check)) throw std::runtime_error("target cannot emit objects");
   pm.run(m);
   out.close();
   if (out.has_error() || sys::fs::rename(path + ".new", path)) throw std::runtime_error("cannot write " + path);
@@ -363,6 +388,9 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
     LiftStats st;
     if (n == chunks) {
       emitData(m, img, entries, contracts, o.program);
+      std::set<std::string> made;
+      for (auto& [a, k] : contracts.functions)
+        if (k.proven && k.addressTaken && !k.onlyEntry() && made.insert(entryRoutineName(k)).second) emitEntryRoutine(m, k);
     } else {
       for (size_t i = n * kChunk; i < std::min(emitted.size(), (n + 1) * kChunk); i++) {
         uint64_t a = emitted[i];
@@ -392,7 +420,7 @@ BuildReport build(const ElfImage& img, const BuildOptions& o) {
         fn.eraseFromParent();
       }
     }
-    if (!o.outputDir.empty()) compile(m, *tm, object, o.dumpIr);
+    if (!o.outputDir.empty()) compile(m, *tm, object, o);
     count();
     std::lock_guard g(mu);
     rep.stats += st;

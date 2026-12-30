@@ -5,7 +5,11 @@
 #include <llvm/IR/IntrinsicsAArch64.h>
 #include <llvm/IR/MDBuilder.h>
 
+#include <array>
+#include <deque>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "../runtime/guest_state.h"
 
@@ -77,6 +81,23 @@ int conditionOf(ZydisMnemonic m) {
   }
 }
 
+// Arguments keep the System V order, so forwarded ones tend to stay in place.
+constexpr int kOrder[16] = {G_RDI, G_RSI, G_RDX, G_RCX, 8, 9, G_RSP, G_RAX, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15};
+constexpr int kReturnOrder[16] = {G_RAX, G_RDX, G_RCX, G_RSI, G_RDI, 8, 9, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15, G_RSP};
+
+FunctionType* bodyType(LLVMContext& c, const Contract& k) {
+  Type *i64 = Type::getInt64Ty(c), *vec = FixedVectorType::get(i64, 2);
+  SmallVector<Type*, 16> args{PointerType::getUnqual(c)}, rets;
+  for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(i64);
+  for (int r : kReturnOrder) if (r != G_RSP && k.out & gprBit(r)) rets.push_back(i64);
+  for (int r = 0; r < 16; r++) {
+    if (k.in & xmmBit(r)) args.push_back(vec);
+    if (k.out & xmmBit(r)) rets.push_back(vec);
+  }
+  Type* ret = rets.empty() ? Type::getVoidTy(c) : rets.size() == 1 ? rets[0] : (Type*)StructType::get(c, rets);
+  return FunctionType::get(ret, args, false);
+}
+
 class Lifter {
  public:
   Lifter(Module& m, const ElfImage& img, const Function& f, const Contracts& all, const LiftOptions& o, LiftStats& st)
@@ -93,7 +114,7 @@ class Lifter {
   [[noreturn]] void unsupported() { throw LiftError(ZydisMnemonicGetString(in->d.mnemonic), in->addr); }
 
   // ---- guest state
-  Value* field(size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), state, off); }
+  Value* field(size_t off);
   void spill(RegSet which = ~0u);
   void reload(RegSet which = ~0u);
   void forget(RegSet which);  // values nobody may look at
@@ -102,8 +123,28 @@ class Lifter {
   void storeFlagsWord();
   Value* flagsWord();
   void setFlags(Value* word, int which);
-  Value* gprRead(int i) { return b.CreateLoad(iN(64), gpr[i]); }
-  void gprWrite(int i, Value* v) { b.CreateStore(v, gpr[i]); }
+  Value* gprRead(int i) { return get(i); }
+  void gprWrite(int i, Value* v) { set(i, v); }
+  Value* xmmRead(int i) { return get(16 + i); }
+  void xmmWrite(int i, Value* v) { set(16 + i, v); }
+
+  // ---- values of registers and flags, see "values" below
+  enum Cell { cf = 32, pf, af, zf, sf, of, kCells };  // 0-15 general registers, 16-31 vector registers
+  struct Later {  // a flag that is computed when somebody reads it
+    struct Def { Value* v = nullptr; const Later* later = nullptr; explicit operator bool() const { return v || later; } };
+    enum Kind { Zero, Equal, Negative, Parity, Carry4, Below, AddOverflow, SubOverflow, Bit, FloatEqual, FloatBelow, Unordered, Choice, Differ } kind;
+    Value *a = nullptr, *x = nullptr, *r = nullptr;
+    Def yes = {}, no = {};
+  };
+  using Def = Later::Def;
+  using Defs = std::array<Def, kCells>;
+  Type* typeOf(int cell) { return cell < 16 ? iN(64) : cell < 32 ? (Type*)vecTy(iN(64)) : b.getInt1Ty(); }
+  void set(int cell, Value* v) { (*here())[cell] = {v, nullptr}; }
+  Value* get(int cell);
+  Defs* here();
+  Def find(int cell, BasicBlock* bb);
+  Value* compute(const Def& d, IRBuilder<>& at);
+  void connect();
   Value* readReg(ZydisRegister r);
   void writeReg(ZydisRegister r, Value* v);
 
@@ -134,12 +175,15 @@ class Lifter {
   bool isReg(int i) { return op(i).type == ZYDIS_OPERAND_TYPE_REGISTER; }
 
   // ---- flags
-  void setFlag(AllocaInst* fl, Value* v) { b.CreateStore(v, fl); cmp = {}; }
-  Value* getFlag(AllocaInst* fl) { return b.CreateLoad(b.getInt1Ty(), fl); }
+  void setFlag(int fl, Value* v) { set(fl, v); cmp = {}; }
+  void setFlag(int fl, const Def& d) { (*here())[fl] = d; cmp = {}; }
+  void setFlag(int fl, const Later& how) { setFlag(fl, later(how)); }
+  Def later(const Later& how) { return {nullptr, &laters.emplace_back(how)}; }
+  Value* getFlag(int fl) { return get(fl); }
   Value* zero(Value* v) { return b.CreateIsNull(v); }
   Value* negative(Value* v) { return b.CreateICmpSLT(v, Constant::getNullValue(v->getType())); }
   void setSZP(Value* r);
-  void setAF(Value* a, Value* x, Value* r) { setFlag(af, b.CreateTrunc(b.CreateLShr(b.CreateXor(b.CreateXor(a, x), r), 4), b.getInt1Ty())); }
+  void setAF(Value* a, Value* x, Value* r) { setFlag(af, {Later::Carry4, a, x, r}); }
   void flagsLogic(Value* r);
   Value* add(Value* a, Value* x, Value* carry);
   Value* sub(Value* a, Value* x, Value* borrow);
@@ -153,13 +197,13 @@ class Lifter {
   void systemCall();
   void trap(uint32_t kind);
   void trapIf(Value* cond, uint32_t kind);
-  FunctionType* bodyType(const Contract& k);
+  FunctionType* bodyType(const Contract& k) { return monarch::bodyType(c, k); }
   FunctionCallee body(uint64_t a, const Contract& k);
   void callBody(FunctionCallee to, const Contract& k);
   void callUnknown(Value* target, std::optional<uint64_t> address, Value* back, uint64_t slot = 0);
   void callExpected(Value* target, const Contract& k, Value* back, uint64_t slot);
   void leave();
-  void emitEntry(llvm::Function* bodyFn);
+  void leaveEntry(Value* sp);
   DISubprogram* describe(llvm::Function*);
   void call(const Insn& i);
   void leaveTo(uint64_t target);
@@ -169,7 +213,10 @@ class Lifter {
   }
 
   void collectRegisters();
-  void at(const Insn& i) { in = &i; b.SetCurrentDebugLocation(DILocation::get(c, unsigned(i.addr - img.base()), 0, scope)); }
+  void at(const Insn& i) {
+    in = &i;
+    if (scope) b.SetCurrentDebugLocation(DILocation::get(c, unsigned(i.addr - img.base()), 0, scope));
+  }
   void instruction(const Insn& i);
   bool integer();
   bool shifts();
@@ -192,6 +239,8 @@ class Lifter {
   const Function& f;
   const Contracts& all;
   const Contract* own;  // null: the function keeps all registers in GuestState between calls
+  bool direct = false;  // with a contract, but only unknown callers: its body is the entry for them
+  Value* entryStack = nullptr;  // of a direct function: where its return address is
   const LiftOptions& opt;
   LiftStats& st;
   llvm::Function* fn = nullptr;
@@ -199,14 +248,136 @@ class Lifter {
   const Insn* in = nullptr;
   Value* resumeStack = nullptr;  // rsp before the current call
   BasicBlock* left = nullptr;    // see leftByException()
+  std::map<uint64_t, BasicBlock*> closedPads;  // see landing()
   DISubprogram* scope = nullptr;
-  AllocaInst *gpr[16] = {}, *xmm[16] = {};
   bool usesGpr[16] = {}, usesXmm[16] = {};
-  AllocaInst *cf = nullptr, *pf = nullptr, *af = nullptr, *zf = nullptr, *sf = nullptr, *of = nullptr;
+  std::unordered_map<BasicBlock*, Defs> defs;  // at the end of each block, as far as it is written
+  std::deque<Later> laters;
+  std::vector<std::pair<PHINode*, int>> open;  // their operands are filled in by connect()
+  BasicBlock* current = nullptr;               // the block `currentDefs` belongs to
+  Defs* currentDefs = nullptr;
+  std::map<std::pair<BasicBlock*, size_t>, Value*> fields;
   bool backward = false;  // the direction flag: std only counts until the end of its block
   Compare cmp;  // operands of the last cmp/sub while its flags are current
   std::map<uint64_t, BasicBlock*> blocks;
+  std::unordered_set<BasicBlock*> joins;  // blocks of the x86 code: what leads to them is known at the end
 };
+
+// ===== values =====
+
+// Registers and flags become SSA values while the code is read (Braun et al.,
+// "Simple and Efficient Construction of Static Single Assignment Form", 2013).
+// Nothing is made for a register or flag that nobody reads. Most flags are of
+// that kind, and removing them later took most of the time of a translation.
+
+Lifter::Defs* Lifter::here() {
+  if (auto* bb = b.GetInsertBlock(); bb != current) {
+    current = bb;
+    currentDefs = &defs[bb];
+  }
+  return currentDefs;
+}
+
+Value* Lifter::field(size_t off) {
+  auto make = [&] { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), state, off); };
+  if (b.GetInsertPoint() != b.GetInsertBlock()->end()) return make();
+  Value*& at = fields[{b.GetInsertBlock(), off}];
+  if (!at) at = make();
+  return at;
+}
+
+Value* Lifter::get(int cell) {
+  Def& d = (*here())[cell];
+  if (!d) {
+    Def found = find(cell, b.GetInsertBlock());
+    d = found;
+  }
+  if (!d.v) d = {compute(d, b), nullptr};
+  return d.v;
+}
+
+// What the cell holds at the end of the block, for the current block: now.
+Lifter::Def Lifter::find(int cell, BasicBlock* bb) {
+  SmallVector<Defs*, 8> way;
+  Def d;
+  for (;;) {
+    Defs& at = defs[bb];
+    if ((d = at[cell])) break;
+    way.push_back(&at);
+    BasicBlock* from = joins.count(bb) ? nullptr : bb->getSinglePredecessor();
+    if (!from) {
+      auto* phi = PHINode::Create(typeOf(cell), 2, "", bb->begin());
+      open.push_back({phi, cell});
+      d = {phi, nullptr};
+      break;
+    }
+    bb = from;
+  }
+  for (Defs* at : way) (*at)[cell] = d;
+  return d;
+}
+
+Value* Lifter::compute(const Def& d, IRBuilder<>& at) {
+  if (d.v) return d.v;
+  const Later& l = *d.later;
+  auto below0 = [&](Value* v) { return at.CreateICmpSLT(v, Constant::getNullValue(v->getType())); };
+  switch (l.kind) {
+    case Later::Zero: return at.CreateIsNull(l.r);
+    case Later::Equal: return at.CreateICmpEQ(l.a, l.x);
+    case Later::Negative: return below0(l.r);
+    case Later::Parity: return at.CreateNot(at.CreateTrunc(at.CreateUnaryIntrinsic(Intrinsic::ctpop, at.CreateTrunc(l.r, at.getInt8Ty())), at.getInt1Ty()));
+    case Later::Carry4: return at.CreateTrunc(at.CreateLShr(at.CreateXor(at.CreateXor(l.a, l.x), l.r), 4), at.getInt1Ty());
+    case Later::Below: return at.CreateICmpULT(l.a, l.x);
+    case Later::AddOverflow: return below0(at.CreateAnd(at.CreateXor(l.a, l.r), at.CreateXor(l.x, l.r)));
+    case Later::SubOverflow: return below0(at.CreateAnd(at.CreateXor(l.a, l.x), at.CreateXor(l.a, l.r)));
+    case Later::Bit: return at.CreateTrunc(at.CreateLShr(l.a, l.x), at.getInt1Ty());
+    case Later::FloatEqual: return at.CreateFCmpUEQ(l.a, l.x);
+    case Later::FloatBelow: return at.CreateFCmpULT(l.a, l.x);
+    case Later::Unordered: return at.CreateFCmpUNO(l.a, l.x);
+    case Later::Differ: {
+      Value* first = compute(l.yes, at);
+      return at.CreateXor(first, compute(l.no, at));
+    }
+    case Later::Choice: {
+      Value* yes = compute(l.yes, at);
+      return at.CreateSelect(l.a, yes, compute(l.no, at));
+    }
+  }
+  llvm_unreachable("kind of flag");
+}
+
+// All blocks are complete now: fills in where the values of each join come from.
+void Lifter::connect() {
+  for (size_t i = 0; i < open.size(); i++) {  // grows on the way
+    auto [phi, cell] = open[i];
+    for (BasicBlock* from : predecessors(phi->getParent())) {
+      Def d = find(cell, from);
+      if (!d.v) {
+        IRBuilder<> end(from->getTerminator());
+        d = {compute(d, end), nullptr};
+        defs[from][cell] = d;
+      }
+      phi->addIncoming(d.v, from);
+    }
+  }
+  // Most registers are the same on all ways into a block.
+  std::vector<PHINode*> todo;
+  std::unordered_set<PHINode*> gone;
+  for (auto& [phi, cell] : open) todo.push_back(phi);
+  while (!todo.empty()) {
+    PHINode* phi = todo.back();
+    todo.pop_back();
+    if (gone.count(phi)) continue;
+    Value* same = nullptr;
+    bool differ = false;
+    for (Value* v : phi->incoming_values()) if (v != phi) { differ |= same && v != same; same = v; }
+    if (differ) continue;
+    for (User* u : phi->users()) if (auto* other = dyn_cast<PHINode>(u); other && other != phi) todo.push_back(other);
+    phi->replaceAllUsesWith(same ? same : UndefValue::get(phi->getType()));
+    gone.insert(phi);
+  }
+  for (PHINode* phi : gone) phi->eraseFromParent();
+}
 
 // ===== state =====
 
@@ -244,7 +415,7 @@ void Lifter::setFlags(Value* w, int which) {
 void Lifter::spill(RegSet which) {
   for (int i = 0; i < 16; i++) {
     if (usesGpr[i] && which & gprBit(i)) b.CreateStore(gprRead(i), field(offsetof(GuestState, gpr) + 8 * i));
-    if (usesXmm[i] && which & xmmBit(i)) b.CreateAlignedStore(b.CreateLoad(vecTy(iN(64)), xmm[i]), field(offsetof(GuestState, xmm) + 16 * i), Align(16));
+    if (usesXmm[i] && which & xmmBit(i)) b.CreateAlignedStore(xmmRead(i), field(offsetof(GuestState, xmm) + 16 * i), Align(16));
   }
   if (opt.keepFlags) storeFlagsWord();
 }
@@ -252,7 +423,7 @@ void Lifter::spill(RegSet which) {
 void Lifter::reload(RegSet which) {
   for (int i = 0; i < 16; i++) {
     if (usesGpr[i] && which & gprBit(i)) gprWrite(i, b.CreateLoad(iN(64), field(offsetof(GuestState, gpr) + 8 * i)));
-    if (usesXmm[i] && which & xmmBit(i)) b.CreateStore(b.CreateAlignedLoad(vecTy(iN(64)), field(offsetof(GuestState, xmm) + 16 * i), Align(16)), xmm[i]);
+    if (usesXmm[i] && which & xmmBit(i)) xmmWrite(i, b.CreateAlignedLoad(vecTy(iN(64)), field(offsetof(GuestState, xmm) + 16 * i), Align(16)));
   }
   if (opt.keepFlags) setFlags(loadFlagsWord(), ~0);
 }
@@ -391,7 +562,7 @@ Value* Lifter::readVec(const Operand& o, Type* elem) {
   if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) {
     int x = xmmOf(o.reg.value);
     if (x < 0) unsupported();
-    return b.CreateBitCast(b.CreateLoad(vecTy(iN(64)), xmm[x]), vecTy(elem));
+    return b.CreateBitCast(xmmRead(x), vecTy(elem));
   }
   if (o.size != 128) unsupported();
   return b.CreateBitCast(load(address(o), vecTy(iN(64)), classOf(o)), vecTy(elem));
@@ -402,7 +573,7 @@ void Lifter::writeVec(const Operand& o, Value* v) {
   if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) {
     int x = xmmOf(o.reg.value);
     if (x < 0) unsupported();
-    b.CreateStore(v, xmm[x]);
+    xmmWrite(x, v);
   } else {
     store(address(o), v, classOf(o));
   }
@@ -421,10 +592,9 @@ void Lifter::writeLow(const Operand& o, Value* s) {
 // ===== flags =====
 
 void Lifter::setSZP(Value* r) {
-  setFlag(zf, zero(r));
-  setFlag(sf, negative(r));
-  Value* n = b.CreateUnaryIntrinsic(Intrinsic::ctpop, b.CreateTrunc(r, b.getInt8Ty()));
-  setFlag(pf, b.CreateNot(b.CreateTrunc(n, b.getInt1Ty())));
+  setFlag(zf, {Later::Zero, nullptr, nullptr, r});
+  setFlag(sf, {Later::Negative, nullptr, nullptr, r});
+  setFlag(pf, {Later::Parity, nullptr, nullptr, r});
 }
 
 void Lifter::flagsLogic(Value* r) {
@@ -435,33 +605,31 @@ void Lifter::flagsLogic(Value* r) {
 }
 
 Value* Lifter::add(Value* a, Value* x, Value* carry) {
-  Value* r = b.CreateAdd(a, x);
-  Value* co = b.CreateICmpULT(r, a);
+  Value *r = b.CreateAdd(a, x), *co = nullptr;
   if (carry) {
     Value* r2 = b.CreateAdd(r, b.CreateZExt(carry, r->getType()));
-    co = b.CreateOr(co, b.CreateICmpULT(r2, r));
+    co = b.CreateOr(b.CreateICmpULT(r, a), b.CreateICmpULT(r2, r));
     r = r2;
   }
   setSZP(r);
   setAF(a, x, r);
-  setFlag(cf, co);
-  setFlag(of, negative(b.CreateAnd(b.CreateXor(a, r), b.CreateXor(x, r))));
+  if (co) setFlag(cf, co); else setFlag(cf, {Later::Below, r, a});
+  setFlag(of, {Later::AddOverflow, a, x, r});
   return r;
 }
 
 Value* Lifter::sub(Value* a, Value* x, Value* borrow) {
-  Value* r = b.CreateSub(a, x);
-  Value* co = b.CreateICmpULT(a, x);
+  Value *r = b.CreateSub(a, x), *co = nullptr;
   if (borrow) {
     Value* r2 = b.CreateSub(r, b.CreateZExt(borrow, r->getType()));
-    co = b.CreateOr(co, b.CreateICmpULT(r, r2));
+    co = b.CreateOr(b.CreateICmpULT(a, x), b.CreateICmpULT(r, r2));
     r = r2;
   }
   setSZP(r);
-  if (!borrow) setFlag(zf, b.CreateICmpEQ(a, x));
+  if (!borrow) setFlag(zf, {Later::Equal, a, x});
   setAF(a, x, r);
-  setFlag(cf, co);
-  setFlag(of, negative(b.CreateAnd(b.CreateXor(a, x), b.CreateXor(a, r))));
+  if (co) setFlag(cf, co); else setFlag(cf, {Later::Below, a, x});
+  setFlag(of, {Later::SubOverflow, a, x, r});
   if (!borrow) cmp = {a, x};
   return r;
 }
@@ -514,26 +682,11 @@ Value* Lifter::missing(Type* t) {
 void Lifter::forget(RegSet which) {
   for (int i = 0; i < 16; i++) {
     if (usesGpr[i] && i != G_RSP && which & gprBit(i)) gprWrite(i, missing(iN(64)));
-    if (usesXmm[i] && which & xmmBit(i)) b.CreateStore(missing(vecTy(iN(64))), xmm[i]);
+    if (usesXmm[i] && which & xmmBit(i)) xmmWrite(i, missing(vecTy(iN(64))));
   }
 }
 
-// Arguments keep the System V order, so forwarded ones tend to stay in place.
-constexpr int kOrder[16] = {G_RDI, G_RSI, G_RDX, G_RCX, 8, 9, G_RSP, G_RAX, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15};
 constexpr int kKept[6] = {G_RBX, G_RBP, 12, 13, 14, 15};  // see leftByException()
-constexpr int kReturnOrder[16] = {G_RAX, G_RDX, G_RCX, G_RSI, G_RDI, 8, 9, 10, 11, G_RBX, G_RBP, 12, 13, 14, 15, G_RSP};
-
-FunctionType* Lifter::bodyType(const Contract& k) {
-  SmallVector<Type*, 16> args{b.getPtrTy()}, rets;
-  for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(iN(64));
-  for (int r : kReturnOrder) if (r != G_RSP && k.out & gprBit(r)) rets.push_back(iN(64));
-  for (int r = 0; r < 16; r++) {
-    if (k.in & xmmBit(r)) args.push_back(vecTy(iN(64)));
-    if (k.out & xmmBit(r)) rets.push_back(vecTy(iN(64)));
-  }
-  Type* ret = rets.empty() ? b.getVoidTy() : rets.size() == 1 ? rets[0] : (Type*)StructType::get(c, rets);
-  return FunctionType::get(ret, args, false);
-}
 
 FunctionCallee Lifter::body(uint64_t a, const Contract& k) {
   auto callee = m.getOrInsertFunction(bodyName(a), bodyType(k));
@@ -550,7 +703,7 @@ FunctionCallee Lifter::body(uint64_t a, const Contract& k) {
 void Lifter::callBody(FunctionCallee to, const Contract& k) {
   SmallVector<Value*, 16> args{state};
   for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(gprRead(r));
-  for (int r = 0; r < 16; r++) if (k.in & xmmBit(r)) args.push_back(b.CreateLoad(vecTy(iN(64)), xmm[r]));
+  for (int r = 0; r < 16; r++) if (k.in & xmmBit(r)) args.push_back(xmmRead(r));
   if (opt.keepFlags) storeFlagsWord();
   auto* ci = callOut(to, args);
   ci->addParamAttr(0, Attribute::SwiftSelf);
@@ -558,7 +711,7 @@ void Lifter::callBody(FunctionCallee to, const Contract& k) {
   unsigned n = 0, total = popcount(k.out & ~gprBit(G_RSP));
   auto next = [&]() -> Value* { return total == 1 ? (Value*)ci : b.CreateExtractValue(ci, n++); };
   for (int r : kReturnOrder) if (r != G_RSP && k.out & gprBit(r)) gprWrite(r, next());
-  for (int r = 0; r < 16; r++) if (k.out & xmmBit(r)) b.CreateStore(next(), xmm[r]);
+  for (int r = 0; r < 16; r++) if (k.out & xmmBit(r)) xmmWrite(r, next());
   if (opt.keepFlags) reload(0);
   cmp = {};
 }
@@ -617,9 +770,14 @@ void Lifter::callUnknown(Value* target, std::optional<uint64_t> address, Value* 
 
 void Lifter::leave() {
   if (opt.keepFlags) storeFlagsWord();
+  if (direct) {
+    spill(own->out & ~gprBit(G_RSP));
+    leaveEntry(entryStack);
+    return;
+  }
   SmallVector<Value*, 16> v;
   for (int r : kReturnOrder) if (r != G_RSP && own->out & gprBit(r)) v.push_back(gprRead(r));
-  for (int r = 0; r < 16; r++) if (own->out & xmmBit(r)) v.push_back(b.CreateLoad(vecTy(iN(64)), xmm[r]));
+  for (int r = 0; r < 16; r++) if (own->out & xmmBit(r)) v.push_back(xmmRead(r));
   if (v.empty()) b.CreateRetVoid();
   else if (v.size() == 1) b.CreateRet(v[0]);
   else b.CreateAggregateRet(v.data(), v.size());
@@ -643,6 +801,9 @@ CallBase* Lifter::callOut(FunctionCallee to, ArrayRef<Value*> args) {
 BasicBlock* Lifter::landing(uint64_t pad) {
   uint64_t call = in->next();
   const Range* part = img.unwindRange(call - 1);
+  // The personality routine finds nothing for such a call, whichever it is, and ends the program.
+  BasicBlock** closed = pad ? nullptr : &closedPads[part->start];
+  if (closed && *closed) return *closed;
   const Handlers& h = *img.handlers(part->start);
   auto* module = moduleSymbol(m);
   auto rel = [&](uint64_t a) { return b.getInt32(uint32_t(a - img.base())); };
@@ -656,6 +817,7 @@ BasicBlock* Lifter::landing(uint64_t pad) {
 
   IRBuilderBase::InsertPointGuard guard(b);
   auto* bb = BasicBlock::Create(c, "unwind", fn);
+  if (closed) *closed = bb;
   b.SetInsertPoint(bb);
   auto* lp = b.CreateLandingPad(StructType::get(c, {b.getPtrTy(), i32}), 1);
   lp->addClause(site);
@@ -799,10 +961,7 @@ void Lifter::leaveTo(uint64_t target) {
     // This function stayed in GuestState form, the target has no such entry.
     callBody(body(target, *k), *k);
     spill();
-    Value* sp = gprRead(G_RSP);
-    b.CreateStore(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), field(offsetof(GuestState, rip)));
-    b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), field(offsetof(GuestState, gpr) + 8 * G_RSP));
-    b.CreateRetVoid();
+    leaveEntry(gprRead(G_RSP));
     return;
   }
   auto* ci = b.CreateCall(external(functionName(target).c_str(), {b.getPtrTy()}), {state});
@@ -817,32 +976,11 @@ void Lifter::leaveIndirect(Value* target) {
   b.CreateRetVoid();
 }
 
-// Entry for callers that do not know the function: registers are in GuestState
-// and the return address is on the guest stack.
-void Lifter::emitEntry(llvm::Function* bodyFn) {
-  auto callee = m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
-  auto* e = cast<llvm::Function>(callee.getCallee());
-  e->setVisibility(GlobalValue::HiddenVisibility);
-  e->setUWTableKind(UWTableKind::Sync);
-  b.SetInsertPoint(BasicBlock::Create(c, "", e));
-  describe(e);  // the body is often inlined here and would lose its line numbers
-  Value* s = e->getArg(0);
-  auto at = [&](size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, off); };
-  auto g = [&](int r) { return at(offsetof(GuestState, gpr) + 8 * r); };
-  auto x = [&](int r) { return at(offsetof(GuestState, xmm) + 16 * r); };
-  SmallVector<Value*, 16> args{s};
-  for (int r : kOrder) if (own->in & gprBit(r)) args.push_back(b.CreateLoad(iN(64), g(r)));
-  for (int r = 0; r < 16; r++) if (own->in & xmmBit(r)) args.push_back(b.CreateAlignedLoad(vecTy(iN(64)), x(r), Align(16)));
-  Value* sp = b.CreateLoad(iN(64), g(G_RSP));
-  auto* ci = b.CreateCall(bodyFn, args);
-  ci->addParamAttr(0, Attribute::SwiftSelf);
-  if (own->offered) ci->setIsNoInline();  // most callers use the body, a second copy is not worth it
-  unsigned n = 0, total = popcount(own->out & ~gprBit(G_RSP));
-  auto next = [&]() -> Value* { return total == 1 ? (Value*)ci : b.CreateExtractValue(ci, n++); };
-  for (int r : kReturnOrder) if (r != G_RSP && own->out & gprBit(r)) b.CreateStore(next(), g(r));
-  for (int r = 0; r < 16; r++) if (own->out & xmmBit(r)) b.CreateAlignedStore(next(), x(r), Align(16));
-  b.CreateStore(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), at(offsetof(GuestState, rip)));
-  b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), g(G_RSP));
+// Back to a caller that knows nothing: it finds the registers in GuestState,
+// and the return address leaves the guest stack.
+void Lifter::leaveEntry(Value* sp) {
+  b.CreateStore(b.CreateAlignedLoad(iN(64), b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), field(offsetof(GuestState, rip)));
+  b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), field(offsetof(GuestState, gpr) + 8 * G_RSP));
   b.CreateRetVoid();
 }
 
@@ -1166,41 +1304,53 @@ bool Lifter::shifts() {
   auto& co = op(dbl ? 2 : 1);
   Value* n = co.type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? (Value*)b.getInt64(co.imm.value.u) : b.CreateZExt(read(co), iN(64));
   n = b.CreateAnd(n, w == 64 ? 63 : 31);
-  Value *v = read(op(0)), *none = zero(n), *r, *out, *ov;
-  auto bitAt = [&](Value* x, Value* i) { return b.CreateTrunc(b.CreateLShr(x, b.CreateAnd(i, 63)), b.getInt1Ty()); };
+  Value *v = read(op(0)), *none = zero(n), *r;
+  Def out, ov;
+  auto bitAt = [&](Value* x, Value* i) { return later({Later::Bit, x, b.CreateAnd(i, 63)}); };
+  auto top = [&](Value* x) { return later({Later::Negative, nullptr, nullptr, x}); };
+  auto differ = [&](Def a, Def x) { return later({Later::Differ, nullptr, nullptr, nullptr, a, x}); };
+  const Def no = {b.getFalse(), nullptr};
   Value* before = b.CreateSub(n, b.getInt64(1));
   if (mn == M(SHL)) {
     Value* x = b.CreateZExt(v, iN(64));
     r = b.CreateTrunc(b.CreateShl(x, n), iN(w));
-    out = b.CreateAnd(b.CreateICmpULE(n, b.getInt64(w)), bitAt(x, b.CreateSub(b.getInt64(w), n)));
-    ov = b.CreateXor(negative(r), out);
+    out = later({Later::Choice, b.CreateICmpULE(n, b.getInt64(w)), nullptr, nullptr, bitAt(x, b.CreateSub(b.getInt64(w), n)), no});
+    ov = differ(top(r), out);
   } else if (mn == M(SHR) || mn == M(SAR)) {
     bool s = mn == M(SAR);
     Value* x = s ? b.CreateSExt(v, iN(64)) : b.CreateZExt(v, iN(64));
     r = b.CreateTrunc(s ? b.CreateAShr(x, n) : b.CreateLShr(x, n), iN(w));
     out = bitAt(x, before);
-    ov = s ? b.getFalse() : negative(v);
+    ov = s ? no : top(v);
   } else if (dbl) {
     Value *o = read(op(1)), *nn = b.CreateTrunc(n, iN(w));
     bool left = mn == M(SHLD);
     r = left ? b.CreateIntrinsic(iN(w), Intrinsic::fshl, {v, o, nn}) : b.CreateIntrinsic(iN(w), Intrinsic::fshr, {o, v, nn});
     out = bitAt(b.CreateZExt(v, iN(64)), left ? b.CreateSub(b.getInt64(w), n) : before);
-    ov = b.CreateXor(negative(r), negative(v));
+    ov = differ(top(r), top(v));
   } else {
     bool left = mn == M(ROL);
     Value* nn = b.CreateTrunc(n, iN(w));
     r = b.CreateIntrinsic(iN(w), left ? Intrinsic::fshl : Intrinsic::fshr, {v, v, nn});
-    out = left ? b.CreateTrunc(r, b.getInt1Ty()) : negative(r);
-    ov = left ? b.CreateXor(negative(r), out) : b.CreateXor(negative(r), negative(b.CreateShl(r, 1)));
+    out = left ? later({Later::Bit, r, k(w, 0)}) : top(r);
+    ov = differ(top(r), left ? out : later({Later::Bit, r, k(w, w - 2)}));
   }
   write(op(0), r);
+  auto change = [&] {
+    if (mn != M(ROL) && mn != M(ROR)) { setSZP(r); setFlag(af, b.getFalse()); }
+    setFlag(cf, out);
+    setFlag(of, ov);
+  };
   // A shift by zero leaves every flag alone.
-  Value* old[] = {getFlag(cf), getFlag(of), getFlag(zf), getFlag(sf), getFlag(pf), getFlag(af)};
-  AllocaInst* fl[] = {cf, of, zf, sf, pf, af};
-  if (mn != M(ROL) && mn != M(ROR)) { setSZP(r); setFlag(af, b.getFalse()); }
-  setFlag(cf, out);
-  setFlag(of, ov);
-  for (int i = 0; i < 6; i++) setFlag(fl[i], b.CreateSelect(none, old[i], getFlag(fl[i])));
+  if (auto* known = dyn_cast<ConstantInt>(none)) {
+    if (known->isZero()) change();
+    return true;
+  }
+  Defs& now = *here();
+  std::array<Def, 6> old;
+  for (int i = 0; i < 6; i++) old[i] = now[cf + i] ? now[cf + i] : find(cf + i, b.GetInsertBlock());
+  change();
+  for (int i = 0; i < 6; i++) setFlag(cf + i, Later{Later::Choice, none, nullptr, nullptr, old[i], now[cf + i] ? now[cf + i] : old[i]});
   return true;
 }
 
@@ -1301,7 +1451,7 @@ bool Lifter::x87() {
     return true;
   };
   auto compareFlags = [&](int pops) {
-    b.CreateStore(b.getFalse(), of); b.CreateStore(b.getFalse(), sf); b.CreateStore(b.getFalse(), af);
+    for (int fl : {of, sf, af}) setFlag(fl, b.getFalse());
     Value* f = b.CreateZExt(b.CreateCall(external("monarch_x87_compare", {p, i32, i32, i32}, i32), {state, num(st[1]), num(pops), num(0)}), i64);
     for (auto [fl, bit] : {std::pair{cf, FLAG_CF}, {pf, FLAG_PF}, {zf, FLAG_ZF}}) setFlag(fl, b.CreateIsNotNull(b.CreateAnd(f, bit)));
     return true;
@@ -1472,7 +1622,7 @@ bool Lifter::sseFloat() {
     case M(UCOMISS): case M(COMISS): case M(UCOMISD): case M(COMISD): {
       Type* t = mn == M(UCOMISS) || mn == M(COMISS) ? f32 : f64;
       Value *a = readScalar(op(0), t), *x = readScalar(op(1), t);
-      setFlag(zf, b.CreateFCmpUEQ(a, x)); setFlag(cf, b.CreateFCmpULT(a, x)); setFlag(pf, b.CreateFCmpUNO(a, x));
+      setFlag(zf, {Later::FloatEqual, a, x}); setFlag(cf, {Later::FloatBelow, a, x}); setFlag(pf, {Later::Unordered, a, x});
       setFlag(of, b.getFalse()); setFlag(sf, b.getFalse()); setFlag(af, b.getFalse());
       return true;
     }
@@ -1655,7 +1805,7 @@ bool Lifter::sse4() {
       Value *a = b.CreateBitCast(readVec(op(0), i64), iN(128)), *x = b.CreateBitCast(readVec(op(1), i64), iN(128)), *zero = ConstantInt::get(iN(128), 0);
       setFlag(zf, b.CreateICmpEQ(b.CreateAnd(a, x), zero));
       setFlag(cf, b.CreateICmpEQ(b.CreateAnd(b.CreateNot(a), x), zero));
-      for (auto* fl : {of, sf, af, pf}) setFlag(fl, b.getFalse());
+      for (int fl : {of, sf, af, pf}) setFlag(fl, b.getFalse());
       return true;
     }
     case M(ROUNDPS): return done(rounded(readVec(op(1), f32))); case M(ROUNDPD): return done(rounded(readVec(op(1), f64)));
@@ -1828,7 +1978,8 @@ DISubprogram* Lifter::describe(llvm::Function* function) {
 
 llvm::Function* Lifter::run() {
   if (!f.error.empty()) throw LiftError(f.error, f.errorAt);
-  auto callee = own ? body(f.entry, *own) : m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
+  direct = own && own->onlyEntry();
+  auto callee = own && !direct ? body(f.entry, *own) : m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
   fn = cast<llvm::Function>(callee.getCallee());
   fn->setVisibility(GlobalValue::HiddenVisibility);
   fn->setUWTableKind(UWTableKind::Sync);  // exceptions walk the ARM stack
@@ -1839,29 +1990,28 @@ llvm::Function* Lifter::run() {
   collectRegisters();
   if (!all.functions.empty()) for (int r = 0; r < 16; r++) usesGpr[r] = usesXmm[r] = true;
 
-  scope = describe(fn);
+  if (opt.lines) scope = describe(fn);
 
   auto* entry = BasicBlock::Create(c, "entry", fn);
   b.SetInsertPoint(entry);
-  for (int i = 0; i < 16; i++) {
-    if (usesGpr[i]) gpr[i] = b.CreateAlloca(iN(64));
-    if (usesXmm[i]) xmm[i] = b.CreateAlloca(vecTy(iN(64)));
-  }
-  for (auto* fl : {&cf, &pf, &af, &zf, &sf, &of}) {
-    *fl = b.CreateAlloca(b.getInt1Ty());
-    b.CreateStore(b.getFalse(), *fl);
-  }
+  for (int cell = 0; cell < cf; cell++) set(cell, UndefValue::get(typeOf(cell)));
+  for (int fl : {cf, pf, af, zf, sf, of}) setFlag(fl, b.getFalse());
   if (own) {
     forget(~own->in);
-    unsigned n = 1;
-    for (int r : kOrder) if (own->in & gprBit(r)) gprWrite(r, fn->getArg(n++));
-    for (int r = 0; r < 16; r++) if (own->in & xmmBit(r)) b.CreateStore(fn->getArg(n++), xmm[r]);
+    if (direct) {
+      reload(own->in);
+      entryStack = own->in & gprBit(G_RSP) ? gprRead(G_RSP) : b.CreateLoad(iN(64), field(offsetof(GuestState, gpr) + 8 * G_RSP));
+    } else {
+      unsigned n = 1;
+      for (int r : kOrder) if (own->in & gprBit(r)) gprWrite(r, fn->getArg(n++));
+      for (int r = 0; r < 16; r++) if (own->in & xmmBit(r)) xmmWrite(r, fn->getArg(n++));
+    }
     if (!(own->in & gprBit(G_RSP))) gprWrite(G_RSP, missing(iN(64)));
     if (opt.keepFlags) reload(0);
   } else {
     reload();
   }
-  for (uint64_t a : f.leaders) if (f.insns.count(a)) blocks[a] = BasicBlock::Create(c, "", fn);
+  for (uint64_t a : f.leaders) if (f.insns.count(a)) joins.insert(blocks[a] = BasicBlock::Create(c, "", fn));
   if (!blocks.count(f.entry)) throw LiftError("no code");
   b.CreateBr(blocks[f.entry]);
   auto go = [&](uint64_t a) { auto it = blocks.find(a); return it == blocks.end() ? nullptr : it->second; };
@@ -1959,14 +2109,57 @@ llvm::Function* Lifter::run() {
       a = i.next();
     }
   }
-  if (own) {
-    if (own->addressTaken) emitEntry(fn);
-    if (!own->called && !own->offered) fn->setLinkage(GlobalValue::InternalLinkage);
+  connect();
+  if (own && own->addressTaken && !direct) {
+    // The way in for callers that do not know the contract. Most of its work is the
+    // same for all functions with the same registers, see emitEntryRoutine.
+    auto* entryFn = cast<llvm::Function>(m.getOrInsertFunction(functionName(f.entry), FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false)).getCallee());
+    entryFn->setVisibility(GlobalValue::HiddenVisibility);
+    entryFn->setUWTableKind(UWTableKind::Sync);
+    b.SetInsertPoint(BasicBlock::Create(c, "", entryFn));
+    b.SetCurrentDebugLocation({});
+    auto routine = external(entryRoutineName(*own).c_str(), {b.getPtrTy(), b.getPtrTy()});
+    cast<llvm::Function>(routine.getCallee())->setVisibility(GlobalValue::HiddenVisibility);
+    b.CreateCall(routine, {entryFn->getArg(0), fn})->setTailCall();
+    b.CreateRetVoid();
   }
   return fn;
 }
 
 }  // namespace
+
+std::string entryRoutineName(const Contract& k) {
+  char s[40];
+  snprintf(s, sizeof s, "monarch_enter_%x_%x", k.in, k.out & ~gprBit(G_RSP));
+  return s;
+}
+
+void emitEntryRoutine(Module& m, const Contract& k) {
+  auto& c = m.getContext();
+  IRBuilder<> b(c);
+  Type *i64 = b.getInt64Ty(), *vec = FixedVectorType::get(i64, 2);
+  auto* fn = llvm::Function::Create(FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getPtrTy()}, false), GlobalValue::ExternalLinkage, entryRoutineName(k), m);
+  fn->setVisibility(GlobalValue::HiddenVisibility);
+  fn->setUWTableKind(UWTableKind::Sync);
+  b.SetInsertPoint(BasicBlock::Create(c, "", fn));
+  Value* s = fn->getArg(0);
+  auto at = [&](size_t off) { return b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), s, off); };
+  auto g = [&](int r) { return at(offsetof(GuestState, gpr) + 8 * r); };
+  auto x = [&](int r) { return at(offsetof(GuestState, xmm) + 16 * r); };
+  SmallVector<Value*, 16> args{s};
+  for (int r : kOrder) if (k.in & gprBit(r)) args.push_back(b.CreateLoad(i64, g(r)));
+  for (int r = 0; r < 16; r++) if (k.in & xmmBit(r)) args.push_back(b.CreateAlignedLoad(vec, x(r), Align(16)));
+  Value* sp = b.CreateLoad(i64, g(G_RSP));
+  auto* ci = b.CreateCall(bodyType(c, k), fn->getArg(1), args);
+  ci->addParamAttr(0, Attribute::SwiftSelf);
+  unsigned n = 0, total = popcount(k.out & ~gprBit(G_RSP));
+  auto next = [&]() -> Value* { return total == 1 ? (Value*)ci : b.CreateExtractValue(ci, n++); };
+  for (int r : kReturnOrder) if (r != G_RSP && k.out & gprBit(r)) b.CreateStore(next(), g(r));
+  for (int r = 0; r < 16; r++) if (k.out & xmmBit(r)) b.CreateAlignedStore(next(), x(r), Align(16));
+  b.CreateStore(b.CreateAlignedLoad(i64, b.CreateIntToPtr(sp, b.getPtrTy()), Align(1)), at(offsetof(GuestState, rip)));
+  b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), g(G_RSP));
+  b.CreateRetVoid();
+}
 
 llvm::Function* liftFunction(Module& m, const ElfImage& img, const Function& f, const Contracts& all, const LiftOptions& o, LiftStats& st) {
   Lifter l(m, img, f, all, o, st);
