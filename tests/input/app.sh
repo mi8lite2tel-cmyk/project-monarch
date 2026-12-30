@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd); cd "$1"
 "$here/../app/build-phone.sh" phone 2> build.txt || { cat build.txt; exit 1; }
 rm -rf ./assets ./data; mkdir -p assets/game/root data
 cp player assets/game/root/player
-mkdir assets/game/modules; cp modules/*.so assets/game/modules/
+mkdir -p assets/game/modules/bridge; cp modules/*.so assets/game/modules/; cp modules/bridge/libudev.so.1 assets/game/modules/bridge/
 printf 'height 360\nset SDL_VIDEODRIVER=x11\nset SDL_AUDIODRIVER=dummy\nrun {game}/root/player\n' > assets/game/start
 (cd assets/game; echo test; find root modules -type f) > files.txt; mv files.txt assets/game/files
 

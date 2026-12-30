@@ -18,8 +18,9 @@ for v in 1 2; do  # aligned to 2 MB like the libraries of old linkers, which the
   gcc -O2 -fPIC -shared -Wl,-z,max-page-size=0x200000 -DVERSION=$v "$here/library.c" -o "version$v/liblibrary.so"
 done
 gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
+gcc -O2 -Wall -Wextra "$here/folders.c" -o folders
 "$here/../common/build-runner.sh" monarch-run
-LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries tails-gcc tails-fixed tails-clang version2/liblibrary.so > recompile.log
+LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries tails-gcc tails-fixed tails-clang folders version2/liblibrary.so > recompile.log
 mkdir -p root/moved; cp version2/liblibrary.so root/moved  # the ARM run finds it through MONARCH_ROOT
 failed=0
 # Only `watch`, written in assembly for this, may be left without a contract.
@@ -34,4 +35,12 @@ for p in exceptions threads system libraries tails-gcc tails-fixed tails-clang; 
     echo "$p: exit code $arm instead of $code"; diff "$p.expected" "$p.actual" | head -20; head -5 "$p.errors"; failed=1
   fi
 done
+mkdir -p own/home/steam steam/home/steam
+./folders "$PWD/own/home/steam" > folders.expected
+MONARCH_STEAM="$PWD/steam" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules ./folders /home/steam > folders.actual 2> folders.errors || true
+if cmp -s folders.expected folders.actual && diff -r own steam; then
+  echo "folders: settings and saves go to Steam's folder, all $(wc -l < folders.expected) lines match"
+else
+  echo "folders: something is different"; diff folders.expected folders.actual | head -20; head -5 folders.errors; failed=1
+fi
 exit $failed

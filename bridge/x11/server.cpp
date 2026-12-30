@@ -1,10 +1,11 @@
 // The core protocol of X11, as far as games need it. Requests and events are laid
 // out as in "X Window System Protocol", X Version 11. There is one screen with
-// 24-bit colour and no extensions but BIG-REQUESTS and MIT-SHM; libraries then use the core
-// protocol. The server also does what is left of a window manager: it gives the
+// 24-bit colour and one font. The extensions are BIG-REQUESTS, MIT-SHM, RANDR and, for other
+// processes, GLX; for everything else libraries use the core protocol. The server also does what is left of a window manager: it gives the
 // newest window the focus and makes windows fill the screen when they ask for it.
 #include "server.h"
 
+#include "font.h"
 #include "glx.h"
 
 #include <errno.h>
@@ -23,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -211,7 +213,9 @@ class Server {
   uint32_t nextIds = kFirstClient;
   std::map<uint32_t, Window> windows;
   std::map<uint32_t, Picture> pixmaps;
-  std::map<uint32_t, uint32_t> foregrounds;  // of graphics contexts
+  struct Colours { uint32_t front = 0, back = 0xffffff; };
+  std::map<uint32_t, Colours> colours;  // of graphics contexts
+  std::set<std::string> said;           // texts of the game that are in the log
   struct Shared { std::shared_ptr<uint8_t> bytes; size_t size = 0; };
   std::map<uint32_t, Shared> shared;
   std::map<uint32_t, uint32_t> glContexts, glDrawables;  // the config of one, the window of the other
@@ -332,7 +336,7 @@ class Server {
     for (uint32_t id : old) destroy(id);
     for (auto& [id, w] : windows) w.masks.erase(c);
     std::erase_if(pixmaps, [&](auto& p) { return mine(p.first); });
-    std::erase_if(foregrounds, [&](auto& p) { return mine(p.first); });
+    std::erase_if(colours, [&](auto& p) { return mine(p.first); });
     std::erase_if(shared, [&](auto& p) { return mine(p.first); });
     std::erase_if(glContexts, [&](auto& p) { return mine(p.first); });
     std::erase_if(glDrawables, [&](auto& p) { return mine(p.first); });
@@ -927,15 +931,39 @@ class Server {
       case 42: { uint32_t id = r.u32(); return setFocus(find(id)); }
       case 43: return reply(c, 0, Message().u32(focus ? focus->id : 1));
       case 44: return reply(c, 0, Message().data(held, sizeof held));
-      case 45: {  // OpenFont: there are none but the one with the shapes of pointers, which nobody sees
+      case 45: {  // OpenFont: the one with letters, and the one with the shapes of pointers, which nobody sees
         const uint32_t id = r.u32();
         const size_t n = r.u16();
         r.skip(2);
-        if (std::string_view(reinterpret_cast<const char*>(r.at), std::min(n, r.left())) == "cursor") return;
-        return error(c, BadName, id, opcode);
+        const std::string_view name{reinterpret_cast<const char*>(r.at), std::min(n, r.left())};
+        return name == "cursor" || !fontNames(name).empty() ? void() : error(c, BadName, id, opcode);
       }
-      case 49: return reply(c, 0, {});
-      case 50: return reply(c, 0, Message().zeros(52));
+      case 47: {  // QueryFont: all letters have the same size, so there is no list of them
+        Message m;
+        fontInfo(m);
+        return reply(c, 0, std::move(m.u32(0)));
+      }
+      case 48: {  // QueryTextExtents
+        const int letters = int(r.left() > 4 ? r.left() - 4 : 0) / 2 - (data ? 1 : 0);
+        return reply(c, 0, Message().u16(kLetterAscent).u16(kLetterDescent).u16(kLetterAscent).u16(kLetterDescent).u32(uint32_t(std::max(letters, 0) * kLetterWidth)).u32(0).u32(uint32_t(std::max(letters, 0) * kLetterWidth)));
+      }
+      case 49: case 50: {  // ListFonts, ListFontsWithInfo
+        const size_t most = r.u16(), n = r.u16();
+        auto names = fontNames({reinterpret_cast<const char*>(r.at), std::min(n, r.left())});
+        names.resize(std::min(names.size(), most));
+        if (opcode == 49) {
+          Message m;
+          m.u16(int(names.size())).zeros(22);
+          for (auto name : names) m.u8(int(name.size())).bytes.insert(m.bytes.end(), name.begin(), name.end());
+          return reply(c, 0, std::move(m.zeros(-m.bytes.size() & 3)));
+        }
+        for (size_t i = 0; i < names.size(); i++) {
+          Message m;
+          fontInfo(m);
+          reply(c, int(names[i].size()), std::move(m.u32(names.size() - 1 - i).data(names[i].data(), names[i].size())));
+        }
+        return reply(c, 0, Message().zeros(52));
+      }
       case 52: return reply(c, 0, {});
       case 53: {  // CreatePixmap
         uint32_t id = r.u32();
@@ -947,12 +975,12 @@ class Server {
       case 54: pixmaps.erase(r.u32()); return;
       case 55: case 56: {  // CreateGC, ChangeGC
         uint32_t id = r.u32();
-        if (opcode == 55) { r.skip(4); foregrounds[id] = 0; }
+        if (opcode == 55) { r.skip(4); colours[id] = {}; }
         uint32_t mask = r.u32();
-        for (int bit = 0; bit < 3; bit++) if (mask >> bit & 1) { uint32_t v = r.u32(); if (bit == 2) foregrounds[id] = v; }
+        for (int bit = 0; bit < 4; bit++) if (mask >> bit & 1) { uint32_t v = r.u32(); if (bit == 2) colours[id].front = v; if (bit == 3) colours[id].back = v; }
         return;
       }
-      case 60: foregrounds.erase(r.u32()); return;
+      case 60: colours.erase(r.u32()); return;
       case 61: {  // ClearArea
         int x = r.s16(), y = r.s16(), width = r.u16(), height = r.u16();
         if (w->inputOnly || !w->draw()) return;
@@ -972,7 +1000,7 @@ class Server {
         return event(c, NoExposure, 0, Message().u32(toId).u16(0).u8(opcode));
       }
       case 70: {  // PolyFillRectangle
-        uint32_t id = r.u32(), colour = foregrounds[r.u32()];
+        uint32_t id = r.u32(), colour = colours[r.u32()].front;
         Picture* p = drawable(id);
         if (!p) return error(c, BadDrawable, id, opcode);
         if (!p->draw()) return;
@@ -1037,7 +1065,7 @@ class Server {
         if (trace) fprintf(stderr, "x11: asked for extension %.*s\n", int(name.size()), name.data());
         if (name == "BIG-REQUESTS") return reply(c, 0, Message().u8(1).u8(kBigRequests).u8(0).u8(0));
         if (name == "MIT-SHM" && c.findMemory) return reply(c, 0, Message().u8(1).u8(kSharedMemory).u8(kShmCompletion).u8(kBadSegment));
-        if (name == "RANDR" && c.outside) return reply(c, 0, Message().u8(1).u8(kDisplays).u8(kDisplayEvents).u8(kDisplayErrors));
+        if (name == "RANDR") return reply(c, 0, Message().u8(1).u8(kDisplays).u8(kDisplayEvents).u8(kDisplayErrors));
         if (name == "GLX" && c.outside) return reply(c, 0, Message().u8(1).u8(kGl).u8(kGlEvents).u8(kGlErrors));
         return reply(c, 0, Message().u8(0).u8(0).u8(0).u8(0));
       }
@@ -1059,13 +1087,37 @@ class Server {
         for (auto& k : kModifiers) { auto& m = map[__builtin_ctz(k.modifier)]; m[m[0] ? 1 : 0] = uint8_t(k.key + 8); }
         return reply(c, 2, Message().zeros(24).data(map, sizeof map));
       }
+      case 74: case 75: case 76: case 77: {  // PolyText8, PolyText16, ImageText8, ImageText16
+        Picture* p = drawable(r.u32());
+        const Colours& to = colours[r.u32()];
+        int x = r.s16();
+        const int y = r.s16(), bytes = opcode & 1 ? 2 : 1;
+        if (!p || !p->draw()) return;
+        std::string all;
+        auto write = [&](size_t n) {
+          std::string text;
+          for (; n && r.left() >= size_t(bytes); n--) { const int high = bytes == 2 ? r.u8() : 0, low = r.u8(); text += high || low < 0x20 || low > 0x7e ? '?' : char(low); }
+          if (opcode >= 76) fill(*p, {x, y - kLetterAscent, int(text.size()) * kLetterWidth, kLetterAscent + kLetterDescent}, to.back);
+          for (char letter : text) { put(*p, letter, x, y, to.front); x += kLetterWidth; }
+          all += text;
+        };
+        if (opcode >= 76) write(size_t(data));
+        else while (r.left() >= 2) {
+          const size_t n = r.u8();
+          if (n == 255) { r.skip(4); continue; }  // another font
+          x += int8_t(r.u8());
+          write(n);
+        }
+        if (!c.outside && all.size() > 2 && said.size() < 100 && said.insert(all).second) fprintf(stderr, "monarch: a window of the game says: %s\n", all.c_str());
+        return change();
+      }
       case kGl: return openGl(c, data, r);
       case kDisplays: return displays(c, data);
       case kSharedMemory: return shareMemory(c, data, r);
       case kBigRequests: c.bigRequests = true; return reply(c, 0, Message().u32(kBiggest >> 2));
       // Without effect here: access control, colour maps, cursors, clipping, drawing lines and text, the bell.
       case 6: case 13: case 28: case 29: case 30: case 32: case 33: case 34: case 35: case 36: case 37: case 46: case 51: case 57: case 58: case 59: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 71:
-      case 74: case 75: case 76: case 77: case 78: case 79: case 80: case 81: case 82: case 88: case 89: case 90: case 93: case 94: case 95: case 96: case 100: case 102: case 104: case 105: case 107: case 109: case 111:
+      case 78: case 79: case 80: case 81: case 82: case 88: case 89: case 90: case 93: case 94: case 95: case 96: case 100: case 102: case 104: case 105: case 107: case 109: case 111:
       case 112: case 113: case 114: case 115: case 127: return;
       default:
         fprintf(stderr, "monarch: X11 request %d is not supported\n", opcode);
@@ -1087,6 +1139,43 @@ class Server {
     return false;
   }
 
+  // ---- letters
+
+  // The names of the font that fit, with * for any text and ? for any character.
+  static std::vector<std::string_view> fontNames(std::string_view pattern) {
+    static constexpr std::string_view kNames[] = {"-misc-fixed-medium-r-normal--20-200-75-75-c-100-iso8859-1", "-misc-fixed-medium-r-normal--20-200-75-75-c-100-iso10646-1", "fixed"};
+    auto same = [](char a, char b) { return a == '?' || (a >= 'A' && a <= 'Z' ? a | 32 : a) == b; };
+    std::vector<std::string_view> fitting;
+    for (auto name : kNames) {
+      size_t p = 0, n = 0, star = pattern.npos, from = 0;
+      while (n < name.size()) {
+        if (p < pattern.size() && pattern[p] == '*') star = p++, from = n;
+        else if (p < pattern.size() && same(pattern[p], name[n])) p++, n++;
+        else if (star != pattern.npos) p = star + 1, n = ++from;
+        else break;
+      }
+      while (p < pattern.size() && pattern[p] == '*') p++;
+      if (n == name.size() && p == pattern.size()) fitting.push_back(name);
+    }
+    if (!fitting.empty() || pattern.empty() || pattern[0] != '-') return fitting;
+    // Programs ask for a size or a style that is not there. One font for all is better than an error window without text.
+    for (size_t i = 0; i < 2; i++) if (pattern.size() > 2 && (pattern.back() == '*' || std::equal(pattern.end() - 2, pattern.end(), kNames[i].end() - 2, same)) && (pattern.find("10646") != pattern.npos) == (i == 1)) fitting.push_back(kNames[i]);
+    return fitting;
+  }
+
+  static void fontInfo(Message& m) {
+    for (int bounds = 0; bounds < 2; bounds++) m.u16(0).u16(kLetterWidth).u16(kLetterWidth).u16(kLetterAscent).u16(kLetterDescent).u16(0).u32(0);
+    m.u16(0x20).u16(0x7e).u16('?').u16(0).u8(0).u8(0).u8(0).u8(1).u16(kLetterAscent).u16(kLetterDescent);
+  }
+
+  static void put(Picture& p, char letter, int x, int y, uint32_t colour) {
+    const auto& rows = kLetters[letter - 0x20];
+    for (int down = 0; down < kLetterAscent + kLetterDescent; down++) for (int across = 0; across < kLetterWidth; across++) {
+      const int px = x + across, py = y - kLetterAscent + down;
+      if (rows[down] >> across & 1 && px >= 0 && py >= 0 && px < p.width && py < p.height) p.pixels[size_t(py) * size_t(p.width) + size_t(px)] = colour;
+    }
+  }
+
   // The extension RANDR: one display with one size.
   void displays(Client& c, int minor) {
     const int width = root->width, height = root->height, widthMm = width * 254 / 960, heightMm = height * 254 / 960;
@@ -1094,7 +1183,10 @@ class Server {
     static constexpr std::string_view kName = "Monarch", kModeName = "native";
     switch (minor) {
       case 0: return reply(c, 0, Message().u32(1).u32(5));
-      case 2: case 4: case 7: case 12: case 13: case 14: case 24: case 26: case 30: return;  // nothing changes, so there are no events either
+      case 4: case 7: case 12: case 13: case 14: case 17: case 18: case 19: case 24: case 26: case 30: return;  // nothing changes, so there are no events either
+      case 2: return reply(c, 0, Message().u32(kTime).u32(kTime).u32(kRoot).u16(0));  // SetScreenConfig
+      case 21: case 29: return reply(c, 0, Message().u32(kTime));                     // SetCrtcConfig, SetPanning: the only mode is on already
+      case 11: return error(c, BadName, 0, kDisplays, minor);                         // QueryOutputProperty: there are none
       case 5: {  // GetScreenInfo
         Message m;
         m.u32(kRoot).u32(kTime).u32(kTime).u16(1).u16(0).u16(1).u16(60).u16(2).u16(0);
@@ -1266,21 +1358,53 @@ class Server {
 };
 
 Server* g_server = nullptr;
-FindMemory g_memoryOfGame = nullptr;
+int g_door[2];  // connections of the game, on their way to the server
+
+void takeFromGame(FindMemory memory) {
+  for (;;) {
+    pid_t from = 0;
+    iovec data{&from, sizeof from};
+    alignas(cmsghdr) char space[CMSG_SPACE(sizeof(int))];
+    msghdr m{};
+    m.msg_iov = &data, m.msg_iovlen = 1, m.msg_control = space, m.msg_controllen = sizeof space;
+    const ssize_t n = recvmsg(g_door[0], &m, MSG_CMSG_CLOEXEC);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return;
+    cmsghdr* h = CMSG_FIRSTHDR(&m);
+    if (!h || h->cmsg_type != SCM_RIGHTS) continue;
+    int fd;
+    memcpy(&fd, CMSG_DATA(h), sizeof fd);
+    g_server->enqueue(nullptr, fd, from == getpid() ? memory : nullptr);  // the memory of a child is not here
+  }
+}
 
 }  // namespace
 
 void start(Screen& screen, int width, int height, FindMemory memory) {
-  g_memoryOfGame = memory;
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, g_door)) return;
   g_server = new Server(screen, width, height);  // lives as long as the process
+  std::thread(takeFromGame, memory).detach();
   std::thread([] { g_server->run(); }).detach();
 }
 
+// Games show error windows from a child made with fork(). It has a copy of this memory, but the server runs in the parent
+// only. So every connection goes through a socket that both have.
 int connect() {
   int ends[2];
   if (!g_server || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -1;
-  g_server->enqueue(nullptr, ends[0], g_memoryOfGame);
-  return ends[1];
+  pid_t from = getpid();
+  iovec data{&from, sizeof from};
+  alignas(cmsghdr) char space[CMSG_SPACE(sizeof(int))] = {};
+  msghdr m{};
+  m.msg_iov = &data, m.msg_iovlen = 1, m.msg_control = space, m.msg_controllen = sizeof space;
+  cmsghdr* h = CMSG_FIRSTHDR(&m);
+  h->cmsg_level = SOL_SOCKET, h->cmsg_type = SCM_RIGHTS, h->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(h), &ends[0], sizeof(int));
+  const bool sent = sendmsg(g_door[1], &m, MSG_NOSIGNAL) == sizeof from;
+  close(ends[0]);
+  if (sent) return ends[1];
+  close(ends[1]);
+  return -1;
 }
 
 void accept(int socket, FindMemory memory) {

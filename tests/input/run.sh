@@ -10,7 +10,8 @@ for program in player windows; do
   gcc -O2 -Wall "$here/$program.c" -o $program $(${SDL2_CONFIG:-sdl2-config} --cflags --libs)
 done
 "$here/../common/build-runner.sh" monarch-run 2> build.txt || { cat build.txt; exit 1; }
-"$here/../../tools/recompile.py" "$monarchc" modules player windows
+VULKAN_XML=none "$here/../../bridge/build-guest.sh" modules
+"$here/../../tools/recompile.py" "$monarchc" modules player windows "$PWD"/modules/bridge/*.so*
 
 start() {
   rm -rf ./screen; mkdir screen

@@ -503,6 +503,67 @@ int64_t openAt(uint64_t dir, uint64_t path, uint64_t flags, uint64_t mode) {
   return r == -EACCES ? steamCall(SYS_openat, dir, path, flags, mode) : r;
 }
 
+// Calls with names of files that are the same for the system except for the names. What the program
+// changes belongs to it or to Steam (pathInSteam), what it only reads may also be in its system.
+constexpr int64_t kNotOfFiles = INT64_MIN;
+constexpr uint64_t kHere = uint64_t(AT_FDCWD);
+int64_t fileCall(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) {
+  auto own = [](uint64_t path) {
+    const char* moved = pathInSteam(reinterpret_cast<const char*>(path));
+    return moved ? reinterpret_cast<uint64_t>(moved) : path;
+  };
+  auto both = [&](uint64_t from, uint64_t to, auto call) {  // there is room for one name only
+    const std::string first = from ? reinterpret_cast<const char*>(own(from)) : "";
+    return call(from ? reinterpret_cast<uint64_t>(first.c_str()) : 0, own(to));
+  };
+  auto rename = [&](uint64_t fromDir, uint64_t from, uint64_t toDir, uint64_t to, uint64_t flags) {
+    return both(from, to, [&](uint64_t f, uint64_t t) { return flags ? hostCall(SYS_renameat2, fromDir, f, toDir, t, flags) : hostCall(SYS_renameat, fromDir, f, toDir, t); });
+  };
+  auto link = [&](uint64_t fromDir, uint64_t from, uint64_t toDir, uint64_t to, uint64_t flags) {
+    return both(from, to, [&](uint64_t f, uint64_t t) { return hostCall(SYS_linkat, fromDir, f, toDir, t, flags); });
+  };
+  switch (nr) {
+    case x86::creat: return hostCall(SYS_openat, kHere, own(a), O_CREAT | O_WRONLY | O_TRUNC, b);
+    case x86::rename: return rename(kHere, a, kHere, b, 0);
+    case x86::renameat: return rename(a, b, c, d, 0);
+    case x86::renameat2: return rename(a, b, c, d, e);
+    case x86::link: return link(kHere, a, kHere, b, 0);
+    case x86::linkat: return link(a, b, c, d, e);
+    case x86::symlink: return hostCall(SYS_symlinkat, a, kHere, own(b));
+    case x86::symlinkat: return hostCall(SYS_symlinkat, a, b, own(c));
+    case x86::mkdir: return hostCall(SYS_mkdirat, kHere, own(a), b);
+    case x86::mkdirat: return hostCall(SYS_mkdirat, a, own(b), c);
+    case x86::mknodat: return hostCall(SYS_mknodat, a, own(b), c, d);
+    case x86::rmdir: return hostCall(SYS_unlinkat, kHere, own(a), AT_REMOVEDIR);
+    case x86::unlink: return hostCall(SYS_unlinkat, kHere, own(a), 0);
+    case x86::unlinkat: return hostCall(SYS_unlinkat, a, own(b), c);
+    case x86::chmod: return hostCall(SYS_fchmodat, kHere, own(a), b);
+    case x86::fchmodat: return hostCall(SYS_fchmodat, a, own(b), c);
+    case x86::chown: return hostCall(SYS_fchownat, kHere, own(a), b, c, 0);
+    case x86::lchown: return hostCall(SYS_fchownat, kHere, own(a), b, c, AT_SYMLINK_NOFOLLOW);
+    case x86::fchownat: return hostCall(SYS_fchownat, a, own(b), c, d, e);
+    case x86::truncate: return hostCall(SYS_truncate, own(a), b);
+    case x86::utimensat: return hostCall(SYS_utimensat, a, own(b), c, d);
+    case x86::utime: case x86::utimes: {
+      timespec times[2];
+      if (b) for (int i = 0; i < 2; i++) {
+        if (nr == x86::utime) times[i] = {reinterpret_cast<const time_t*>(b)[i], 0};
+        else times[i] = {reinterpret_cast<const timeval*>(b)[i].tv_sec, reinterpret_cast<const timeval*>(b)[i].tv_usec * 1000};
+      }
+      return hostCall(SYS_utimensat, kHere, own(a), b ? reinterpret_cast<uint64_t>(times) : 0, 0);
+    }
+    case x86::chdir: return hostCall(SYS_chdir, realPath(a));
+    case x86::statfs: return hostCall(SYS_statfs, realPath(a), b);
+    case x86::faccessat: return hostCall(SYS_faccessat, a, realPath(b), c);
+    case x86::faccessat2: return hostCall(long(nr), a, realPath(b), c, d);  // newer calls have one number everywhere
+    case x86::inotify_add_watch: return hostCall(SYS_inotify_add_watch, a, realPath(b), c);
+    case x86::getxattr: return hostCall(SYS_getxattr, realPath(a), b, c, d);
+    case x86::lgetxattr: return hostCall(SYS_lgetxattr, realPath(a), b, c, d);
+    case x86::listxattr: return hostCall(SYS_listxattr, realPath(a), b, c);
+  }
+  return kNotOfFiles;
+}
+
 int64_t deviceControl(uint64_t fd, uint64_t request, uint64_t argument) {
   if (g_gamepad && _IOC_TYPE(request) == 'E' && g_gamepad->owns(int(fd))) return g_gamepad->control(uint32_t(request), reinterpret_cast<void*>(argument));
   return hostCall(SYS_ioctl, fd, request, argument);
@@ -634,7 +695,6 @@ uint64_t callBridge(uint64_t nr, uint64_t arguments) {
 }
 
 int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-  constexpr uint64_t kHere = uint64_t(AT_FDCWD);
 #define SAME(n) case x86::n: return hostCall(SYS_##n, a, b, c, d, e, f);
   switch (nr) {
     // Equal except for the number.
@@ -643,27 +703,25 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(dup) SAME(dup3) SAME(pipe2) SAME(nanosleep) SAME(getitimer) SAME(setitimer) SAME(getpid) SAME(sendfile) SAME(socket)
     SAME(sendto) SAME(recvfrom) SAME(sendmsg) SAME(recvmsg) SAME(sendmmsg) SAME(recvmmsg) SAME(shutdown)
     SAME(getsockname) SAME(getpeername) SAME(socketpair) SAME(setsockopt) SAME(getsockopt) SAME(wait4) SAME(waitid) SAME(kill)
-    SAME(flock) SAME(fsync) SAME(fdatasync) SAME(truncate) SAME(ftruncate) SAME(getcwd)
-    SAME(chdir) SAME(fchdir) SAME(fchmod) SAME(fchmodat) SAME(fchown) SAME(fchownat) SAME(umask) SAME(getrlimit) SAME(setrlimit)
+    SAME(flock) SAME(fsync) SAME(fdatasync) SAME(ftruncate) SAME(getcwd)
+    SAME(fchdir) SAME(fchmod) SAME(fchown) SAME(umask) SAME(getrlimit) SAME(setrlimit)
     SAME(prlimit64) SAME(getrusage) SAME(sysinfo) SAME(times) SAME(getuid) SAME(getgid) SAME(geteuid) SAME(getegid) SAME(setpgid) SAME(getpgid)
     SAME(getppid) SAME(getsid) SAME(setsid) SAME(getgroups) SAME(getresuid) SAME(getresgid) SAME(rt_sigpending) SAME(rt_sigtimedwait) SAME(rt_sigqueueinfo)
-    SAME(statfs) SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
+    SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
     SAME(sched_getscheduler) SAME(sched_get_priority_max) SAME(sched_get_priority_min) SAME(sched_rr_get_interval) SAME(sched_setaffinity)
     SAME(sched_getaffinity) SAME(sched_setattr) SAME(sched_getattr) SAME(mlock) SAME(munlock) SAME(mlockall) SAME(munlockall) SAME(mlock2) SAME(prctl)
     SAME(gettid) SAME(tkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
     SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_getres) SAME(clock_nanosleep) SAME(ioprio_get)
-    SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_add_watch) SAME(inotify_rm_watch) SAME(mkdirat) SAME(mknodat) SAME(unlinkat) SAME(renameat)
-    SAME(renameat2) SAME(linkat) SAME(symlinkat) SAME(faccessat) SAME(pselect6) SAME(ppoll) SAME(splice)
-    SAME(tee) SAME(utimensat) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
-    SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(membarrier) SAME(getxattr)
-    SAME(lgetxattr) SAME(fgetxattr) SAME(listxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
+    SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_rm_watch) SAME(pselect6) SAME(ppoll) SAME(splice)
+    SAME(tee) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
+    SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(membarrier)
+    SAME(fgetxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
 #undef SAME
     // The C library reads the clock without entering the kernel. Games ask for the time very often.
     case x86::clock_gettime: return clock_gettime(clockid_t(a), reinterpret_cast<timespec*>(b)) ? -errno : 0;
     case x86::gettimeofday: return gettimeofday(reinterpret_cast<timeval*>(a), reinterpret_cast<struct timezone*>(b)) ? -errno : 0;
     // Old calls that ARM64 only has in their newer form.
     case x86::open: return openAt(kHere, a, b, c);
-    case x86::creat: return hostCall(SYS_openat, kHere, a, O_CREAT | O_WRONLY | O_TRUNC, b);
     case x86::statx: return hostCall(SYS_statx, a, realPath(b), c, d, e);
     case x86::ioctl: return deviceControl(a, b, c);
     case x86::connect: return connectTo(a, b, c);
@@ -671,15 +729,6 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     case x86::access: return isGamepad(a) ? 0 : hostCall(SYS_faccessat, kHere, realPath(a), b);
     case x86::pipe: return hostCall(SYS_pipe2, a, 0);
     case x86::dup2: return a == b ? (hostCall(SYS_fcntl, a, F_GETFD) < 0 ? -EBADF : int64_t(b)) : hostCall(SYS_dup3, a, b, 0);
-    case x86::rename: return hostCall(SYS_renameat, kHere, a, kHere, b);
-    case x86::mkdir: return hostCall(SYS_mkdirat, kHere, a, b);
-    case x86::rmdir: return hostCall(SYS_unlinkat, kHere, a, AT_REMOVEDIR);
-    case x86::unlink: return hostCall(SYS_unlinkat, kHere, a, 0);
-    case x86::link: return hostCall(SYS_linkat, kHere, a, kHere, b, 0);
-    case x86::symlink: return hostCall(SYS_symlinkat, a, kHere, b);
-    case x86::chmod: return hostCall(SYS_fchmodat, kHere, a, b);
-    case x86::chown: return hostCall(SYS_fchownat, kHere, a, b, c, 0);
-    case x86::lchown: return hostCall(SYS_fchownat, kHere, a, b, c, AT_SYMLINK_NOFOLLOW);
     case x86::mknod: return hostCall(SYS_mknodat, kHere, a, b, c);
     case x86::readlink: return readLink(AT_FDCWD, a, b, c);
     case x86::readlinkat: return readLink(int64_t(a), b, c, d);
@@ -751,6 +800,7 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
       return hostCall(SYS_tgkill, a, b, c);
     case x86::rseq: return -ENOSYS;  // glibc then does without it
   }
+  if (const int64_t r = fileCall(nr, a, b, c, d, e); r != kNotOfFiles) return r;
   if (nr >= 424 && nr != x86::clone3) return hostCall(long(nr), a, b, c, d, e, f);  // newer calls have one number everywhere
   static std::atomic<bool> reported[512];
   if (nr < 512 && !reported[nr].exchange(true)) fprintf(stderr, "monarch: system call %llu is not supported\n", (unsigned long long)nr);

@@ -1,4 +1,8 @@
 told by signal 12
+news about devices: 0
+input /dev/input/event31, joystick 1, is there
+1 devices for input
+0 devices for sound
 gamepads: 1
 known as "X360 Controller", 045e:028e
 relative mode: on

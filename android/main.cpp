@@ -589,8 +589,11 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   g_sendLog = [activity, logs] {
     share(activity, "Send the log?", kBuild + lastOf(forSending(textOf(logs + "/log.txt")), 15000) + "monarch: how the app ended before: " + lastEnds(activity) + "\nmonarch: the last game:\n" + lastOf(forSending(textOf(logs + "/game/log.txt")), 25000) + "monarch: the system says:\n" + lastOf(systemLog(), 20000));
   };
+  static const pid_t self = getpid();
   monarch_runtime::g_onExit = [](int code) {
+    if (getpid() != self) return;  // a child of the game, for example one that showed an error window
     fprintf(stderr, "%s%d\n", kEnded, code);
+    if (code) monarch_runtime::showCallers();
     monarch_app::tellGameEnded(code);
   };
   if (g_isGame) {

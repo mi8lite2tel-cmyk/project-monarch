@@ -148,7 +148,7 @@ MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android
 | `runtime/` | Program loading, system calls, threads, signals, exceptions, x87, address lookup |
 | `runner/` | `monarch-run`, which starts a recompiled program |
 | `host/` | `monarch-host`: runs ordinary ARM64 programs for Linux inside an Android app without root |
-| `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, and an X server for windows and input |
+| `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, the list of devices, and an X server for windows and input |
 | `steam/` | Loads, checks and unpacks Valve's Steam client, and offers Monarch to it as a compatibility tool |
 | `android/` | The app: files, screen, fingers, keyboard, Steam client and its games, APK |
 | `tests/` | Comparison with a real x86-64 processor |

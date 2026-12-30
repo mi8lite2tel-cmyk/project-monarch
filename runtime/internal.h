@@ -55,6 +55,7 @@ inline bool isFault(int signal, const siginfo_t* i) {
 }
 bool repairMisaligned(int signal, void* context);
 void reportFault(int signal, siginfo_t*, void* context);
+void showCallers();  // prints who called this, also through recompiled code
 void installFaultHandler();
 
 // ---- setjmp

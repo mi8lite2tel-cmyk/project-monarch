@@ -271,28 +271,39 @@ bool repairMisaligned(int, void* context) {
 #endif
 }
 
-// Prints where the ARM code stopped. `llvm-symbolizer` turns an address inside a
-// module that was not stripped into the x86 address ("line number") it came from.
-void reportFault(int sig, siginfo_t* info, void* context) {
-#ifdef __aarch64__
-  auto& m = static_cast<ucontext_t*>(context)->uc_mcontext;
-  auto show = [](const char* what, uint64_t pc) {
-    Dl_info at{};
-    if (dladdr(reinterpret_cast<void*>(pc), &at) && at.dli_fname) fprintf(stderr, "  %s %s+0x%llx\n", what, at.dli_fname, (unsigned long long)(pc - reinterpret_cast<uint64_t>(at.dli_fbase)));
-    else fprintf(stderr, "  %s 0x%llx\n", what, (unsigned long long)pc);
-  };
-  if (isFault(sig, info)) fprintf(stderr, "monarch: signal %d, address %p\n", sig, info->si_addr);
-  else fprintf(stderr, "monarch: signal %d, sent by process %d\n", sig, int(info->si_pid));
-  show("at", m.pc);
-  show("called from", m.regs[30]);
-  uint64_t frame = m.regs[29];
+// Prints an address of ARM code. `llvm-symbolizer` turns one inside a module that
+// was not stripped into the x86 address ("line number") it came from.
+static void showPlace(const char* what, uint64_t pc) {
+  Dl_info at{};
+  if (dladdr(reinterpret_cast<void*>(pc), &at) && at.dli_fname) fprintf(stderr, "  %s %s+0x%llx\n", what, at.dli_fname, (unsigned long long)(pc - reinterpret_cast<uint64_t>(at.dli_fbase)));
+  else fprintf(stderr, "  %s 0x%llx\n", what, (unsigned long long)pc);
+}
+
+static void showCallers(uint64_t frame) {
   for (int i = 0; i < 24 && frame && frame % 16 == 0; i++) {
     uint64_t next[2];
-    if (hostCall(SYS_process_vm_readv, uint64_t(getpid()), reinterpret_cast<uint64_t>(std::data({iovec{next, 16}})), 1, reinterpret_cast<uint64_t>(std::data({iovec{reinterpret_cast<void*>(frame), 16}})), 1) != 16) break;
-    show("  from", next[1]);
+    const iovec to{next, 16}, from{reinterpret_cast<void*>(frame), 16};
+    if (hostCall(SYS_process_vm_readv, uint64_t(getpid()), reinterpret_cast<uint64_t>(&to), 1, reinterpret_cast<uint64_t>(&from), 1) != 16) break;
+    showPlace("  from", next[1]);
     if (next[0] <= frame) break;
     frame = next[0];
   }
+}
+
+void showCallers() {
+#ifdef __aarch64__
+  showCallers(reinterpret_cast<uint64_t>(__builtin_frame_address(0)));
+#endif
+}
+
+void reportFault(int sig, siginfo_t* info, void* context) {
+#ifdef __aarch64__
+  auto& m = static_cast<ucontext_t*>(context)->uc_mcontext;
+  if (isFault(sig, info)) fprintf(stderr, "monarch: signal %d, address %p\n", sig, info->si_addr);
+  else fprintf(stderr, "monarch: signal %d, sent by process %d\n", sig, int(info->si_pid));
+  showPlace("at", m.pc);
+  showPlace("called from", m.regs[30]);
+  showCallers(m.regs[29]);
 #else
   (void)sig, (void)info, (void)context;
 #endif

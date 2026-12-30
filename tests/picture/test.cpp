@@ -1,10 +1,11 @@
 // Whether the X server shows whole pictures only. A program sends every picture in strips,
 // as libX11 does, with pauses in between, and no picture on the screen may have two colours.
 // Another one draws the next picture into shared memory as soon as it hears that it may.
-// Programs of other processes see OpenGL and the display, the game does not.
+// Programs of other processes see OpenGL, the game does not. A child of the game can show an error window with letters.
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "../../bridge/x11/font.h"
 #include "../../bridge/x11/server.h"
 
 using namespace std::chrono_literals;
@@ -27,13 +29,18 @@ constexpr int kWidth = 640, kHeight = 1200, kStrips = 12;
 constexpr int kLines = (4 * 0xffff - 24) / (4 * kWidth);  // that fit into a request; the last strip is smaller
 static_assert((kHeight + kLines - 1) / kLines == kStrips && kHeight % kLines);
 
+constexpr uint32_t kInk = 0x123456;
+
 struct Film final : monarch_x11::Screen {
   std::mutex busy;
   std::vector<uint32_t> colours;  // of the pictures that were shown
   int torn = 0;
+  long inked = 0;  // points in the colour of letters, in the last picture
   void show(const uint32_t* pixels, int width, int height, int stride) override {
     std::lock_guard lock(busy);
     if (width != kWidth || height != kHeight) return;
+    inked = 0;
+    for (int y = 0; y < height; y++) inked += std::count(pixels + y * stride, pixels + y * stride + width, kInk);
     for (int y = 0; y < height; y++) if (pixels[y * stride] != pixels[0]) { torn++; return; }
     if (colours.empty() || colours.back() != pixels[0]) colours.push_back(pixels[0]);
   }
@@ -138,9 +145,9 @@ static void outside() {
   require(!connect(fd, reinterpret_cast<sockaddr*>(&at), sizeof at), "the server listens");
   unlink(at.sun_path);
   Program p(fd), game;
-  require(!game.find("GLX") && !game.find("RANDR"), "the game gets no OpenGL from the server");
+  require(!game.find("GLX"), "the game gets no OpenGL from the server");
   const int gl = p.find("GLX"), displays = p.find("RANDR");
-  require(gl && displays, "other programs do");
+  require(gl && displays && game.find("RANDR") == displays, "other programs do, and all learn about the display");
 
   p.request(gl, 21, {{4, 0}});  // GetFBConfigs
   auto b = p.answer();
@@ -164,6 +171,48 @@ static void outside() {
   require(b[3] == screen, "and is connected");
   p.picture(500, 500us);
   check(g_film.shows(500), "a program of another process");
+}
+
+// SDL shows an error window from a child made with fork(), where the server does not run.
+static void child() {
+  static constexpr char kText[] = "Out of memory! ~";
+  int done[2];
+  require(!pipe(done), "there is a pipe");
+  const pid_t id = fork();
+  if (!id) {
+    alarm(20);
+    Program p;
+    if (p.find("MIT-SHM")) _exit(2);  // its memory is not the memory of the server
+    static constexpr std::string_view kFont = "-*-*-medium-r-normal--*-120-*-*-*-*-ISO8859-1";
+    std::vector<uint8_t> name(kFont.begin(), kFont.end());
+    name.resize((name.size() + 3) & ~size_t(3));
+    p.request(49, 0, {{2, 100}, {2, uint32_t(kFont.size())}}, name);  // ListFonts
+    if ((p.answer()[2] & 0xffff) != 1) _exit(3);
+    p.request(45, 0, {{4, p.ids + 1}, {2, uint32_t(kFont.size())}, {2, 0}}, name);  // OpenFont
+    p.request(47, 0, {{4, p.ids + 1}});  // QueryFont
+    const auto font = p.answer();
+    if (font.size() != 15 || font[13] != (monarch_x11::kLetterAscent | monarch_x11::kLetterDescent << 16)) _exit(4);
+    p.request(55, 0, {{4, p.ids + 2}, {4, p.ids}, {4, 4}, {4, kInk}});  // CreateGC
+    std::vector<uint8_t> text{uint8_t(sizeof kText - 1), 0};
+    text.insert(text.end(), kText, kText + sizeof kText - 1);
+    text.resize((text.size() + 3) & ~size_t(3));
+    p.picture(700, 0us);
+    p.request(74, 0, {{4, p.ids}, {4, p.ids + 2}, {2, 100}, {2, 200}}, text);  // PolyText8
+    p.ask();
+    char c;
+    close(done[1]);
+    _exit(read(done[0], &c, 1) ? 5 : 0);  // the window stays until the parent has seen it
+  }
+  long ink = 0;
+  for (char c : std::string_view(kText)) for (uint32_t row : monarch_x11::kLetters[c - 0x20]) ink += __builtin_popcount(row);
+  bool seen = false;
+  for (int i = 0; i < 5000 && !seen; i++, std::this_thread::sleep_for(1ms)) { std::lock_guard lock(g_film.busy); seen = g_film.inked == ink; }
+  close(done[1]);
+  int status = -1;
+  waitpid(id, &status, 0);
+  if (status) printf("the child ended with %x\n", status);
+  require(!status && seen, "a child of the game shows letters");
+  close(done[0]);
 }
 
 int main() {
@@ -191,13 +240,14 @@ int main() {
     }
   }
   outside();
+  child();
   Program p;
   size_t before;
   { std::lock_guard lock(g_film.busy); before = g_film.colours.size() + size_t(g_film.torn); }
   for (const auto end = std::chrono::steady_clock::now() + 400ms; std::chrono::steady_clock::now() < end;) p.picture(99, 100us);
   std::lock_guard lock(g_film.busy);
   if (g_film.colours.size() + size_t(g_film.torn) == before) return puts("a program that never pauses is never shown"), 1;
-  puts("picture: only whole pictures are shown, and other processes can show theirs");
+  puts("picture: only whole pictures are shown, other processes can show theirs, and a child of the game letters");
   fflush(stdout);
   _exit(0);  // the server has no end
 }

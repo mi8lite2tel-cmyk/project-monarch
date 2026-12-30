@@ -2,8 +2,11 @@
    (relative mode) and the gamepad. Like many games it wants to know about its own crashes,
    which must not get in the way of the app around it. The Escape key makes one. */
 #include <SDL.h>
+#include <dlfcn.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t told;
@@ -11,6 +14,38 @@ static volatile int* volatile nowhere;
 static int deep(int n) { volatile int a[8]; a[n % 8] = n; return n ? deep(n - 1) + a[n % 8] : 0; }
 static void crashed(int n) { printf("crashed with signal %d, sum %d\n", n, deep(500)); fflush(stdout); _exit(3); }
 static void tell(int n) { told = n; }
+
+/* The way of SDL 2.0.12, which does not start without this library. */
+static void* library;
+#define CALL(type, name, ...) ((type(*)())dlsym(library, "udev_" #name))(__VA_ARGS__)
+static void devices(void) {
+  library = dlopen("libudev.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!library) { printf("%s\n", dlerror()); return; }
+  void* udev = CALL(void*, new);
+  void* news = CALL(void*, monitor_new_from_netlink, udev, "udev");
+  CALL(int, monitor_filter_add_match_subsystem_devtype, news, "input", NULL);
+  CALL(int, monitor_filter_add_match_subsystem_devtype, news, "sound", NULL);
+  struct pollfd wait = {CALL(int, monitor_enable_receiving, news) ? -1 : CALL(int, monitor_get_fd, news), POLLIN, 0};
+  printf("news about devices: %d\n", poll(&wait, 1, 0));
+  for (int i = 0; i < 2; i++) {
+    void* all = CALL(void*, enumerate_new, udev);
+    CALL(int, enumerate_add_match_subsystem, all, i ? "sound" : "input");
+    CALL(int, enumerate_scan_devices, all);
+    int count = 0;
+    for (void* e = CALL(void*, enumerate_get_list_entry, all); e; e = CALL(void*, list_entry_get_next, e), count++) {
+      void* device = CALL(void*, device_new_from_syspath, udev, CALL(const char*, list_entry_get_name, e));
+      struct stat s;
+      const char* node = CALL(const char*, device_get_devnode, device);
+      printf("%s %s, joystick %s, %s\n", CALL(const char*, device_get_subsystem, device), node, CALL(const char*, device_get_property_value, device, "ID_INPUT_JOYSTICK"),
+             !stat(node, &s) && s.st_rdev == CALL(dev_t, device_get_devnum, device) ? "is there" : "is another one");
+      CALL(void*, device_unref, device);
+    }
+    printf("%d devices for %s\n", count, i ? "sound" : "input");
+    CALL(void*, enumerate_unref, all);
+  }
+  CALL(void*, monitor_unref, news);
+  CALL(void*, unref, udev);
+}
 
 int main(void) {
   signal(SIGSEGV, crashed);
@@ -22,6 +57,7 @@ int main(void) {
   for (int i = 0; i < 1000 && !told; i++) usleep(1000);
   printf("told by signal %d\n", (int)told);
 
+  devices();
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER)) return printf("SDL: %s\n", SDL_GetError()), 1;
   SDL_Window* window = SDL_CreateWindow("player", 0, 0, 640, 360, SDL_WINDOW_SHOWN);
   if (!window) return printf("window: %s\n", SDL_GetError()), 1;

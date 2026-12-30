@@ -37,7 +37,7 @@ bool haveSteam() {
 bool isShared(std::string_view path) {
   for (std::string_view folder : {"/home/steam", "/dev/shm", "/tmp", "/run"})
     if (path.starts_with(folder) && (path.size() == folder.size() || path[folder.size()] == '/')) return true;
-  return false;
+  return path == "/home" || path == "/home/";  // programs that make a folder go through all above it
 }
 
 }  // namespace
