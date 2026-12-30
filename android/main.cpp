@@ -2,6 +2,7 @@
 // screen, fingers, keys and a mouse, and starts it. There is one game in one app;
 // what to start stands in the file `game/start` (android/build.sh).
 #include <android/asset_manager.h>
+#include <android/fdsan.h>
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <android/log.h>
@@ -10,6 +11,7 @@
 #include <android/window.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -324,6 +326,7 @@ void startGame(const Start& s) {
       _exit(0);
     });
     fprintf(stderr, "monarch: the game is %s\n", played.program.c_str());
+    monarch_runtime::checkAddresses(client + played.program);
     const std::vector<std::string> programs = monarch_app::programsOf(played, client);
     std::string version = textOf(game + "/.unpacked");
     for (auto& p : programs) {
@@ -415,15 +418,17 @@ std::string forSending(std::string text) {
   // Steam looks for USB devices every second and never finds any: Android hides them.
   std::string rest, line;
   for (std::istringstream lines(text); std::getline(lines, line);) if (!line.empty() && line.find("EnumerateUSBDevices") == line.npos) rest += line + '\n';
-  return rest.substr(rest.size() - std::min<size_t>(rest.size(), 60000));
+  return rest;
 }
+
+std::string lastOf(const std::string& text, size_t size) { return text.substr(text.size() - std::min(text.size(), size)); }
 
 // The end of the last log if the game could not go on, failed or broke off while it was visible, else nothing.
 std::string brokenLog(const std::string& path) {
   const std::string text = textOf(path);
   const size_t visible = text.rfind(kVisible), hidden = text.rfind(kHidden), ended = text.find(kEnded);
   if (text.find(kFailed) == std::string::npos && (visible == std::string::npos || (ended != std::string::npos && text.compare(ended + strlen(kEnded), 2, "0\n") == 0) || (hidden != std::string::npos && hidden > visible))) return {};
-  return forSending(text);
+  return lastOf(forSending(text), 40000);
 }
 
 // What the game prints goes to a file that a PC can fetch: adb pull <logs>/log.txt.
@@ -460,6 +465,32 @@ std::string lastEnds(ANativeActivity* a) {
   forgetExceptions(e);
   std::erase_if(text, [](char c) { return c < 32 || c > 126; });
   return text;
+}
+
+// What Android and its libraries said about errors in this app, also in processes that have ended.
+std::string systemLog() {
+  std::string text;
+  if (FILE* f = popen("logcat -d -v time -b main,crash '*:E' 2>&1", "r")) {
+    char part[4096];
+    for (size_t n; (n = fread(part, 1, sizeof part, f));) text.append(part, n);
+    pclose(f);
+  }
+  return forSending(text);
+}
+
+struct sigaction g_android;  // what Android does after an abort()
+
+// Android's own report goes to the system log only.
+void reportAborts() {
+  struct sigaction a{};
+  a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  a.sa_sigaction = [](int sig, siginfo_t* info, void* context) {
+    monarch_runtime::reportFault(sig, info, context);
+    sigaction(sig, &g_android, nullptr);
+    if (g_android.sa_flags & SA_SIGINFO) g_android.sa_sigaction(sig, info, context);
+    else raise(sig);
+  };
+  sigaction(SIGABRT, &a, &g_android);
 }
 
 // Lets the player send a text with another app.
@@ -508,7 +539,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   on.onResume = [](ANativeActivity* a) {
     monarch_pause_sound(false);
     if (!g_brokenLog.empty()) {  // the game starts when the player comes back from this
-      share(a, "The game broke off last time. Send its log?", std::exchange(g_brokenLog, {}) + "monarch: how the app ended: " + lastEnds(a) + '\n');
+      share(a, "The game broke off last time. Send its log?", std::exchange(g_brokenLog, {}) + "monarch: how the app ended: " + lastEnds(a) + "\nmonarch: the system says:\n" + lastOf(systemLog(), 25000));
       return;
     }
     fputs(kVisible, stderr);
@@ -547,9 +578,9 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   if (g_isGame) mkdir((logs += "/game").c_str(), 0700);
   g_brokenLog = brokenLog(logs + "/log.txt");
   redirectOutput(logs);
+  reportAborts();
   g_sendLog = [activity, logs] {
-    auto end = [](std::string text) { return text.substr(text.size() - std::min<size_t>(text.size(), 30000)); };
-    share(activity, "Send the log?", end(forSending(textOf(logs + "/log.txt"))) + "monarch: how the app ended before: " + lastEnds(activity) + "\nmonarch: the last game:\n" + end(forSending(textOf(logs + "/game/log.txt"))));
+    share(activity, "Send the log?", lastOf(forSending(textOf(logs + "/log.txt")), 15000) + "monarch: how the app ended before: " + lastEnds(activity) + "\nmonarch: the last game:\n" + lastOf(forSending(textOf(logs + "/game/log.txt")), 25000) + "monarch: the system says:\n" + lastOf(systemLog(), 20000));
   };
   monarch_runtime::g_onExit = [](int code) {
     fprintf(stderr, "%s%d\n", kEnded, code);
@@ -557,6 +588,9 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   };
   if (g_isGame) {
     monarch_runtime::keepLowAddresses();
+#ifdef __ANDROID__
+    android_fdsan_set_error_level(ANDROID_FDSAN_ERROR_LEVEL_WARN_ALWAYS);  // a game may close what it likes
+#endif
     setenv("MONARCH_VULKAN_REPORT", "1", 1);
   }
   g_hands.attach(ALooper_forThread());

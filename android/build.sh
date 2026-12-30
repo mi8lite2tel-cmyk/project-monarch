@@ -9,6 +9,7 @@
 # makes modules/ on the phone when it starts for the first time, of what `start` names. The keystore, password "android", is made if
 # it does not exist. Android only updates an app that is signed with the same one.
 # PACKAGE and LABEL are the names of the app for Android and for the player.
+# LOW=1 keeps the addresses free that programs without -pie need (low/). Android offers that only to debuggable apps.
 # Needs ImageMagick with DejaVu Sans, a JDK, dalvik-exchange, libandroid-23-java, aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); root=$here/..
@@ -41,12 +42,19 @@ fi
 (cd "$game" && xargs -d '\n' cp -L --parents -t "$work/apk/assets/game" < "$work/names")
 (cd "$game" && xargs -d '\n' sha256sum < "$work/names" | sha256sum | cut -c1-32; grep -vx start "$work/names" || true) > "$work/apk/assets/game/files"
 
+debuggable=false
+if [ -n "${LOW:-}" ]; then
+  "$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror "$here/low/low.cpp" -o "$work/apk/lib/arm64-v8a/libmonarch-low.so" -nostdlib++ -Wl,-z,max-page-size=16384 -Wl,-s
+  cp "$here/low/wrap.sh" "$work/apk/lib/arm64-v8a/"
+  debuggable=true
+fi
+
 mkdir "$work/classes"
 javac -nowarn --release 8 -classpath "${ANDROID_JAR:-/usr/lib/android-sdk/platforms/android-23/android.jar}" -d "$work/classes" "$here"/java/org/projectmonarch/*.java 2> "$work/javac.txt" || { cat "$work/javac.txt"; exit 1; }
 (cd "$work/classes" && dalvik-exchange --dex --min-sdk-version=26 --output="$work/apk/classes.dex" org/projectmonarch/*.class)
 
 cp "$root/assets/icon.png" "$work/res/mipmap/icon.png"
-sed "s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
+sed "s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|; s|debuggable=\"false\"|debuggable=\"$debuggable\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
 aapt package -f -M "$work/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
 (cd "$work/apk" && zip -qr ../app.zip lib assets classes.dex)
 rm -f "$apk"; zipalign -p 4 "$work/app.zip" "$apk"

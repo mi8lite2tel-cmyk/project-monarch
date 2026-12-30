@@ -246,6 +246,8 @@ static void act(const char* line) {
 }
 
 int main(int argc, char** argv) {
+  // Java takes this place for its objects if it is free.
+  mmap(reinterpret_cast<void*>(0x2000000), 512 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (argc < 5) return 2;  // more: the name of a second process like ":game", and a folder for its screen and input
   setSignalStack();
   signal(SIGSEGV, SIG_DFL);

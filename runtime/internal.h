@@ -118,6 +118,8 @@ extern Program g_program;
 const char* pathInRoot(const char* path);
 // Keeps the low addresses free until loadProgram: others in this process would take them meanwhile.
 void keepLowAddresses();
+// Throws if others have taken the addresses of a program without -pie. Only then waiting for its translation makes no sense.
+void checkAddresses(const std::string& path);
 void loadProgram(const std::string& path, int argc, char** argv, char** envp);
 [[noreturn]] void runProgram();
 

@@ -42,6 +42,8 @@ void monarch_app::translate(const std::vector<std::string>& programs, const std:
   for (auto& p : programs) names.push_back(p.c_str());
   monarch_translation t{names.data(), names.size(), root.c_str(), modules.c_str(), libraries.c_str(), builtins.c_str(),
                         [](void* again, const char* file, double done) {
+                          static std::string last;  // the log shows how far it came
+                          if (last != file) fprintf(stderr, "monarch: translating %s, %d %%\n", (last = file).c_str(), int(done * 100));
                           tellProgress(again ? kAgain : "Translating " + std::string(file) + " for this phone. This is done only once.", done);
                         }, again ? &t : nullptr, {}};
   const auto began = Clock::now();

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "internal.h"
+#include "low.h"
 
 namespace monarch_runtime {
 
@@ -73,8 +74,6 @@ void* mapAt(uint64_t at, uint64_t size, int prot, int flags, int fd, uint64_t of
   return p;
 }
 
-// Many programs can only run at the low addresses that they were linked for.
-constexpr uint64_t kLowest = 0x200000, kHighest = 0x12000000;
 std::vector<std::pair<uint64_t, uint64_t>> g_kept;  // begin and end
 
 struct Mapping { uint64_t begin, end; std::string line; };
@@ -144,6 +143,7 @@ class StackBuilder {
 }  // namespace
 
 void keepLowAddresses() {
+  if (getenv(kLowIsKept)) return void(g_kept = {{kLowest, kHighest}});
   uint64_t free = kLowest;
   auto keep = [&](uint64_t end) {
     if (end > free && mmap(reinterpret_cast<void*>(free), end - free, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == reinterpret_cast<void*>(free)) g_kept.push_back({free, end});
@@ -154,6 +154,19 @@ void keepLowAddresses() {
     free = std::max(free, l.end);
   }
   keep(kHighest);
+}
+
+void checkAddresses(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  Elf64_Ehdr h{};
+  if (!f.read(reinterpret_cast<char*>(&h), sizeof h) || h.e_type != ET_EXEC || h.e_phentsize != sizeof(Elf64_Phdr)) return;
+  std::vector<Elf64_Phdr> parts(h.e_phnum);
+  f.seekg(off_t(h.e_phoff)).read(reinterpret_cast<char*>(parts.data()), std::streamsize(parts.size() * sizeof parts[0]));
+  const auto taken = lowMappings();
+  for (auto& p : parts) if (p.p_type == PT_LOAD) for (auto& l : taken) {
+    if (l.begin >= p.p_vaddr + p.p_memsz || l.end <= p.p_vaddr) continue;
+    if (std::none_of(g_kept.begin(), g_kept.end(), [&](auto& k) { return k.first <= l.begin && l.end <= k.second; })) refuse(path, ("its addresses are taken: " + l.line).c_str());
+  }
 }
 
 void loadProgram(const std::string& path, int argc, char** argv, char** envp) {
