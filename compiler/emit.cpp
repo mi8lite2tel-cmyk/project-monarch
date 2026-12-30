@@ -120,7 +120,7 @@ void compile(Module& m, TargetMachine& tm, const std::string& path, const BuildO
   });
 }
 
-size_t countFunctions(const Module& m) { return size_t(count_if(m, [](auto& f) { return !f.isDeclaration(); })); }
+[[maybe_unused]] size_t countFunctions(const Module& m) { return size_t(count_if(m, [](auto& f) { return !f.isDeclaration(); })); }
 
 // The functions of one part, in one or two objects.
 void compilePart(Module& m, TargetMachine& tm, const std::string& path, const BuildOptions& o, const std::vector<uint64_t>& functions, bool drafted, std::atomic<size_t>& drafts) {

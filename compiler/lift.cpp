@@ -116,8 +116,8 @@ class Lifter {
 
   // ---- guest state
   Value* field(size_t off);
-  void spill(RegSet which = ~0u);
-  void reload(RegSet which = ~0u);
+  void spill(RegSet which = kAllRegs);
+  void reload(RegSet which = kAllRegs);
   void forget(RegSet which);  // values nobody may look at
   Value* missing(Type* t);
   Value* loadFlagsWord();
@@ -761,11 +761,11 @@ void Lifter::callExpected(Value* target, const Contract& k, Value* back, uint64_
 void Lifter::callUnknown(Value* target, std::optional<uint64_t> address, Value* back, uint64_t slot) {
   if (auto k = all.slots.find(slot); slot && k != all.slots.end()) return callExpected(target, k->second, back, slot);
   if (back) store(gprRead(G_RSP), back, MemClass::Stack);
-  spill(opt.keepFlags ? ~0u : kArgumentRegs | gprBit(G_RSP));
+  spill(opt.keepFlags ? kAllRegs : kArgumentRegs | gprBit(G_RSP));
   if (address) callOut(external(functionName(*address).c_str(), {b.getPtrTy()}), {state});
   else callOut(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
   if (!opt.keepFlags) forget(~(kReturnRegs | kCalleeSaved));
-  reload((opt.keepFlags ? ~0u : kReturnRegs) & ~gprBit(G_RSP));
+  reload((opt.keepFlags ? kAllRegs : kReturnRegs) & ~gprBit(G_RSP));
   cmp = {};
 }
 
@@ -1522,9 +1522,9 @@ bool Lifter::x87() {
       return true;
     case M(FXSAVE): case M(FXSAVE64): case M(FXRSTOR): case M(FXRSTOR64): {
       bool restore = mn == M(FXRSTOR) || mn == M(FXRSTOR64);
-      if (!restore) spill(0xffff0000u);
+      if (!restore) spill(kVectorRegs);
       call("monarch_x87_registers", {p, i64, i32}, {state, address(*mem), num(restore)});
-      if (restore) reload(0xffff0000u);
+      if (restore) reload(kVectorRegs);
       return true;
     }
     case M(FNINIT): return reg(X87_RESET, 0);
