@@ -134,7 +134,7 @@ CXX=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh host-test
 ```
 
-The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). So far it has shown its sign-in form in an emulated system with the limits of Android, not yet on a phone:
+The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs and starts. Its sign-in form has been seen only in an emulated system with the limits of Android so far:
 
 ```sh
 mkdir steam-app && printf 'height 720\nsteam\n' > steam-app/start

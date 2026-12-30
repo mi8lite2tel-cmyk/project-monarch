@@ -4,6 +4,7 @@
 
 #include <asm/unistd.h>
 #include <linux/fcntl.h>
+#include <linux/mman.h>
 
 namespace host {
 
@@ -90,6 +91,18 @@ const char* realPath(const char* path, Text<kPath>& buffer) {
 const char* programPath(const char* path) {
   const char* rest = inside(path, g_settings.root);
   return !rest ? path : *rest ? rest : "/";
+}
+
+void* mapShared(const char* path, size_t size) {
+  Text<kPath> name;
+  const char* real = realPath(path, name);
+  if (!real) return nullptr;
+  const long file = call(__NR_openat, AT_FDCWD, real, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (failed(file)) return nullptr;
+  call(__NR_ftruncate, file, size);
+  const long room = call(__NR_mmap, 0, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+  call(__NR_close, file);
+  return failed(room) ? nullptr : reinterpret_cast<void*>(room);
 }
 
 long readLink(int folder, const char* path, char* to, size_t size) {

@@ -51,16 +51,10 @@ Table* g_table;
 
 Table* table() {
   if (Table* t = __atomic_load_n(&g_table, __ATOMIC_ACQUIRE)) return t;
-  Text<kPath> name;
-  const char* path = realPath("/dev/shm/monarch-systemv", name);
-  const long file = call(__NR_openat, AT_FDCWD, path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (failed(file)) return nullptr;
-  call(__NR_ftruncate, file, sizeof(Table));
-  const long room = call(__NR_mmap, 0, sizeof(Table), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
-  call(__NR_close, file);
-  if (failed(room)) return nullptr;
+  void* room = mapShared("/dev/shm/monarch-systemv", sizeof(Table));
+  if (!room) return nullptr;
   Table* expected = nullptr;
-  if (!__atomic_compare_exchange_n(&g_table, &expected, reinterpret_cast<Table*>(room), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+  if (!__atomic_compare_exchange_n(&g_table, &expected, static_cast<Table*>(room), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     call(__NR_munmap, room, sizeof(Table));
     return expected;
   }

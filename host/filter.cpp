@@ -35,6 +35,8 @@ Rule ruleOf(int number) {
     case __NR_inotify_add_watch: case __NR_setxattr: case __NR_lsetxattr: case __NR_getxattr:
     case __NR_lgetxattr: case __NR_listxattr: case __NR_llistxattr: case __NR_removexattr:
     case __NR_lremovexattr: case __NR_bind: case __NR_connect:
+    // Connections, see connections.cpp.
+    case __NR_listen: case __NR_accept4:
     // New programs.
     case __NR_execve: case __NR_execveat:
     // clone3() can take the handler of the host away. C libraries go back to clone() without it.

@@ -22,6 +22,8 @@ cat > "$system/init" <<'END'
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t devtmpfs dev /dev
 /bin/busybox chown -R 10234:10234 /data/app
+/bin/busybox ifconfig lo 127.0.0.1 up
+/bin/busybox chmod 0 /proc/net/tcp /proc/net/tcp6 /proc/net/udp  # SELinux hides them
 cd /data/app
 /bin/app 10234 /allowed.txt /bin/monarch-host /data/app/root /usr/bin/test main
 echo "result $?"

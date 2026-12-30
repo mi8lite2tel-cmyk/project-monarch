@@ -258,10 +258,17 @@ class Installer {
   uint64_t all_ = 0, sum_ = 0;
 };
 
+void empty(const std::string& folder) {
+  std::error_code none;
+  for (auto& e : fs::directory_iterator(folder, none)) fs::remove_all(e.path(), none);
+}
+
 }  // namespace
 
 void install(const std::string& root, const Tools& tools) { Installer(root, tools).run(); }
 bool installed(const std::string& root) { return !access(Installer::ready(root).c_str(), F_OK); }
+
+void forgetSharedMemory(const std::string& root) { empty(root + "/dev/shm"); }
 
 void describeComputer(const std::string& root, const Computer& c) {
   const std::string user = std::to_string(c.user);
@@ -272,11 +279,8 @@ void describeComputer(const std::string& root, const Computer& c) {
   std::string servers;
   for (auto& s : c.nameServers) servers += "nameserver " + s + "\n";
   writeFile(root + "/etc/resolv.conf", servers);
-  // What the last run left there is of no use, and locks in shared memory would be held for ever.
-  for (const char* folder : {"/tmp", "/dev/shm"}) {
-    std::error_code none;
-    for (auto& e : fs::directory_iterator(root + folder, none)) fs::remove_all(e.path(), none);
-  }
+  empty(root + "/tmp");
+  forgetSharedMemory(root);
   makeFolders(root + "/tmp/.X11-unix/");
 }
 

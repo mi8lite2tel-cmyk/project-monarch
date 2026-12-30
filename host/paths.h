@@ -17,6 +17,9 @@ const char* realPath(const char* path, Text<kPath>& buffer);
 // The other direction, for names that come from the kernel.
 const char* programPath(const char* path);
 
+// A file of the programs in memory, made of zeros if nobody has it yet. Null if that goes wrong.
+void* mapShared(const char* path, size_t size);
+
 long readLink(int folder, const char* path, char* to, size_t size);
 
 }  // namespace host

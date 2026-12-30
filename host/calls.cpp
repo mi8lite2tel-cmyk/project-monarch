@@ -2,6 +2,7 @@
 // It holds no locks (but see systemv.cpp) and keeps nothing on the way, so a signal may interrupt it anywhere, and it
 // needs little stack, because a program may call from the small stack of a signal handler.
 #include "calls.h"
+#include "connections.h"
 #include "paths.h"
 #include "systemv.h"
 
@@ -235,7 +236,13 @@ long select(unsigned long* a) {
 long answer(long number, unsigned long* a, uint64_t& mask) {
   auto text = [&](int i) { return reinterpret_cast<const char*>(a[i]); };
   switch (number) {
-    case __NR_openat: case __NR_faccessat: case __NR_newfstatat: case __NR_statx: case __NR_mkdirat:
+    case __NR_openat: {
+      const long file = withPath(number, a, 1);
+      if (file != -EACCES) return file;
+      const long made = openConnections(text(1));
+      return made == -ENOENT ? file : made;
+    }
+    case __NR_faccessat: case __NR_newfstatat: case __NR_statx: case __NR_mkdirat:
     case __NR_mknodat: case __NR_unlinkat: case __NR_fchmodat: case __NR_fchownat: case __NR_utimensat:
     case __NR_inotify_add_watch:
       return withPath(number, a, 1);
@@ -249,8 +256,21 @@ long answer(long number, unsigned long* a, uint64_t& mask) {
     case __NR_readlinkat:
       return static_cast<int>(a[3]) <= 0 ? -EINVAL : readLink(static_cast<int>(a[0]), text(1), reinterpret_cast<char*>(a[2]), a[3]);
     case __NR_getcwd: return currentFolder(reinterpret_cast<char*>(a[0]), a[1]);
-    case __NR_bind: case __NR_connect:
-      return withAddress(number, static_cast<long>(a[0]), text(1), static_cast<unsigned>(a[2]));
+    case __NR_bind: case __NR_connect: {
+      const long result = withAddress(number, static_cast<long>(a[0]), text(1), static_cast<unsigned>(a[2]));
+      if (number == __NR_connect && (!failed(result) || result == -EINPROGRESS)) rememberSocket(static_cast<long>(a[0]));
+      return result;
+    }
+    case __NR_listen: {
+      const long result = call(number, a[0], a[1]);
+      if (!failed(result)) rememberSocket(static_cast<long>(a[0]));
+      return result;
+    }
+    case __NR_accept: case __NR_accept4: {  // Android forbids the first one
+      const long client = call(__NR_accept4, a[0], a[1], a[2], number == __NR_accept ? 0 : a[3]);
+      if (!failed(client)) rememberSocket(client);
+      return client;
+    }
 
     case __NR_execve:
       return execute(text(0), reinterpret_cast<char* const*>(a[1]), reinterpret_cast<char* const*>(a[2]));
@@ -271,7 +291,6 @@ long answer(long number, unsigned long* a, uint64_t& mask) {
     case __NR_ptrace: return -EPERM;
 
     // From here on what Android forbids to apps.
-    case __NR_accept: return call(__NR_accept4, a[0], a[1], a[2], 0);
     case __NR_set_robust_list: return setRobustList(reinterpret_cast<void*>(a[0]), a[1]);
     case __NR_get_robust_list:
       return getRobustList(static_cast<int>(a[0]), reinterpret_cast<void**>(a[1]), reinterpret_cast<size_t*>(a[2]));

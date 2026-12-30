@@ -17,6 +17,7 @@
 #include <sys/ptrace.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -107,6 +108,47 @@ static void sockets(const char* path) {
   char c = 0;
   CHECK(other >= 0 && write(client, "x", 1) == 1 && read(other, &c, 1) == 1 && c == 'x');
   close(other); close(client); close(server);
+}
+
+// Whether /proc/net/tcp shows the socket with that state (10: it listens) and those ports.
+static int listed(const char* table, int socket, unsigned state, unsigned port, unsigned remote) {
+  struct stat s;
+  FILE* f = fopen(table, "r");
+  if (!f || fstat(socket, &s)) return 0;
+  char line[512];
+  int found = 0;
+  while (fgets(line, sizeof line, f)) {
+    unsigned p, r, st, uid;
+    unsigned long node;
+    if (sscanf(line, " %*d: %*[0-9A-F]:%x %*[0-9A-F]:%x %x %*x:%*x %*x:%*x %*x %u %*d %lu", &p, &r, &st, &uid, &node) == 5 && node == s.st_ino)
+      found += st == state && p == port && r == remote && uid == getuid();
+  }
+  fclose(f);
+  return found == 1;
+}
+
+static void connections(void) {
+  CHECK(open("/proc/net/udp", O_RDONLY) == -1 && errno == EACCES);  // the test has hidden them
+  for (int six = 0; six < 2; ++six) {
+    const int family = six ? AF_INET6 : AF_INET;
+    const char* table = six ? "/proc/net/tcp6" : "/proc/net/tcp";
+    union { struct sockaddr any; struct sockaddr_in four; struct sockaddr_in6 six; } a = {0}, b;
+    if (six) a.six = (struct sockaddr_in6){.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+    else a.four = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = six ? sizeof a.six : sizeof a.four;
+    const int server = socket(family, SOCK_STREAM, 0), client = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(!bind(server, &a.any, size) && !listen(server, 1) && !getsockname(server, &a.any, &size));
+    CHECK(!connect(client, &a.any, size) || errno == EINPROGRESS);
+    const int other = accept(server, 0, 0);
+    CHECK(other >= 0 && !getsockname(client, &b.any, &size));
+    const unsigned port = ntohs(a.four.sin_port), from = ntohs(b.four.sin_port);  // both families have it at one place
+    CHECK(listed(table, server, 10, port, 0) && listed(table, client, 1, from, port) && listed(table, other, 1, port, from));
+    char own[64];
+    sprintf(own, "/proc/%d%s", getpid(), table + 5);
+    CHECK(listed(own, client, 1, from, port) && !listed(six ? "/proc/net/tcp" : "/proc/net/tcp6", client, 1, from, port));
+    CHECK(has(table, "") == 0 && access("/dev/shm/monarch-connections", F_OK) == 0);
+    close(other); close(client); close(server);
+  }
 }
 
 static volatile int g_signals;
@@ -293,6 +335,7 @@ int main(int argc, char** argv) {
   CHECK(!mkdir(longPath, 0755));
   strcat(longPath, "/socket");
   sockets(longPath);
+  connections();
   signals();
   programs("/usr/bin/test");
   semaphores();

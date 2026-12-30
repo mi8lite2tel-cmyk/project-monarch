@@ -31,6 +31,8 @@ struct Computer {
   uint32_t user;
   std::vector<std::string> nameServers;
 };
+// Locks that ended programs held in shared memory would stay for ever. Only while no program runs.
+void forgetSharedMemory(const std::string& root);
 void describeComputer(const std::string& root, const Computer&);
 
 std::vector<std::string> startArguments();

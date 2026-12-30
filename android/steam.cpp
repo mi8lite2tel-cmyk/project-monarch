@@ -98,16 +98,21 @@ void listenForWindows() {
 }  // namespace
 
 void stopSteam() {
-  // They are processes of this app, but not all of them its children.
-  DIR* all = opendir("/proc");
-  if (!all) return;
-  while (const dirent* e = readdir(all)) {
-    const int pid = atoi(e->d_name);
-    char path[512];
-    const ssize_t n = pid > 0 && pid != getpid() ? readlink(("/proc/" + std::string(e->d_name) + "/exe").c_str(), path, sizeof path) : -1;
-    if (n > 0 && host() == std::string(path, size_t(n))) kill(pid, SIGKILL);
+  // They are processes of this app, but not all of them its children. While one is still ending it
+  // may start another one.
+  for (int left = 1, tries = 0; left && tries < 100; tries++) {
+    if (tries) usleep(10000);
+    left = 0;
+    DIR* all = opendir("/proc");
+    if (!all) return;
+    while (const dirent* e = readdir(all)) {
+      const int pid = atoi(e->d_name);
+      char path[512];
+      const ssize_t n = pid > 0 && pid != getpid() ? readlink(("/proc/" + std::string(e->d_name) + "/exe").c_str(), path, sizeof path) : -1;
+      if (n > 0 && host() == std::string(path, size_t(n))) kill(pid, SIGKILL), left++;
+    }
+    closedir(all);
   }
-  closedir(all);
 }
 
 void prepareSteam(JavaVM* vm, const std::string& files, std::vector<std::string> nameServers) {
@@ -132,10 +137,20 @@ void prepareSteam(JavaVM* vm, const std::string& files, std::vector<std::string>
 }
 
 void startSteam() {
-  listenForWindows();
+  if (g_client < 0) listenForWindows();
   g_client = start(monarch_steam::startArguments(), monarch_steam::environment(), g_root + monarch_steam::kClient);
 }
 
-int waitForSteam() { return waitFor(g_client); }
+int waitForSteam() {
+  constexpr int kAgain = 42;  // what the client tells its start script when it wants a new start
+  int code;
+  while ((code = waitFor(g_client)) == kAgain) {
+    fprintf(stderr, "monarch: Steam starts again\n");
+    stopSteam();
+    monarch_steam::forgetSharedMemory(g_root);
+    startSteam();
+  }
+  return code;
+}
 
 }  // namespace monarch_app
