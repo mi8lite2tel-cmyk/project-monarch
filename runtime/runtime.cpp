@@ -158,7 +158,8 @@ MonarchModule* findModule(uint64_t a) {
 // ---- recompiled files on disk
 
 static std::string g_directory = ".";
-void setModuleDirectory(const std::string& d) { g_directory = d; }
+static std::string g_ready;
+void setModuleDirectory(const std::string& d, const std::string& ready) { g_directory = d, g_ready = ready; }
 const std::string& moduleDirectory() { return g_directory; }
 
 static std::mutex g_filesMutex;
@@ -177,7 +178,8 @@ MonarchModule* moduleForFile(int fd, const char* name) {
   char file[32];
   snprintf(file, sizeof file, "/%016llx.so", (unsigned long long)hash);
   std::string path = g_directory + file;
-  if (access(path.c_str(), R_OK)) return nullptr;
+  // The translator only links those that a program names. Others are opened by name while it runs.
+  if (access(path.c_str(), R_OK) && (g_ready.empty() || access((path = g_ready + file).c_str(), R_OK))) return nullptr;
   void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!library) { fprintf(stderr, "monarch: %s: %s\n", name, dlerror()); return nullptr; }
   auto** symbol = static_cast<MonarchModule**>(dlsym(library, "monarch_export"));

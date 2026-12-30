@@ -394,7 +394,7 @@ void startGame(const Start& s) {
   for (auto& e : environment) envp.push_back(e.data());
   envp.push_back(nullptr);
   argv.push_back(nullptr);
-  monarch_runtime::setModuleDirectory(game + "/modules");
+  monarch_runtime::setModuleDirectory(game + "/modules", game + "/ready");
   monarch_runtime::loadProgram(arguments[0], int(arguments.size()), argv.data(), envp.data());
   fprintf(stderr, "monarch: starting %s on a screen of %dx%d after %lld ms\n", arguments[0].c_str(), width, height, static_cast<long long>(now() - began));
   monarch_runtime::runProgram();

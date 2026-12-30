@@ -41,7 +41,7 @@ void enterProgram();             // before its first thread runs
 // ---- modules
 void addModule(MonarchModule*);                         // after `base` has been set
 MonarchModule* findModule(uint64_t address);
-void setModuleDirectory(const std::string&);
+void setModuleDirectory(const std::string&, const std::string& ready = {});  // ready: files that came with the app
 const std::string& moduleDirectory();
 MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
 // Adds what the functions of drafts have executed so far to <hash>.counts beside each module,
