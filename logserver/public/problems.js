@@ -22,7 +22,9 @@ const kRules = [
   [/^monarch: (?:the graphics processor is lost|command buffer \d+: |the driver has no markers)/, 2, ...kVulkan["-4"].slice(1)],
   [/^monarch: it was not translated: (.*)/, 1, "Часть игры не удалось перевести", "Причина написана в самой строке."],
   [/^monarch: the video driver says: (.*)/, 1, "Замечание видеодрайвера", "Драйвер сам написал, что ему не понравилось."],
-  [/^monarch: the game starts once more/, 0, "Игра запущена ещё раз", "После сбоя видеочипа Monarch пробует драйвер телефона."],
+  [/^monarch: the game starts once more/, 0, "Игра запущена ещё раз", "После сбоя видеочипа Monarch пробует рисовать другим способом."],
+  [/^monarch: in the middle of (\S+)/, 2, "Игра вылетела внутри видеодрайвера", "В строке названа функция Vulkan, во время которой это случилось."],
+  [/^monarch: (?:Android gives no place|no memory) for the controls/, 1, "На экране нет кнопок управления", "Играть можно только с геймпадом."],
   [/^monarch: the own video driver does not start: (.*)/, 1, "Свой видеодрайвер не запустился", "В этом случае работает заводской."],
   [/^monarch: the driver refuses pipeline (\S+) with/, 1, "Видеодрайвер отказался от части графики", "Драйвер телефона не принял способ рисования, который просит игра."],
   [/^monarch: pipeline (\S+) draws nothing/, 1, "Часть картинки не рисуется", "Игра идёт дальше, но какие-то предметы или эффекты не видны."],
@@ -61,6 +63,11 @@ export function problemsOf(text) {
   return [...found.values()].map(({ names, ...rest }) => ({ ...rest, cases: Math.max(names.size, 1) })).sort((a, b) => b.level - a.level);
 }
 
+const kWays = {
+  "without tiles": "без плиток", "without tiles, step by step": "без плиток, по шагам",
+  "with layers": "со слоями", "without layers": "без слоёв",
+};
+
 /** What the log is about: {game, driver, ending}. */
 export function summaryOf(text, kind) {
   const start = text.indexOf("monarch: the last game:\n");
@@ -68,10 +75,11 @@ export function summaryOf(text, kind) {
   const part = text.slice(start < 0 ? 0 : start, end < 0 ? undefined : end);
   const path = part.match(/^monarch: the game is (.*)$/m)?.[1] ?? "";
   const code = part.match(/^monarch: the game ended with code (\d+)/m)?.[1];
+  const way = part.match(/^monarch: way (\d+ of \d+) to draw: (.*)$/m);
   const driver = part.match(/^monarch: Vulkan \S+ on (.*), driver/m)?.[1] ?? "";
   return {
     game: path.match(/\/common\/([^/]+)/)?.[1] ?? path.split("/").pop(),
-    driver,
+    driver: [driver, way && `способ рисования ${way[1].replace("of", "из")} (${kWays[way[2]] ?? way[2]})`].filter(Boolean).join(", "),
     ending: code === "0" ? "закрылась нормально" : code ? `закрылась с кодом ${code}` : kind === "crash" || /^(monarch: signal|Signal) \d+/m.test(part) ? "оборвалась" : "",
   };
 }

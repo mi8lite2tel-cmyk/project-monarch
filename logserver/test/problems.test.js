@@ -39,3 +39,10 @@ test("a repaired shader is no fault, a lost graphics chip is one", () => {
   const lost = problemsOf("monarch: the graphics processor is lost, says vkQueueSubmit\nmonarch: command buffer 3: 9 commands, 4 have ended, 5 have begun: draw\nmonarch: vkQueueSubmit says -4\n");
   assert.deepEqual(lost.map((p) => [p.level, p.lines.length]), [[2, 3]]);
 });
+
+test("the way to draw is no fault, a crash inside the driver is one", () => {
+  const way = "monarch: Vulkan 1.3.335 on Turnip, driver 1\nmonarch: way 2 of 4 to draw: without tiles, step by step\n";
+  assert.deepEqual(problemsOf(way), []);
+  assert.equal(summaryOf(way, "crash").driver, "Turnip, способ рисования 2 из 4 (без плиток, по шагам)");
+  assert.deepEqual(problemsOf("monarch: signal 11, address 0x20\nmonarch: in the middle of vkCmdDraw\n").map((p) => p.level), [2, 2]);
+});
