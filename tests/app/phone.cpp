@@ -26,6 +26,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // ---- signals
@@ -195,6 +196,7 @@ int __android_log_print(int, const char*, const char* format, ...) {
 // ---- the few Java methods: every object and class is the same, methods go by their names
 
 static jobject anything() { static int o; return reinterpret_cast<jobject>(&o); }
+static bool g_recreate;  // the app wants its activity made anew
 static JNINativeInterface javaFunctions() {
   JNINativeInterface f = {};
   f.GetObjectClass = [](JNIEnv*, jobject) { return static_cast<jclass>(anything()); };
@@ -204,7 +206,7 @@ static JNINativeInterface javaFunctions() {
   f.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jfieldID>(anything()); };
   f.SetIntField = [](JNIEnv*, jobject, jfieldID, jint) {};
   f.CallObjectMethodV = [](JNIEnv*, jobject, jmethodID, va_list) { return anything(); };
-  f.CallVoidMethodV = [](JNIEnv*, jobject, jmethodID, va_list) {};
+  f.CallVoidMethodV = [](JNIEnv*, jobject, jmethodID m, va_list) { if (!strcmp(reinterpret_cast<const char*>(m), "recreate")) g_recreate = true; };
   f.CallStaticIntMethodV = [](JNIEnv*, jclass, jmethodID, va_list) { return jint(7); };
   f.CallIntMethodV = [](JNIEnv*, jobject, jmethodID m, va_list) {
     const char* name = reinterpret_cast<const char*>(m);
@@ -280,22 +282,34 @@ int main(int argc, char** argv) {
   activity.clazz = anything();
   activity.assetManager = &assets;
   activity.internalDataPath = activity.externalDataPath = folder.c_str();
-  ANativeActivity_onCreate(&activity, nullptr, 0);
-  callbacks.onResume(&activity);
-  callbacks.onInputQueueCreated(&activity, &g_queue);
-  callbacks.onNativeWindowCreated(&activity, &g_window);
-  callbacks.onWindowFocusChanged(&activity, 1);
+  auto tell = [&](auto callback, auto... v) { if (callback) callback(&activity, v...); };
+  auto create = [&] {
+    callbacks = {};
+    ANativeActivity_onCreate(&activity, nullptr, 0);
+    tell(callbacks.onResume);
+    tell(callbacks.onInputQueueCreated, &g_queue);
+    tell(callbacks.onNativeWindowCreated, &g_window);
+    tell(callbacks.onWindowFocusChanged, 1);
+  };
+  create();
 
   for (std::string line;;) {
     std::vector<pollfd> wait{{input, POLLIN, 0}};
     for (auto& [fd, w] : g_watches) wait.push_back({fd, POLLIN, 0});
     if (poll(wait.data(), wait.size(), -1) < 0) continue;
     runSomeJava();
-    for (size_t i = 1; i < wait.size(); i++) if (wait[i].revents) g_watches[wait[i].fd].call(wait[i].fd, ALOOPER_EVENT_INPUT, g_watches[wait[i].fd].data);
+    for (size_t i = 1; i < wait.size(); i++) if (wait[i].revents) {
+      const Watch w = g_watches[wait[i].fd];
+      if (!w.call(wait[i].fd, ALOOPER_EVENT_INPUT, w.data)) g_watches.erase(wait[i].fd);
+    }
+    if (std::exchange(g_recreate, false)) {
+      tell(callbacks.onPause), tell(callbacks.onNativeWindowDestroyed, &g_window), tell(callbacks.onInputQueueDestroyed, &g_queue), tell(callbacks.onDestroy);
+      create();
+    }
     for (char c; wait[0].revents && read(input, &c, 1) == 1;) {
       if (c != '\n') { line += c; continue; }
-      if (line == "background 1 0") callbacks.onPause(&activity), callbacks.onNativeWindowDestroyed(&activity, &g_window);
-      else if (line == "background 0 0") g_window.bufferWidth = g_window.bufferHeight = 0, callbacks.onResume(&activity), callbacks.onNativeWindowCreated(&activity, &g_window);
+      if (line == "background 1 0") tell(callbacks.onPause), tell(callbacks.onNativeWindowDestroyed, &g_window);
+      else if (line == "background 0 0") g_window.bufferWidth = g_window.bufferHeight = 0, tell(callbacks.onResume), tell(callbacks.onNativeWindowCreated, &g_window);
       else act(line.c_str());
       line.clear();
       if (!g_queue.events.empty() && g_queue.call) g_queue.call(0, ALOOPER_EVENT_INPUT, g_queue.data);

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -60,6 +61,35 @@ class Writer {
   [[noreturn]] void fail() { throw std::runtime_error("cannot write " + path_ + ": " + strerror(errno)); }
   std::string path_;
   int fd_;
+};
+
+// The server has the files packed, by gzip.
+class Unpacker {
+ public:
+  explicit Unpacker(std::string name) : name_(std::move(name)) { if (inflateInit2(&z_, 16 + MAX_WBITS) != Z_OK) refuse("no memory"); }
+  ~Unpacker() { inflateEnd(&z_); }
+  Unpacker(const Unpacker&) = delete;
+  Unpacker& operator=(const Unpacker&) = delete;
+  void add(const void* data, size_t size, const std::function<void(const void*, size_t)>& take) {
+    z_.next_in = static_cast<Bytef*>(const_cast<void*>(data));
+    z_.avail_in = uInt(size);
+    do {
+      if (ended_) refuse(name_ + " is damaged");  // something comes after the end
+      z_.next_out = part_.data();
+      z_.avail_out = uInt(part_.size());
+      const int r = inflate(&z_, Z_NO_FLUSH);
+      if (r == Z_BUF_ERROR) return;  // it wants more
+      if (r != Z_OK && r != Z_STREAM_END) refuse(name_ + " is damaged");
+      ended_ = r == Z_STREAM_END;
+      if (const size_t n = part_.size() - z_.avail_out) take(part_.data(), n);
+    } while (z_.avail_in || !z_.avail_out);
+  }
+
+ private:
+  std::string name_;
+  z_stream z_{};
+  bool ended_ = false;
+  std::vector<Bytef> part_ = std::vector<Bytef>(1 << 16);
 };
 
 void writeFile(const std::string& path, const std::string& text) {
@@ -155,6 +185,7 @@ bool look(const App& app, const Fetch& fetch, const Tell& tell) {
   uint64_t all = 0, done = 0;
   std::string own;
   for (auto& f : list.files) if (app.sha256(f.path) != f.sha256) missing.push_back(&f), all += f.size, own += f.path + "\n";
+  tell(0, all);
   const std::string made = app.folder + "/new";
   fs::remove_all(made);
   for (const File* f : missing) {
@@ -168,11 +199,14 @@ bool look(const App& app, const Fetch& fetch, const Tell& tell) {
     Writer out(path);
     monarch_steam::Sha256 sum;
     uint64_t size = 0;
-    fetch(f->sha256, [&](const void* data, size_t n) {
-      if ((size += n) > f->size) refuse(f->path + " is longer than it should be");
-      sum.add(data, n);
-      out.add(data, n);
-      tell(done + size, all);
+    Unpacker unpacker(f->path);
+    fetch(f->sha256 + ".gz", [&](const void* packed, size_t length) {
+      unpacker.add(packed, length, [&](const void* data, size_t n) {
+        if ((size += n) > f->size) refuse(f->path + " is longer than it should be");
+        sum.add(data, n);
+        out.add(data, n);
+        tell(done + size, all);
+      });
     });
     if (size != f->size || sum.finish() != f->sha256) refuse(f->path + " is damaged");
     out.finish();

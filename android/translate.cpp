@@ -34,7 +34,9 @@ void monarch_app::translate(const std::vector<std::string>& programs, const std:
   if (again && !monarch::hasBusyFunctions(game + "/modules")) return;
   beginProgress("Preparing the game");
   tellProgress(again ? kAgain : "Translating the game for this phone. This is done only once.", -1);
-  void* library = dlopen("libmonarchc.so", RTLD_NOW | RTLD_LOCAL);
+  const char* update = getenv("MONARCH_UPDATE");  // see start/start.cpp
+  const std::string newer = std::string(update ? update : "") + "/lib/libmonarchc.so";
+  void* library = dlopen(access(newer.c_str(), R_OK) ? "libmonarchc.so" : newer.c_str(), RTLD_NOW | RTLD_LOCAL);
   auto* run = library ? reinterpret_cast<decltype(&monarch_translate)>(dlsym(library, "monarch_translate")) : nullptr;
   if (!run) throw std::runtime_error(dlerror());
   const std::string root = game + "/root", modules = game + "/modules", libraries = game + "/ready", builtins = game + "/builtins.a";

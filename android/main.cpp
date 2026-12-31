@@ -244,7 +244,14 @@ void makeDirectories(const std::string& path) {
   for (size_t at = path.find('/', 1); at != std::string::npos; at = path.find('/', at + 1)) mkdir(path.substr(0, at).c_str(), 0700);
 }
 
+std::string textOf(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(f), {}};
+}
+
 std::string readAsset(AAssetManager* assets, const std::string& name) {
+  if (const char* update = getenv("MONARCH_UPDATE"); update && *update)  // see start/start.cpp
+    if (const std::string path = update + ("/" + name); !access(path.c_str(), F_OK)) return textOf(path);
   AAsset* a = AAssetManager_open(assets, name.c_str(), AASSET_MODE_BUFFER);
   if (!a) throw std::runtime_error("the app has no file " + name);
   std::string s(size_t(AAsset_getLength64(a)), 0);
@@ -289,11 +296,6 @@ std::string replaced(std::string s, const std::vector<std::pair<std::string, std
   for (auto& [name, value] : values)
     for (size_t at; (at = s.find(name)) != std::string::npos;) s.replace(at, name.size(), value);
   return s;
-}
-
-std::string textOf(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  return {std::istreambuf_iterator<char>(f), {}};
 }
 
 struct Start { AAssetManager* assets; std::string files; JavaVM* java; std::vector<std::string> nameServers; };
@@ -371,9 +373,9 @@ void startGame(const Start& s) {
   monarch_runtime::g_connectToDisplay = monarch_x11::connect;
   if (steam) {
     std::vector<monarch_app::Key> keys;
-    if (!monarch_app::readKeys(readAsset(s.assets, "keyboard.keys"), keys)) throw std::runtime_error("the app has no keyboard");
+    if (!monarch_app::readKeys(readAsset(s.assets, "game/keyboard.keys"), keys)) throw std::runtime_error("the app has no keyboard");
     g_hands.offerKeyboard(std::move(keys));
-    g_surface.offerKeyboard(readAsset(s.assets, "keyboard.gray"));
+    g_surface.offerKeyboard(readAsset(s.assets, "game/keyboard.gray"));
     monarch_app::acceptGames(client);
     monarch_app::startSteam();
     if (arguments.empty()) {
@@ -457,6 +459,7 @@ void redirectOutput(const std::string& logs) {
   close(fd);
   setvbuf(stdout, nullptr, _IOLBF, 0);
   fputs(kBuild, stderr);
+  if (const char* note = getenv("MONARCH_NOTE"); note && *note) fprintf(stderr, "monarch: updates: %s\n", note);
 }
 
 void measure(ANativeActivity* a) {

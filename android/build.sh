@@ -8,6 +8,7 @@
 # and whatever else the game needs. With TRANSLATOR=<libmonarchc.so> (translator.sh) the app
 # makes modules/ on the phone when it starts for the first time, of what `start` names. The keystore, password "android", is made if
 # it does not exist. Android only updates an app that is signed with the same one.
+# UPDATES=<https://.../> is where the app looks for newer versions of itself, made by publish.sh. Without it, nowhere.
 # PACKAGE and LABEL are the names of the app for Android and for the player.
 # LOW=1 keeps the addresses free that programs without -pie need (low/). Android offers that only to debuggable apps.
 # Needs ImageMagick with DejaVu Sans, a JDK, dalvik-exchange, libandroid-23-java, aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
@@ -16,9 +17,10 @@ here=$(cd "$(dirname "$0")" && pwd); root=$here/..
 game=$(realpath "$1"); apk=$(realpath "$2"); keys=$(realpath "${KEYSTORE:?}")
 cxx=$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android30-clang++)
 work=$(mktemp -d); trap 'rm -r "$work"' EXIT
+[ -e "$keys" ] || keytool -genkeypair -keystore "$keys" -storepass android -alias monarch -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Project Monarch"
 
 mkdir -p "$work/apk/lib/arm64-v8a" "$work/apk/assets/game" "$work/res/mipmap"
-"$here/keyboard.py" "$work/apk/assets"
+"$here/keyboard.py" "$work/apk/assets/game"
 CXX=$cxx "$root/host/build.sh" "$work/apk/lib/arm64-v8a/libmonarch-host.so"
 set -- "$here"/*.cpp "$root"/steam/*.cpp "$root"/compiler/busy.cpp "$root"/runtime/*.cpp "$root"/host/paths.cpp "$root"/host/systemv.cpp "$root"/host/connections.cpp "$root"/bridge/x11/*.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
 xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}
@@ -33,6 +35,13 @@ build="$number ($(git -C "$root" describe --always --dirty=+ 2> /dev/null || ech
 # -z global: the recompiled files find the runtime although nothing in them names this library.
 "$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror -DMONARCH_BUILD="\"$build\"" "$@" -o "$work/apk/lib/arm64-v8a/libmonarch.so" \
   -static-libstdc++ -Wl,-z,global -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl -lz
+echo '{ global: ANativeActivity_onCreate; local: *; };' > "$work/shown"
+"$cxx" -shared -fPIC -std=c++20 -O2 -Wall -Wextra -Werror -DMONARCH_BUILD="\"$number\"" "$here/start/start.cpp" "$here/web.cpp" "$here/progress.cpp" "$root"/update/*.cpp "$root/steam/sha256.cpp" \
+  -o "$work/apk/lib/arm64-v8a/libmonarch-start.so" -static-libstdc++ -Wl,--version-script,"$work/shown" -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -landroid -llog -ldl -lz
+# Where the app looks for newer versions of itself, and the key of those that it takes: its own.
+if [ -n "${UPDATES:-}" ]; then
+  { echo "$UPDATES"; keytool -exportcert -rfc -keystore "$keys" -storepass android -alias monarch 2> /dev/null | openssl x509 -noout -modulus | sed 's/^Modulus=//'; } > "$work/apk/assets/update"
+fi
 
 if [ -n "${TRANSLATOR:-}" ]; then
   cp "$TRANSLATOR" "$work/apk/lib/arm64-v8a/libmonarchc.so"
@@ -61,6 +70,5 @@ sed "s|versionCode=\"1\"|versionCode=\"$number\"|; s|package=\"[^\"]*\"|package=
 aapt package -f -M "$work/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
 (cd "$work/apk" && zip -qr ../app.zip lib assets classes.dex)
 rm -f "$apk"; zipalign -p 4 "$work/app.zip" "$apk"
-[ -e "$keys" ] || keytool -genkeypair -keystore "$keys" -storepass android -alias monarch -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Project Monarch"
 apksigner sign --ks "$keys" --ks-pass pass:android --min-sdk-version 30 "$apk"
 echo "$(basename "$apk"), build $build: $(du -m "$apk" | cut -f1) MB, $(wc -l < "$work/names") files of the game"

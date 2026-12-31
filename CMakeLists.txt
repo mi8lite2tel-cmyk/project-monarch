@@ -87,6 +87,7 @@ if(QEMU_AARCH64 AND AARCH64_CXX)
     endif()
   endif()
   if(DEFINED ENV{ANDROID_NDK})
+    add_test(NAME start COMMAND ${CMAKE_SOURCE_DIR}/tests/start/run.sh ${CMAKE_BINARY_DIR}/start)
     add_test(NAME android COMMAND ${CMAKE_SOURCE_DIR}/tests/android/run.sh $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/android)
   endif()
   if(EXISTS /usr/include/alsa/asoundlib.h)  # package libasound2-dev

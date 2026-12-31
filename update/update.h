@@ -31,7 +31,8 @@ struct App {
 using Fetch = std::function<void(const std::string& name, const std::function<void(const void*, size_t)>& take)>;
 using Tell = std::function<void(uint64_t done, uint64_t all)>;
 
-// Loads a newer version if there is one. True: choose() will give it.
+// Loads a newer version if there is one. True: choose() will give it. The server has "update.txt" and the
+// files as "<SHA-256>.gz". The first call of `tell` comes before anything of the version in use is touched.
 bool look(const App&, const Fetch&, const Tell&);
 
 // The folder of the version to start; empty for the one in the APK. `counts`: this is a new start of the app.

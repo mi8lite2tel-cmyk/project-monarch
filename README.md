@@ -134,10 +134,17 @@ CXX=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh host-test
 ```
 
-The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs, starts and signs in. Steam starts Brick Rigs with Monarch as its compatibility tool. The game opens in a window and a process of its own. Before the first start the app translates it. This way has been tested in an emulated system with the limits of Android, not on a phone yet:
+The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs, starts and signs in. Steam starts Brick Rigs with Monarch as its compatibility tool. The game opens in a window and a process of its own. Before the first start the app translates it. Libraries that a game lacks are loaded from Ubuntu 20.04. On the phone the game gets past Steam's check and loads Vulkan; a picture of it has not been seen yet:
 
 ```sh
 MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/steam.sh libmonarchc.so steam-app monarch-steam.apk
+```
+
+With `UPDATES=https://.../` the app looks there for a newer version of itself each time it starts, and goes back if that one does not work. `publish.sh` makes the signed files for that server from an APK with the same key:
+
+```sh
+KEYSTORE=debug.keystore android/publish.sh monarch-steam.apk server
+ANDROID_NDK=/path/to/ndk tests/start/run.sh start-test   # tries it on Linux
 ```
 
 ## What is in here
@@ -150,6 +157,7 @@ MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android
 | `host/` | `monarch-host`: runs ordinary ARM64 programs for Linux inside an Android app without root |
 | `bridge/` | Native libraries for recompiled programs: Vulkan, generated from `vk.xml`, sound, the list of devices, and an X server for windows and input |
 | `steam/` | Loads, checks and unpacks Valve's Steam client, and offers Monarch to it as a compatibility tool |
+| `update/` | Newer versions of the app without another APK: signature, list of files, choice of one that works |
 | `android/` | The app: files, screen, fingers, keyboard, Steam client and its games, APK |
 | `tests/` | Comparison with a real x86-64 processor |
 | `tools/` | `recompile.py` for a program with all its libraries, `tpde.sh` to get TPDE, `count` to count executed ARM64 instructions |

@@ -13,7 +13,7 @@ value() { echo "$info" | sed "s/.* $1='\([^']*\)'.*/\1/"; }
   # Android runs the other programs of an app only from the APK.
   (cd "$work/apk" && find assets/game lib/arm64-v8a/libmonarch.so lib/arm64-v8a/libmonarchc.so -type f 2> /dev/null | LC_ALL=C sort) | while read -r f; do
     sum=$(sha256sum < "$work/apk/$f" | cut -d' ' -f1)
-    [ -e "$out/$sum" ] || cp "$work/apk/$f" "$out/$sum"
+    [ -e "$out/$sum.gz" ] || gzip -9nc "$work/apk/$f" > "$out/$sum.gz"
     echo "$sum $(stat -c %s "$work/apk/$f") $(echo "$f" | sed 's|^assets/||; s|^lib/arm64-v8a/|lib/|')"
   done
 } > "$work/list"

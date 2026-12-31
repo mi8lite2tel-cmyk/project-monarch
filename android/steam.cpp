@@ -39,9 +39,10 @@ namespace {
 std::string g_root;
 pid_t g_client = -1;
 
-// Android lets an app run only the programs that lie beside its library.
+// Android lets an app run only the programs that came in its APK.
 const std::string& host() {
   static const std::string path = [] {
+    if (const char* folder = getenv("MONARCH_LIBRARIES")) return folder + std::string("/libmonarch-host.so");  // see start/start.cpp
     Dl_info info{};
     dladdr(reinterpret_cast<void*>(&prepareSteam), &info);
     const std::string own = info.dli_fname ? info.dli_fname : "";

@@ -81,7 +81,7 @@ int main(int, char** argv) {
   CHECK(messageOf([&] { look(app, fetch, tell); }) == "the connection broke off");
   CHECK(choose(app, true).empty());
   cut = false, done = 0;
-  broken = list.files[2].sha256;
+  broken = list.files[2].sha256 + ".gz";
   CHECK(messageOf([&] { look(app, fetch, tell); }).ends_with("lib/libmonarch.so is damaged"));
   CHECK(choose(app, true).empty());
 

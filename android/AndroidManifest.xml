@@ -8,7 +8,7 @@
   <application android:label="Monarch" android:icon="@mipmap/icon" android:hasCode="true" android:extractNativeLibs="true" android:debuggable="false" android:appCategory="game" android:allowBackup="false" android:allowNativeHeapPointerTagging="false">
     <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode">
-      <meta-data android:name="android.app.lib_name" android:value="monarch"/>
+      <meta-data android:name="android.app.lib_name" android:value="monarch-start"/>
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>
@@ -16,7 +16,7 @@
     </activity>
     <activity android:name="org.projectmonarch.Game" android:process=":game" android:exported="false" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode">
-      <meta-data android:name="android.app.lib_name" android:value="monarch"/>
+      <meta-data android:name="android.app.lib_name" android:value="monarch-start"/>
     </activity>
     <provider android:name="org.projectmonarch.Log" android:authorities="org.projectmonarch.game.log" android:exported="false" android:grantUriPermissions="true"/>
     <service android:name="org.projectmonarch.Steam" android:exported="false"/>
