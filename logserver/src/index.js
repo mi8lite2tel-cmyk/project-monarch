@@ -1,8 +1,9 @@
-// Takes logs from the Monarch app and gives them only to who has READ_KEY. README.md has the API.
+// Takes logs from the Monarch app and gives them only to who has READ_KEY. README.md has the API,
+// public/ the page that shows them.
 const kMost = 4 << 20;  // bytes of one log as sent
 const kDays = 30;
 const kStart = "monarch: build ";  // the first line of each log
-const kKinds = ["crash", "manual"];
+const kKinds = ["crash", "problem", "manual"];
 
 const answer = (status, body) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 const refuse = (status, error) => answer(status, { error });
@@ -41,10 +42,11 @@ async function firstLine(bytes, packed) {
   return text.split("\n", 1)[0].slice(0, 200);
 }
 
+const mayGoOn = async (request, env, what) => (await env.LIMIT.limit({ key: `${what} ${request.headers.get("cf-connecting-ip") ?? "none"}` })).success;
+
 async function take(request, env) {
   // The address is only a key of the limiter; it is not stored.
-  const { success } = await env.LIMIT.limit({ key: request.headers.get("cf-connecting-ip") ?? "none" });
-  if (!success) return refuse(429, "too many logs, try again in a minute");
+  if (!(await mayGoOn(request, env, "send"))) return refuse(429, "too many logs, try again in a minute");
   if (Number(request.headers.get("content-length")) > kMost) return refuse(413, "too long");
   const encoding = request.headers.get("content-encoding") ?? "";
   if (encoding && encoding !== "gzip") return refuse(415, "only gzip or plain text");
@@ -98,7 +100,7 @@ export default {
     const id = match[1];
     if (request.method === "POST" && !id) return take(request, env);
     if (request.method !== "GET" && !(request.method === "DELETE" && id)) return refuse(405, "not possible");
-    if (!(await allowed(request, env))) return refuse(401, "the key is missing or wrong");
+    if (!(await allowed(request, env))) return (await mayGoOn(request, env, "guess")) ? refuse(401, "the key is missing or wrong") : refuse(429, "too many wrong keys, try again in a minute");
     if (request.method === "DELETE") return await env.LOGS.delete(id), answer(200, { deleted: id });
     return id ? give(env, id) : list(env, url.searchParams.get("after") ?? "");
   },

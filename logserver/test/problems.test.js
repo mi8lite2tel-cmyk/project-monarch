@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { problemsOf, summaryOf } from "../public/problems.js";
+
+const log = `monarch: build 85 (0c85b7f)
+monarch: the last game:
+monarch: the game is /home/steam/steamapps/common/Brick Rigs/BrickRigs/Game
+monarch: Vulkan 1.1.128 on Adreno (TM) 660, driver 80212000
+monarch: the driver refuses pipeline a-b with -13: x
+monarch: the driver refuses pipeline a-c with -13: x
+monarch: pipeline a-b draws nothing, the game goes on
+monarch: vkAllocateDescriptorSets says -1000069000
+monarch: the game ended with code 0
+monarch: Steam:
+monarch: the game ended with code 0
+`;
+
+test("each kind of problem is there once, the worst first", () => {
+  const found = problemsOf(log);
+  assert.deepEqual(found.map((p) => [p.level, p.cases]), [[1, 2], [1, 1], [0, 1]]);
+  assert.equal(problemsOf(log + "monarch: signal 11, address 0x0\n")[0].title, "Игра вылетела");
+  assert.equal(problemsOf("monarch: vkQueueSubmit says -4\n")[0].level, 2);
+  assert.equal(problemsOf("monarch: vkQueueSubmit says -77\n")[0].level, 1);
+  assert.deepEqual(problemsOf("monarch: build 85\nmonarch: the game ended with code 0\n"), []);
+});
+
+test("the summary names the game and its end", () => {
+  assert.deepEqual(summaryOf(log, "manual"), { game: "Brick Rigs", driver: "Adreno (TM) 660", ending: "закрылась нормально" });
+  assert.equal(summaryOf("monarch: build 86\n", "crash").ending, "оборвалась");
+});
