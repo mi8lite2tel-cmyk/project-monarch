@@ -24,6 +24,7 @@ echo 'hosts: files dns' > "$game/root/etc/nsswitch.conf"
 "${MONARCHC:?}" --install "$work/all" --root "$game/root" --target aarch64-linux-android30 "$game/root$places"/*.so* "$game"/modules/bridge/*.so* \
   --builtins "$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a)" | tail -1
 cp "$work"/all/*.so "$work"/all/*.contracts "$game/ready/"
+cp "$here/../steam/libraries.txt" "$game/libraries.txt"
 printf 'height 720\nsteam\n' > "$game/start"
 export PACKAGE="${PACKAGE:-org.projectmonarch.steam}" LABEL="${LABEL:-Monarch Steam}"
 LOW=1 "$here/build.sh" "$game" "$apk"

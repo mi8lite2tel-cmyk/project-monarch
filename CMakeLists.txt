@@ -61,6 +61,8 @@ target_link_options(x11-fuzz PRIVATE -fsanitize=address,undefined)
 add_test(NAME x11-fuzz COMMAND x11-fuzz)
 add_test(NAME low COMMAND ${CMAKE_SOURCE_DIR}/tests/low/run.sh ${CMAKE_BINARY_DIR}/low)
 add_test(NAME corrupted COMMAND ${CMAKE_SOURCE_DIR}/tests/corrupted/run.py $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/corrupted)
+add_test(NAME libraries COMMAND ${CMAKE_SOURCE_DIR}/tests/steam/libraries.sh ${CMAKE_BINARY_DIR}/libraries)  # needs zlib1g-dev
+add_test(NAME update COMMAND ${CMAKE_SOURCE_DIR}/tests/update/run.sh ${CMAKE_BINARY_DIR}/update)
 add_test(NAME steam COMMAND ${CMAKE_SOURCE_DIR}/tests/steam/run.sh ${CMAKE_BINARY_DIR}/steam)  # needs zlib1g-dev; with JAVA_HOME also what the app loads with Java
 find_program(QEMU_SYSTEM qemu-system-aarch64)
 if(QEMU_SYSTEM AND DEFINED ENV{TEST_KERNEL} AND DEFINED ENV{TEST_BUSYBOX})  # both for ARM64, see README

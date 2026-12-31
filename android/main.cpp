@@ -334,6 +334,7 @@ void startGame(const Start& s) {
       stat(p.c_str(), &info);
       version += "\n" + p + " " + std::to_string(info.st_size) + " " + std::to_string(info.st_mtime);
     }
+    version += "\n" + monarch_app::completeGame(s.java, s.files, programs);
     monarch_app::translate(programs, game, version, "translated-" + std::to_string(std::hash<std::string>{}(programs[0])));
     for (auto& v : monarch_app::environmentOf(played)) if (!v.starts_with("HOME=") && !v.starts_with("LANG=")) environment.push_back(v);
     environment[0] = "HOME=/home/steam";

@@ -17,10 +17,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "../bridge/x11/server.h"
+#include "../runtime/internal.h"
 #include "../steam/install.h"
+#include "../steam/libraries.h"
 #include "../steam/tool.h"
 #include "progress.h"
 #include "web.h"
@@ -136,6 +144,43 @@ void prepareSteam(JavaVM* vm, const std::string& files, std::vector<std::string>
   if (nameServers.empty()) nameServers = {"8.8.8.8", "1.1.1.1"};
   monarch_steam::describeComputer(g_root, {getuid(), nameServers});
   monarch_steam::offerMonarch(g_root);
+}
+
+std::string completeGame(JavaVM* vm, const std::string& files, const std::vector<std::string>& programs) {
+  g_root = files + "/steam/root";
+  const std::string game = files + "/game";
+  static const std::string missed = game + "/looked-for";
+  std::set<std::string> wanted;
+  std::ifstream before(missed);
+  for (std::string name; before >> name;) wanted.insert(name);
+  static std::set<std::string> noted;
+  noted = wanted;
+  monarch_runtime::g_onMissingLibrary = [](const char* name) {
+    static std::mutex one;
+    std::lock_guard lock(one);
+    if (!noted.insert(name).second) return;
+    fprintf(stderr, "monarch: the game looked for %s, which is not there\n", name);
+    std::ofstream(missed, std::ios::app) << name << '\n';
+  };
+  monarch_steam::LibraryPlaces places{{}, {game + "/root/lib/x86_64-linux-gnu", game + "/root/lib64", game + "/modules/bridge"}, game + "/root/usr/lib/x86_64-linux-gnu", g_root};
+  std::ifstream list(game + "/libraries.txt", std::ios::binary);
+  places.list.assign(std::istreambuf_iterator<char>(list), {});
+  bool visible = false;
+  const auto report = loadLibraries(programs, wanted, places, monarch_steam::Tools{
+      [&](const std::string& url, uint64_t from, const std::function<void(const void*, size_t)>& take) {
+        if (!std::exchange(visible, true)) beginProgress("Preparing the game");
+        load(vm, url, from, take);
+      },
+      [&](const std::vector<std::string>& program) { return waitFor(start(program, {"PATH=/usr/bin:/bin"}, g_root)); },
+      [&](double done) { tellProgress("Loading libraries from Ubuntu that this game needs.", done); }});
+  if (visible) endProgress();
+  for (auto& name : report.unknown) fprintf(stderr, "monarch: the game needs %s, and Monarch does not know where to get it\n", name.c_str());
+  std::set<std::string> have;
+  std::error_code none;
+  for (auto& e : std::filesystem::directory_iterator(places.to, none)) have.insert(e.path().filename());
+  std::string all;
+  for (auto& name : have) all += name + " ";
+  return all;
 }
 
 void startSteam() {

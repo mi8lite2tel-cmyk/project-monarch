@@ -46,6 +46,7 @@ Bridge g_bridges[kBridgeCount];
 int (*g_connectToDisplay)() = nullptr;
 const Device* g_gamepad = nullptr;
 void (*g_onExit)(int) = nullptr;
+void (*g_onMissingLibrary)(const char*) = nullptr;
 
 // The code that is running keeps its registers in the processor or on the ARM
 // stack, so the function gets a state of its own.
@@ -496,10 +497,20 @@ int64_t openProcessor() {
   return fd;
 }
 
+// The loader of the program asks for a library in one folder after the other, and in this one last.
+void lookedInVain(const char* path) {
+  constexpr std::string_view last = "/usr/lib/";
+  const std::string_view all = path;
+  if (!all.starts_with(last)) return;
+  const std::string_view name = all.substr(last.size());
+  if (name.starts_with("lib") && name.find('/') == name.npos && name.find(".so") != name.npos) g_onMissingLibrary(std::string(name).c_str());
+}
+
 int64_t openAt(uint64_t dir, uint64_t path, uint64_t flags, uint64_t mode) {
   if (isGamepad(path)) return g_gamepad->open(int(openFlags(flags, true)));
   if (path && !strcmp(reinterpret_cast<const char*>(path), "/proc/cpuinfo")) return openProcessor();
   int64_t r = hostCall(SYS_openat, dir, realPath(path), openFlags(flags, true), mode);
+  if (r == -ENOENT && g_onMissingLibrary) lookedInVain(reinterpret_cast<const char*>(path));
   return r == -EACCES ? steamCall(SYS_openat, dir, path, flags, mode) : r;
 }
 

@@ -22,6 +22,7 @@ int main(int argc, char** argv) try {
     setenv("SDL_JOYSTICK_DEVICE", monarch_gamepad::kPath, 0);
   }
   monarch_runtime::setModuleDirectory(argv[1]);
+  monarch_runtime::g_onMissingLibrary = [](const char* name) { fprintf(stderr, "monarch: the program looked for %s, which is not there\n", name); };
   monarch_runtime::loadProgram(argv[2], argc - 2, argv + 2, environ);
   monarch_runtime::runProgram();
 } catch (std::exception& e) {

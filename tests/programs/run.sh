@@ -36,6 +36,7 @@ for p in exceptions threads system libraries tails-gcc tails-fixed tails-clang t
     echo "$p: exit code $arm instead of $code"; diff "$p.expected" "$p.actual" | head -20; head -5 "$p.errors"; failed=1
   fi
 done
+[ "$(grep -c 'looked for lib' libraries.errors)" = 1 ] && grep -q 'looked for libnowhere.so.5' libraries.errors || { echo "libraries: no note about the library that is nowhere"; failed=1; }
 mkdir -p own/home/steam steam/home/steam
 ./folders "$PWD/own/home/steam" > folders.expected
 MONARCH_STEAM="$PWD/steam" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules ./folders /home/steam > folders.actual 2> folders.errors || true

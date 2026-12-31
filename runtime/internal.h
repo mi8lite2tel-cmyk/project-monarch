@@ -106,6 +106,7 @@ uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t
 
 // ---- programs
 extern void (*g_onExit)(int code);  // called before the program ends the process; null: not wanted
+extern void (*g_onMissingLibrary)(const char* name);  // its loader found this one nowhere; null: not wanted
 struct Program {
   std::string path;       // what /proc/self/exe has to say
   uint64_t entry = 0;     // of the system loader (or of a static program)
