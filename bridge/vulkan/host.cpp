@@ -582,10 +582,37 @@ uint64_t acquire(uint32_t function, PFN_vkVoidFunction f, const uint64_t* a) {
   return uint64_t(forProgram(result, result < 0 && s && s->lost()));
 }
 
+// How smooth the game is, twice a minute.
+void countPicture() {
+  using Clock = std::chrono::steady_clock;
+  static std::mutex busy;
+  static Clock::time_point since, last;
+  static int count = 0;
+  static Clock::duration longest{};
+  std::lock_guard lock(busy);
+  const auto now = Clock::now();
+  if (last == Clock::time_point{} || now - last > std::chrono::seconds(5)) {  // it was loading or away
+    since = last = now;
+    count = 0;
+    longest = {};
+    return;
+  }
+  count++;
+  longest = std::max(longest, now - last);
+  last = now;
+  const double seconds = std::chrono::duration<double>(now - since).count();
+  if (seconds < 30) return;
+  fprintf(stderr, "monarch: %.1f pictures a second, the longest took %.0f ms\n", count / seconds, std::chrono::duration<double, std::milli>(longest).count());
+  since = now;
+  count = 0;
+  longest = {};
+}
+
 // The driver gets the call without a window too, because the program expects its semaphores to be used up.
 uint64_t present(PFN_vkVoidFunction f, const uint64_t* a) {
   auto* info = take<const VkPresentInfoKHR*>(a[1]);
   auto result = VkResult(callDriver(k_vkQueuePresentKHR, f, a));
+  if (result >= 0) countPicture();
   if (result >= 0 && driver().onFirstPicture) if (auto first = driver().onFirstPicture.exchange(nullptr)) first();
   bool anyLost = false;
   for (uint32_t i = 0; i < info->swapchainCount; i++) {

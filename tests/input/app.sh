@@ -46,6 +46,9 @@ grep -q "^layer Monarch controls: shown, painted, from 0 0 to 1280 720" data/log
 finger 130 245 130 200  # W
 finger 400 150 440 160  # looks around
 finger 586 205 586 205  # E
+# While nobody sees the program its clock stands still.
+say "key 59 1" "key 59 0"; sleep 1; say "background 1 0"; sleep 5; say "background 0 0"; sleep 0.5; say "key 59 1" "key 59 0"; sleep 1
+[ "$(grep -c "^time: nothing missed, waited well" data/log.txt)" = 2 ] || { echo "the program notices that it was away"; grep "^time" data/log.txt; exit 1; }
 say "motion 604 32" "button 1 1"  # Escape; nobody is there any more to hear of the end of the touch
 for try in $(seq 50); do kill -0 $phone 2>/dev/null || break; sleep 0.1; done
 [ "$(grep -E "^(W|E) (down|up)|^crashed" data/log.txt | tr '\n' ' ')" = "W down W up E down E up crashed with signal 11, sum 125250 " ] || { echo "the controls send something else"; tail -20 data/log.txt; exit 1; }

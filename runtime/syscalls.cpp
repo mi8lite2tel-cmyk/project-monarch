@@ -725,16 +725,25 @@ int64_t dispatchCall(GuestState* s, uint64_t nr, uint64_t a, uint64_t b, uint64_
     SAME(fstatfs) SAME(getpriority) SAME(setpriority) SAME(sched_setparam) SAME(sched_getparam) SAME(sched_setscheduler)
     SAME(sched_getscheduler) SAME(sched_get_priority_max) SAME(sched_get_priority_min) SAME(sched_rr_get_interval) SAME(sched_setaffinity)
     SAME(sched_getaffinity) SAME(sched_setattr) SAME(sched_getattr) SAME(mlock) SAME(munlock) SAME(mlockall) SAME(munlockall) SAME(mlock2) SAME(prctl)
-    SAME(gettid) SAME(tkill) SAME(futex) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
-    SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_getres) SAME(clock_nanosleep) SAME(ioprio_get)
+    SAME(gettid) SAME(tkill) SAME(getdents64) SAME(restart_syscall) SAME(fadvise64) SAME(timer_create) SAME(timer_settime)
+    SAME(timer_gettime) SAME(timer_getoverrun) SAME(timer_delete) SAME(clock_getres) SAME(ioprio_get)
     SAME(ioprio_set) SAME(inotify_init1) SAME(inotify_rm_watch) SAME(pselect6) SAME(ppoll) SAME(splice)
     SAME(tee) SAME(timerfd_create) SAME(timerfd_settime) SAME(timerfd_gettime) SAME(fallocate) SAME(signalfd4) SAME(eventfd2)
     SAME(epoll_create1) SAME(getcpu) SAME(getrandom) SAME(memfd_create) SAME(copy_file_range) SAME(membarrier)
     SAME(fgetxattr) SAME(sync) SAME(syncfs) SAME(readahead) SAME(capget)
 #undef SAME
     // The C library reads the clock without entering the kernel. Games ask for the time very often.
-    case x86::clock_gettime: return clock_gettime(clockid_t(a), reinterpret_cast<timespec*>(b)) ? -errno : 0;
+    case x86::clock_gettime: return readClock(clockid_t(a), reinterpret_cast<timespec*>(b));
     case x86::gettimeofday: return gettimeofday(reinterpret_cast<timeval*>(a), reinterpret_cast<struct timezone*>(b)) ? -errno : 0;
+    case x86::clock_nanosleep: {
+      timespec place;
+      return hostCall(SYS_clock_nanosleep, a, b, b & TIMER_ABSTIME ? reinterpret_cast<uint64_t>(systemTime(clockid_t(a), reinterpret_cast<const timespec*>(c), place)) : c, d);
+    }
+    case x86::futex: {  // only this kind waits until a moment, the others for a time
+      timespec place;
+      if ((b & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET && !(b & FUTEX_CLOCK_REALTIME)) d = reinterpret_cast<uint64_t>(systemTime(CLOCK_MONOTONIC, reinterpret_cast<const timespec*>(d), place));
+      return hostCall(SYS_futex, a, b, c, d, e, f);
+    }
     // Old calls that ARM64 only has in their newer form.
     case x86::open: return openAt(kHere, a, b, c);
     case x86::statx: return hostCall(SYS_statx, a, realPath(b), c, d, e);

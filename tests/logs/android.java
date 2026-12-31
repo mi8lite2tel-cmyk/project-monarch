@@ -29,7 +29,11 @@ public class Uri implements android.os.Parcelable { public static Uri parse(Stri
 // file android/app/ActivityManager.java
 package android.app;
 public class ActivityManager {
-  public java.util.List<String> getHistoricalProcessExitReasons(String name, int id, int most) { return java.util.Arrays.asList("a crash"); }
+  public java.util.List<String> getHistoricalProcessExitReasons(String name, int id, int most) { 
+    java.io.File f = new java.io.File("ends");
+    if (!f.exists()) return java.util.Arrays.asList("a crash");
+    try { return java.nio.file.Files.readAllLines(f.toPath()); } catch (java.io.IOException e) { throw new RuntimeException(e); }
+  }
 }
 // file android/widget/Toast.java
 package android.widget;

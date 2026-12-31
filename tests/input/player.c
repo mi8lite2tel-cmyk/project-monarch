@@ -4,9 +4,11 @@
 #include <SDL.h>
 #include <dlfcn.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t told;
@@ -14,6 +16,28 @@ static volatile int* volatile nowhere;
 static int deep(int n) { volatile int a[8]; a[n % 8] = n; return n ? deep(n - 1) + a[n % 8] : 0; }
 static void crashed(int n) { printf("crashed with signal %d, sum %d\n", n, deep(500)); fflush(stdout); _exit(3); }
 static void tell(int n) { told = n; }
+
+/* The clock that a game measures its threads with, and a wait until a moment of that clock. */
+static double seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+static void timed(void) {
+  static double last;
+  static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t c;
+  pthread_condattr_t a;
+  pthread_condattr_init(&a);
+  pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+  pthread_cond_init(&c, &a);
+  struct timespec until;
+  clock_gettime(CLOCK_MONOTONIC, &until);
+  if ((until.tv_nsec += 300000000) >= 1000000000) until.tv_nsec -= 1000000000, until.tv_sec++;
+  const double from = seconds();
+  pthread_mutex_lock(&m);
+  while (!pthread_cond_timedwait(&c, &m, &until));
+  pthread_mutex_unlock(&m);
+  const double to = seconds();
+  printf("time: %s, waited %s\n", !last || from - last < 3 ? "nothing missed" : "a long time has gone by", to - from > 0.29 && to - from < 2 ? "well" : "badly");
+  last = to;
+}
 
 /* The way of SDL 2.0.12, which does not start without this library. */
 static void* library;
@@ -88,6 +112,7 @@ int main(void) {
       case SDL_KEYUP: printf("%s up\n", SDL_GetKeyName(e.key.keysym.sym)); break;
       case SDL_KEYDOWN:
         if (e.key.keysym.sym == SDLK_ESCAPE) *nowhere = 1;
+        if (e.key.keysym.sym == SDLK_F1) timed();
         printf("%s down\n", SDL_GetKeyName(e.key.keysym.sym));
     }
     fflush(stdout);

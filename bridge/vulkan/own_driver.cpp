@@ -56,6 +56,7 @@ struct Window {
   std::condition_variable changed;
   uint64_t given = 0, shown = 0;  // numbers of pictures
   std::vector<Swapchain*> swapchains;
+  std::chrono::steady_clock::time_point nextLook = std::chrono::steady_clock::now() + std::chrono::seconds(20);
 };
 struct Surface {
   std::shared_ptr<Window> window = std::make_shared<Window>();
@@ -342,6 +343,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire(VkDevice d, VkSwapchainKHR handle, uint64
   using Clock = std::chrono::steady_clock;
   const auto until = timeout > uint64_t(INT64_MAX) / 2 ? Clock::time_point::max() : Clock::now() + std::chrono::nanoseconds(timeout);
   int free = -1;
+  Picture* seen = nullptr;  // is to be looked at
   {
     std::unique_lock lock(s.window->busy);
     for (;;) {
@@ -351,6 +353,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire(VkDevice d, VkSwapchainKHR handle, uint64
         best->state = Picture::Taken;
         free = std::exchange(best->free, -1);
         *index = uint32_t(best - s.pictures.data());
+        if (best->number && Clock::now() >= s.window->nextLook) seen = best, s.window->nextLook = Clock::now() + std::chrono::seconds(30);
         break;
       }
       if (Clock::now() >= until) return timeout ? VK_TIMEOUT : VK_NOT_READY;
@@ -359,6 +362,8 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire(VkDevice d, VkSwapchainKHR handle, uint64
       if (s.surface->output->gone()) return VK_ERROR_SURFACE_LOST_KHR;
     }
   }
+  if (seen)
+    if (const int black = s.surface->output->black(seen->buffer.native, s.width, s.height); black >= 0) fprintf(stderr, "monarch: %d of 100 points of the picture are black\n", black);
   if (!s.info.syncFiles) {
     closeFile(free);
     const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 0, nullptr, semaphore ? 1u : 0u, &semaphore};

@@ -32,6 +32,8 @@ class Output {
   virtual void free(void* native) = 0;
   // Shows the picture once `drawn`, a sync file, has happened; -1: it has. Numbers grow by one.
   virtual void show(void* native, uint32_t width, uint32_t height, int drawn, uint64_t number) = 0;
+  // How many of 100 points of a picture that is finished are black, or -1. For the log: whether there is a scene.
+  virtual int black(void* /*native*/, uint32_t /*width*/, uint32_t /*height*/) { return -1; }
 };
 // The picture of this number is on the screen. All before it are free once the sync file has happened. The receiver closes it.
 using Shown = std::function<void(uint64_t number, int free)>;

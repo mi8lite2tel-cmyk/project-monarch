@@ -513,9 +513,11 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     measure(a);
     g_surface.set(w);
     g_hands.setWindow(w);
+    monarch_runtime::stopClock(false);
     monarch_x11::refresh();
   };
   on.onNativeWindowDestroyed = [](ANativeActivity*, ANativeWindow*) {
+    monarch_runtime::stopClock(true);
     g_hands.setWindow(nullptr);
     g_surface.set(nullptr);
   };

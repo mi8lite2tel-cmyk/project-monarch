@@ -1,6 +1,7 @@
 // Shared by the parts of the runtime, not by recompiled code.
 #pragma once
 #include <signal.h>
+#include <time.h>
 
 #include <atomic>
 #include <cstdint>
@@ -87,6 +88,13 @@ enum : uint32_t { kVulkanBridge = 1, kSoundBridge, kBridgeCount };
 extern Bridge g_bridges[kBridgeCount];  // null: not part of this build
 // Makes the program's connections to an X server (bridge/x11). Null: they go to the system's.
 extern int (*g_connectToDisplay)();
+// Stops the clock of the program, for the time that its window is away: a thread that asks for the time waits, and
+// afterwards does not notice. Else a game that watches its own threads takes the one that waits for the window for
+// dead, and stops itself. The time of day goes on. One thread at a time.
+void stopClock(bool stop);
+int64_t readClock(clockid_t, timespec*);  // clock_gettime() of the program
+// A moment of the program's clock for the kernel. `place` is for the result; null stays null.
+const timespec* systemTime(clockid_t, const timespec*, timespec& place);
 // Shared memory of the program by its number, for that server. Null: no such number.
 std::shared_ptr<uint8_t> sharedMemory(int id, size_t& size);
 int64_t sharedMemoryCall(long nr, uint64_t a, uint64_t b, uint64_t c);  // shmget() and its family

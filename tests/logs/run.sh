@@ -2,7 +2,7 @@
 # Logs of games that break off go to a server (android/logs.cpp), in a Java of the computer: android.java
 # stands for what the app uses of Android. Usage: JAVA_HOME=<folder of a JDK> ANDROID_NDK=<folder> run.sh <work dir>
 set -eu
-here=$(cd "$(dirname "$0")" && pwd); root=$here/../..; mkdir -p "$1"; cd "$1"; rm -rf java classes include data server
+here=$(cd "$(dirname "$0")" && pwd); root=$here/../..; mkdir -p "$1"; cd "$1"; rm -rf java classes include data server ends
 mkdir -p java include classes server data/assets data/game
 ln -s "$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/sysroot/usr/include)/android" include/android
 # One file with all of the classes, because they are so short.
@@ -70,15 +70,21 @@ echo 201 > answer
 start 'expect with the developers'; arrived 2 crash  # the next start sends what is left
 [ -z "$(ls data/unsent)" ] || fail 'a log was left'
 printf "$broken" > data/game/log.txt; start 'expect with the developers'; arrived 3 crash  # both ended at once
+# Pushed away by the player, perhaps because the picture stood still.
+closed='ApplicationExitInfo(user=0 process=org.example reason=5 (X) y)\nApplicationExitInfo(user=0 process=org.example:game reason=%s (X) y)\nApplicationExitInfo(user=0 process=org.example:game reason=%s (X) y)\n'
+printf "$closed" 10 5 > ends; printf "$broken" > data/game/log.txt; start 'expect with the developers'; arrived 4 problem
+grep -q '^monarch: closed by hand' server/3-problem || fail 'the log does not say that the player closed the game'
+printf "$closed" 5 10 > ends; printf "$broken" > data/game/log.txt; start 'expect with the developers'; arrived 5 crash
+rm ends
 printf "$broken" > data/log.txt; echo 400 > answer
 start 'expect does not take this log'; [ -z "$(ls data/unsent)" ] || fail 'a log was left that the server does not want'
 echo 201 > answer
-start log 'expect by itself' 'press -1' 'expect with the developers'; arrived 4 manual
-start log 'expect Share as a file' 'press -3' 'expect starts an app' still; arrived 4 manual
+start log 'expect by itself' 'press -1' 'expect with the developers'; arrived 6 manual
+start log 'expect Share as a file' 'press -3' 'expect starts an app' still; arrived 6 manual
 start log 'press -2' still
 printf "$broken" > data/next.txt
-start game still; arrived 4 manual  # the player does not want it
-start log 'expect does not send logs by itself' 'press -1' 'expect with the developers'; arrived 5 manual
+start game still; arrived 6 manual  # the player does not want it
+start log 'expect does not send logs by itself' 'press -1' 'expect with the developers'; arrived 7 manual
 rm data/assets/logs; printf "$broken" > data/log.txt
-start share 'expect starts an app' still; arrived 5 manual
+start share 'expect starts an app' still; arrived 7 manual
 echo 'logs: they go to the server once the player agrees, also while a game goes on with errors, wait if it does not answer, and do not say whose they are'

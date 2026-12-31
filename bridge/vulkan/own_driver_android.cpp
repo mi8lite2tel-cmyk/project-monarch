@@ -65,7 +65,7 @@ class Window final : public Output {
     want.height = height;
     want.layers = 1;
     want.format = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-    // The processor never touches it. But with these two the pixels lie line after line, and not in an order that only the manufacturer knows.
+    // The processor hardly touches it. But with these two the pixels lie line after line, and not in an order that only the manufacturer knows.
     want.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
     AHardwareBuffer* buffer = nullptr;
     if (int e = AHardwareBuffer_allocate(&want, &buffer)) return fprintf(stderr, "monarch: no memory of the screen (%d)\n", e), false;
@@ -80,6 +80,21 @@ class Window final : public Output {
     return out.size != 0;
   }
   void free(void* native) override { AHardwareBuffer_release(static_cast<AHardwareBuffer*>(native)); }
+
+  int black(void* native, uint32_t width, uint32_t height) override {
+    auto* buffer = static_cast<AHardwareBuffer*>(native);
+    AHardwareBuffer_Desc has;
+    AHardwareBuffer_describe(buffer, &has);
+    void* at;
+    if (has.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM || AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &at)) return -1;
+    int count = 0;
+    for (uint32_t i = 0; i < 1000; i++) {  // 40 by 25
+      const uint32_t p = static_cast<const uint32_t*>(at)[(height * (2 * (i / 40) + 1) / 50) * has.stride + width * (2 * (i % 40) + 1) / 80];
+      count += (p & 0xff) < 8 && (p >> 8 & 0xff) < 8 && (p >> 16 & 0xff) < 8;
+    }
+    AHardwareBuffer_unlock(buffer, nullptr);
+    return count / 10;
+  }
 
   void show(void* native, uint32_t width, uint32_t height, int drawn, uint64_t number) override {
     int wide = 0, high = 0;

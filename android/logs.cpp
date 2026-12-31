@@ -438,14 +438,27 @@ void askForConsent(JNIEnv* e) {
                   {{"Always send", [] { decide('y'); }}, {"Never", [] { decide('n'); }}});
 }
 
+// Whether the player has pushed the app away, perhaps because nothing moved any more. For Android that ends all its
+// processes. `ends` is what lastEnds() says, the newest first.
+bool closedByHand(const std::string& ends, bool game) {
+  for (size_t at = 0; (at = ends.find(" process=", at)) != ends.npos; at++) {
+    const size_t name = ends.find(" reason=", at + 1);
+    if (name == ends.npos || ends.substr(at, name - at).ends_with(":game") != game) continue;
+    return ends.compare(name, 11, " reason=10 ") == 0;  // REASON_USER_REQUESTED
+  }
+  return false;
+}
+
 // What belongs to every log.
-std::string surroundings() {
+std::string surroundings(bool* byHand = nullptr, bool game = true) {
   std::string ends;
   try {
     const Attached attached(g.activity->vm);
     ends = lastEnds(attached.env, g.activity->clazz);
   } catch (std::exception& e) { ends = e.what(); }
-  return "monarch: how the app ended: " + ends + "\nmonarch: the system says:\n" + lastOf(systemLog(), kMost);
+  const bool closed = byHand && closedByHand(ends, game);
+  if (byHand) *byHand = closed;
+  return std::string(closed ? "monarch: closed by hand\n" : "") + "monarch: how the app ended: " + ends + "\nmonarch: the system says:\n" + lastOf(systemLog(), kMost);
 }
 
 void keep(const char* kind, const std::string& text) try {
@@ -470,6 +483,12 @@ void sendIfFaulty(int run) {
   keep("problem", kBuild + lastOf(forSending(text.substr(strlen(kBuild))), kMost) + surroundings());
 }
 
+void keepBroken(const std::string& text, bool game) {
+  bool byHand;
+  const std::string rest = surroundings(&byHand, game);
+  keep(byHand ? "problem" : "crash", text + rest);
+}
+
 // Not the main thread.
 void sendIfBroken(const std::string& path) {
   if (g.server.empty() || g.always == 'n') return;
@@ -479,7 +498,7 @@ void sendIfBroken(const std::string& path) {
     if (write(fd, kSent, strlen(kSent)) < 0) fprintf(stderr, "monarch: cannot mark a log\n");
     close(fd);
   }
-  keep("crash", text + surroundings());
+  keepBroken(text, path.ends_with("/game/log.txt"));
 }
 
 }  // namespace
@@ -505,7 +524,7 @@ void beginLog(ANativeActivity* activity, ALooper* looper, const std::string& fol
   g_main.attach(looper);
   if (const std::string said = textOf(g.consent); said == "y" || said == "n") g.always = said[0];
   std::thread([last, folder] {
-    if (!last.empty() && g.always != 'n') keep("crash", last + surroundings());
+    if (!last.empty() && g.always != 'n') keepBroken(last, false);
     sendIfBroken(folder + "/game/log.txt");  // if both ended at once
     sendAll();  // and what is left from before
   }).detach();
