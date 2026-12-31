@@ -45,6 +45,7 @@ class Surface final : public monarch_x11::Screen {
   ANativeWindow* window_ = nullptr;
   uint32_t windows_ = 0;  // so far
   bool forVulkan_ = false;
+  bool drawn_ = false;  // into window_, by show()
   int screenWidth_ = 1, screenHeight_ = 1;
   std::string pictures_;  // of the keys
   bool open_ = false, shifted_ = false;

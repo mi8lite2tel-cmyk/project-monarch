@@ -2,10 +2,37 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
 namespace monarch_app {
+
+// A window belongs to whoever drew into it first. After ANativeWindow_lock that is the
+// processor, and Vulkan gets VK_ERROR_NATIVE_WINDOW_IN_USE_KHR. The NDK has no function
+// to give a window back, but every driver does it through this table, the start of
+// ANativeWindow in Android's system/window.h. It has been the same since Android 4.
+struct WindowTable {
+  int magic, version;
+  void* reserved[4];
+  void (*acquire)(void*);
+  void (*release)(void*);
+  uint32_t flags;
+  int minSwapInterval, maxSwapInterval;
+  float xdpi, ydpi;
+  intptr_t oem[4];
+  int (*setSwapInterval)(ANativeWindow*, int);
+  void* old[3];
+  int (*query)(const ANativeWindow*, int what, int* value);
+  int (*perform)(ANativeWindow*, int operation, ...);
+};
+
+static void takeFromProcessor(ANativeWindow* w) {
+  constexpr int kMagic = '_' << 24 | 'w' << 16 | 'n' << 8 | 'd', kDisconnect = 14, kProcessor = 2;
+  auto* table = reinterpret_cast<const WindowTable*>(w);
+  const int result = table->magic == kMagic ? table->perform(w, kDisconnect, kProcessor) : -1;
+  if (result) fprintf(stderr, "monarch: the window stays with the processor (%d)\n", result);
+}
 
 constexpr int kSheetWidth = 2400, kSheetHeight = 460, kFace = 96;  // see keyboard.py
 
@@ -14,6 +41,7 @@ void Surface::set(ANativeWindow* w) {
   if (w) ANativeWindow_acquire(w), windows_++;
   if (window_) ANativeWindow_release(window_);
   window_ = w;
+  drawn_ = false;
   arrived_.notify_all();
 }
 
@@ -63,6 +91,7 @@ void Surface::show(const uint32_t* pixels, int width, int height, int stride) {
   ANativeWindow_setBuffersGeometry(window_, a.width, a.height, WINDOW_FORMAT_RGBX_8888);  // Android scales it to the screen
   ANativeWindow_Buffer b;
   if (ANativeWindow_lock(window_, &b, nullptr)) return;
+  drawn_ = true;
   constexpr uint32_t kBlack = 0xff000000;
   const int picture = b.height - a.keyboard, wide = std::min(width, b.width - a.x);
   for (int y = 0; y < picture; y++) {
@@ -132,6 +161,7 @@ monarch_x11::Screen::Native Surface::nativeWindow(std::chrono::nanoseconds longe
   std::unique_lock lock(busy_);
   if (!arrived_.wait_for(lock, longest, [&] { return window_; })) return {};
   forVulkan_ = true;
+  if (std::exchange(drawn_, false)) takeFromProcessor(window_);
   ANativeWindow_acquire(window_);
   return {window_, windows_};
 }

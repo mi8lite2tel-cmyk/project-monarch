@@ -23,6 +23,7 @@
 #include "../../runtime/internal.h"
 #include "../x11/server.h"
 #include "driver.h"
+#include "shaders.h"
 
 using namespace monarch_runtime;
 using namespace monarch_vulkan;
@@ -136,7 +137,10 @@ template <class Info> uint64_t createWithCallback(uint32_t function, const uint6
 
 // ---- for the log: what the driver can do and what it refuses
 
-const bool g_report = getenv("MONARCH_VULKAN_REPORT");
+bool reports() {  // the app asks for it only after this library is there
+  static const bool wanted = getenv("MONARCH_VULKAN_REPORT");
+  return wanted;
+}
 
 // The formats that games for PCs take for granted, and what they do with them.
 void reportFormats(VkPhysicalDevice device) {
@@ -235,10 +239,63 @@ uint64_t createInstance(const uint64_t* a) {
     const VkInstance made = *take<VkInstance*>(a[2]);
     driver().learn(made);
     static std::atomic<bool> told = false;
-    if (g_report && !told.exchange(true)) reportDevices(made);
+    if (reports() && !told.exchange(true)) reportDevices(made);
     lookForTextures(made);
   }
   return result;
+}
+
+// ---- devices and their shaders
+
+std::atomic<ShaderAbilities> g_abilities = ShaderAbilities{};
+
+// The program gets what its shaders need, also where it did not ask for it.
+uint64_t createDevice(const uint64_t* a) {
+  auto device = take<VkPhysicalDevice>(a[0]);
+  VkDeviceCreateInfo info = *take<const VkDeviceCreateInfo*>(a[1]);
+  VkPhysicalDeviceFeatures has, features = {};
+  VK(vkGetPhysicalDeviceFeatures)(device, &has);
+  auto add = [&](VkPhysicalDeviceFeatures& f) {
+    f.shaderStorageImageWriteWithoutFormat = has.shaderStorageImageWriteWithoutFormat;
+    f.shaderStorageImageReadWithoutFormat = has.shaderStorageImageReadWithoutFormat;
+  };
+  bool chained = false;
+  Chain chain;
+  info.pNext = chain.copy(info.pNext, [&](VkBaseOutStructure* s) {
+    if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) add(reinterpret_cast<VkPhysicalDeviceFeatures2*>(s)->features), chained = true;
+  });
+  for (auto* s = static_cast<const VkBaseInStructure*>(info.pNext); s; s = s->pNext) chained |= s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  if (!chained) {
+    if (info.pEnabledFeatures) features = *info.pEnabledFeatures;
+    add(features);
+    info.pEnabledFeatures = &features;
+  }
+
+  constexpr char kLayers[] = "VK_EXT_shader_viewport_index_layer";
+  uint32_t count = 0;
+  VK(vkEnumerateDeviceExtensionProperties)(device, nullptr, &count, nullptr);
+  std::vector<VkExtensionProperties> offered(count);
+  VK(vkEnumerateDeviceExtensionProperties)(device, nullptr, &count, offered.data());
+  const bool layer = std::any_of(offered.begin(), offered.end(), [&](auto& e) { return !strcmp(e.extensionName, kLayers); });
+  std::vector<const char*> extensions(info.ppEnabledExtensionNames, info.ppEnabledExtensionNames + info.enabledExtensionCount);
+  if (layer && std::none_of(extensions.begin(), extensions.end(), [&](auto* e) { return !strcmp(e, kLayers); })) extensions.push_back(kLayers);
+  info.enabledExtensionCount = uint32_t(extensions.size());
+  info.ppEnabledExtensionNames = extensions.data();
+
+  const uint64_t changed[] = {a[0], number(&info), 0, a[3]};
+  uint64_t result;
+  if (!callForTextures(k_vkCreateDevice, changed, result)) result = callDriver(k_vkCreateDevice, driver().functions[k_vkCreateDevice], changed);
+  if (reports() && !layer) fprintf(stderr, "monarch: the driver has no way to choose a layer in vertex shaders\n");
+  if (result == VK_SUCCESS) g_abilities = {bool(has.shaderStorageImageWriteWithoutFormat), bool(has.shaderStorageImageReadWithoutFormat), layer};
+  return result;
+}
+
+uint64_t createShader(const uint64_t* a) {
+  VkShaderModuleCreateInfo info = *take<const VkShaderModuleCreateInfo*>(a[1]);
+  const auto repaired = repairShader(info.pCode, info.codeSize / 4, g_abilities);
+  if (!repaired.empty()) info.pCode = repaired.data(), info.codeSize = repaired.size() * 4;
+  const uint64_t changed[] = {a[0], number(&info), 0, a[3]};
+  return callDriver(k_vkCreateShaderModule, driver().functions[k_vkCreateShaderModule], changed);
 }
 
 uint64_t findFunction(uint32_t finder, const uint64_t* a) {
@@ -364,16 +421,29 @@ VkResult current(Surface& s, Shared& out) {
   while (!s.now || s.now->lost()) {
     auto native = monarch_x11::screen().nativeWindow(kForever);
     if (!native.number) continue;
-    auto made = std::make_shared<DriverSurface>(s.instance, native.number);
 #ifdef __ANDROID__
+    // The phone has one window for all windows of the program, and the driver takes it only once.
+    static std::mutex onlyOne;
+    static std::weak_ptr<DriverSurface> last;
+    std::lock_guard only(onlyOne);
+    auto made = last.lock();
+    if (made && made->instance == s.instance && made->number == native.number) {
+      ANativeWindow_release(static_cast<ANativeWindow*>(native.window));
+      s.now = made;
+      break;
+    }
+    made = std::make_shared<DriverSurface>(s.instance, native.number);
     VkResult result = surfaceOf(s.instance, native.window, &made->surface);
     ANativeWindow_release(static_cast<ANativeWindow*>(native.window));  // the driver keeps it as long as it needs it
+    if (result == VK_SUCCESS) last = made;
 #else
+    auto made = std::make_shared<DriverSurface>(s.instance, native.number);
     int width, height;
     if (!monarch_x11::windowSize(s.window, width, height)) return VK_ERROR_SURFACE_LOST_KHR;
     made->window = xcb().createWindow(width, height);
     VkResult result = createSystemSurface(s.instance, made->window, &made->surface);
 #endif
+    if (reports()) fprintf(stderr, "monarch: window %u of the phone for window %x of the game: Vulkan says %d\n", native.number, s.window, int(result));
     if (result == VK_SUCCESS) s.now = made;
     else if (!made->lost()) return result;
   }
@@ -428,6 +498,7 @@ uint64_t createSwapchain(const uint64_t* a) {
     info.oldSwapchain = onScreen(reinterpret_cast<uint64_t>(old)) == now ? old : VK_NULL_HANDLE;  // it has to be on the same surface
     const uint64_t changed[] = {a[0], number(&info), 0, a[3]};
     uint64_t result = callDriver(k_vkCreateSwapchainKHR, driver().functions[k_vkCreateSwapchainKHR], changed);
+    if (reports()) fprintf(stderr, "monarch: %u pictures of %ux%d, format %d, mode %d, usage %x: Vulkan says %d\n", info.minImageCount, info.imageExtent.width, int(info.imageExtent.height), int(info.imageFormat), int(info.presentMode), info.imageUsage, int(int32_t(result)));
     if (int32_t(result) != VK_SUCCESS) return result;
     std::lock_guard lock(g_swapchainsBusy);
     g_swapchains[*take<uint64_t*>(a[3])] = now;
@@ -554,6 +625,8 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
   switch (function) {
     case k_vkCreateInstance: result = createInstance(a); break;
     case k_vkGetInstanceProcAddr: case k_vkGetDeviceProcAddr: result = findFunction(function, a); break;
+    case k_vkCreateDevice: result = createDevice(a); break;
+    case k_vkCreateShaderModule: result = createShader(a); break;
     case k_vkCreateDebugUtilsMessengerEXT: result = createWithCallback<VkDebugUtilsMessengerCreateInfoEXT>(function, a); break;
     case k_vkCreateDebugReportCallbackEXT: result = createWithCallback<VkDebugReportCallbackCreateInfoEXT>(function, a); break;
     case kXlibSurface: case kXcbSurface: result = createSurface(a); break;
@@ -565,7 +638,7 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
       if (callForTextures(function, a, result)) break;
       result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
   }
-  if (g_report) reportError(function, result);
+  if (reports()) reportError(function, result);
   t_arguments = outer;
   return result;
 }
