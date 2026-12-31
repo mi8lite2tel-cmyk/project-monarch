@@ -166,4 +166,10 @@ monarch_x11::Screen::Native Surface::nativeWindow(std::chrono::nanoseconds longe
   return {window_, windows_};
 }
 
+void Surface::nativeSize(int& width, int& height) {
+  std::lock_guard lock(busy_);
+  width = screenWidth_;
+  height = screenHeight_;
+}
+
 }  // namespace monarch_app

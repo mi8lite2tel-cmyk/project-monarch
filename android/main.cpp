@@ -519,6 +519,11 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     android_fdsan_set_error_level(ANDROID_FDSAN_ERROR_LEVEL_WARN_ALWAYS);  // a game may close what it likes
 #endif
     setenv("MONARCH_VULKAN_REPORT", "1", 1);
+    if (const char* folder = getenv("MONARCH_LIBRARIES")) setenv("MONARCH_DRIVER", (folder + std::string("/libmonarch-gpu.so")).c_str(), 1);  // see gpu/
+    setenv("MONARCH_DRIVER_NOTES", (activity->internalDataPath + std::string("/video-driver")).c_str(), 1);
+    setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);  // it keeps what it has compiled for the next start
+    setenv("MESA_SHADER_CACHE_DIR", activity->internalDataPath, 1);
+    setenv("MONARCH_DRIVER_VERSION", monarch_app::build(), 1);
   }
   g_hands.attach(ALooper_forThread());
   monarch_app::attachProgress(activity, ALooper_forThread());

@@ -13,6 +13,8 @@ namespace monarch_app {
 // Lines of a log that tell whether the run ended as it should.
 inline constexpr char kEnded[] = "monarch: the game ended with code ", kHidden[] = "monarch: not visible\n", kVisible[] = "monarch: visible\n", kFailed[] = "monarch: cannot go on: ";
 
+const char* build();  // number and commit of the app
+
 // Main thread, at the start of the process: from now on everything that it prints goes to `folder`/log.txt.
 // The process of a game writes to the folder `game` in the one of the process of Steam, which sends both.
 void beginLog(ANativeActivity*, ALooper*, const std::string& folder, bool isGame);

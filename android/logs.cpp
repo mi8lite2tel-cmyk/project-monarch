@@ -467,6 +467,7 @@ void beginLog(ANativeActivity* activity, ALooper* looper, const std::string& fol
   }).detach();
 }
 
+const char* build() { return MONARCH_BUILD; }
 bool sendsLogs() { return !g.server.empty(); }
 
 bool shareBrokenLog() {

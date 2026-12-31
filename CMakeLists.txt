@@ -63,6 +63,10 @@ add_executable(x11-fuzz tests/x11/fuzz.cpp bridge/x11/server.cpp bridge/x11/glx.
 target_compile_options(x11-fuzz PRIVATE -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined)
 target_link_options(x11-fuzz PRIVATE -fsanitize=address,undefined)
 add_test(NAME x11-fuzz COMMAND x11-fuzz)
+find_file(LAVAPIPE libvulkan_lvp.so PATHS /usr/lib/x86_64-linux-gnu)  # package mesa-vulkan-drivers
+if(LAVAPIPE)
+  add_test(NAME windows COMMAND ${CMAKE_SOURCE_DIR}/tests/windows/run.sh ${CMAKE_BINARY_DIR}/windows ${LAVAPIPE})
+endif()
 add_test(NAME low COMMAND ${CMAKE_SOURCE_DIR}/tests/low/run.sh ${CMAKE_BINARY_DIR}/low)
 add_test(NAME corrupted COMMAND ${CMAKE_SOURCE_DIR}/tests/corrupted/run.py $<TARGET_FILE:monarchc> ${CMAKE_BINARY_DIR}/corrupted)
 add_test(NAME libraries COMMAND ${CMAKE_SOURCE_DIR}/tests/steam/libraries.sh ${CMAKE_BINARY_DIR}/libraries)  # needs zlib1g-dev

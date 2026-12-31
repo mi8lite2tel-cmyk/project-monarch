@@ -25,6 +25,7 @@ class Screen {
   virtual uint32_t nativeNumber() = 0;
   // Waits until there is one, but not longer than this.
   virtual Native nativeWindow(std::chrono::nanoseconds longest) = 0;
+  virtual void nativeSize(int& width, int& height) { width = height = 0; }
 };
 
 struct Input {

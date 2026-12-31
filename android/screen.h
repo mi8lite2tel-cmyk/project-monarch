@@ -20,6 +20,7 @@ class Surface final : public monarch_x11::Screen {
   void show(const uint32_t* pixels, int width, int height, int stride) override;
   uint32_t nativeNumber() override;
   Native nativeWindow(std::chrono::nanoseconds longest) override;
+  void nativeSize(int& width, int& height) override;
 
   // The size that places of fingers refer to. A window whose buffers have a size of their own only tells that one.
   void measured(int width, int height);

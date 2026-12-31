@@ -23,6 +23,7 @@
 #include "../../runtime/internal.h"
 #include "../x11/server.h"
 #include "driver.h"
+#include "own_driver.h"
 #include "shaders.h"
 
 using namespace monarch_runtime;
@@ -71,10 +72,25 @@ struct Driver {
   std::atomic<VkResult (*)(VkInstance, const NativeSurface*, const VkAllocationCallbacks*, VkSurfaceKHR*)> createSurface = nullptr;
   std::atomic<VkBool32 (*)(VkPhysicalDevice, uint32_t, XcbConnection*, uint32_t)> canPresent = nullptr;
   std::unordered_map<std::string_view, uint32_t> numbers;
+  std::atomic<void (*)()> onFirstPicture = nullptr;
 
   Driver() {
-    void* library = dlopen("libvulkan.so.1", RTLD_NOW);
-    if (!library) library = dlopen("libvulkan.so", RTLD_NOW);  // Android
+#ifdef __ANDROID__
+    // The driver of the app, the file that remembers which of the two works, and what it has to be asked again for.
+    const char *own = getenv("MONARCH_DRIVER"), *notes = getenv("MONARCH_DRIVER_NOTES"), *version = getenv("MONARCH_DRIVER_VERSION");
+    if (own && !access(own, R_OK) && notes && version) {
+      static Choice choice(notes, version);
+      auto shown = [] {
+        fprintf(stderr, "monarch: the first picture of %s video driver is on the screen\n", choice.own() ? "the own" : "the phone's");
+        choice.shown();
+      };
+      if (choice.own() && !(find = openOwnDriver(own, shown))) choice.notOwn();
+      if (!find) onFirstPicture = shown;
+      fprintf(stderr, "monarch: %s video driver\n", find ? "the own" : "the phone's");
+    }
+#endif
+    void* library = find ? nullptr : dlopen("libvulkan.so.1", RTLD_NOW);
+    if (!library && !find) library = dlopen("libvulkan.so", RTLD_NOW);  // Android
     if (library) find = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr"));
     if (!find) fail("no Vulkan driver", 0);
     for (uint32_t i = 0; i < kCommands; i++) numbers[kNames[i]] = i;
@@ -540,6 +556,7 @@ uint64_t acquire(uint32_t function, PFN_vkVoidFunction f, const uint64_t* a) {
 uint64_t present(PFN_vkVoidFunction f, const uint64_t* a) {
   auto* info = take<const VkPresentInfoKHR*>(a[1]);
   auto result = VkResult(callDriver(k_vkQueuePresentKHR, f, a));
+  if (result >= 0 && driver().onFirstPicture) if (auto first = driver().onFirstPicture.exchange(nullptr)) first();
   bool anyLost = false;
   for (uint32_t i = 0; i < info->swapchainCount; i++) {
     auto s = onScreen(reinterpret_cast<uint64_t>(info->pSwapchains[i]));

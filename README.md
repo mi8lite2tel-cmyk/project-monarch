@@ -140,6 +140,12 @@ The app can also be the Steam client. Its files may not be passed on, so the app
 MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/steam.sh libmonarchc.so steam-app monarch-steam.apk
 ```
 
+With `GPU_DRIVER=libmonarch-gpu.so` the app brings its own video driver for phones with an Adreno 6xx or 7xx, and goes back to the one of the phone if that shows nothing. It is Turnip, built from the source of [Mesa](https://mesa3d.org) 26.0.3:
+
+```sh
+ANDROID_NDK=/path/to/ndk android/gpu/build.sh mesa-26.0.3 work libmonarch-gpu.so
+```
+
 With `UPDATES=https://.../` the app looks there for a newer version of itself each time it starts, and goes back if that one does not work. `publish.sh` makes the signed files for that server from an APK with the same key:
 
 ```sh
