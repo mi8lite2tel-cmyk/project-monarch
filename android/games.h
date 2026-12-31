@@ -15,9 +15,15 @@ struct Game {
   std::vector<std::string> arguments, environment;
 };
 
-// The process of Steam, on its main thread: opens the window of a game that Steam starts. `ended` is called
-// in a thread of its own after the end of each game.
-void attachGames(ANativeActivity*, ALooper*, void (*ended)());
+// The process of Steam, on its main thread: opens the window of a game that Steam starts. What follows is
+// called in a thread of its own: `started`, then `ended` after the end. Between the two, `again` says whether the
+// game shall start once more, without a word to Steam, because it ended by itself and the next try has better prospects.
+struct GameEvents {
+  void (*started)() = nullptr;
+  bool (*again)(int code) = nullptr;
+  void (*ended)() = nullptr;
+};
+void attachGames(ANativeActivity*, ALooper*, GameEvents);
 // From now on games may come. `root` is the folder of the client.
 void acceptGames(const std::string& root);
 

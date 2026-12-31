@@ -70,6 +70,10 @@ std::string forSending(std::string text) {
 
 std::string lastOf(const std::string& text, size_t size) { return text.substr(text.size() - std::min(text.size(), size)); }
 
+#ifndef MONARCH_SECONDS_AFTER_FAULT
+#define MONARCH_SECONDS_AFTER_FAULT 45
+#endif
+constexpr int kSecondsAfterFault = MONARCH_SECONDS_AFTER_FAULT;  // then the log of a running game is sent
 constexpr size_t kMost = 1 << 20;  // of one log in the file that is sent
 
 #ifndef MONARCH_BUILD
@@ -86,6 +90,35 @@ std::string brokenLog(const std::string& path) {
   if (text.find(kSent) != std::string::npos) return {};
   if (text.find(kFailed) == std::string::npos && (visible == std::string::npos || (ended != std::string::npos && text.compare(ended + strlen(kEnded), 2, "0\n") == 0) || (hidden != std::string::npos && hidden > visible))) return {};
   return kBuild + lastOf(forSending(text.substr(strlen(kBuild))), kMost);
+}
+
+// Faults that a game may survive, or that say why it did not. With words: what the player reads about them.
+struct Fault { const char* sign; const char* words; };
+constexpr Fault kFaults[] = {
+    {"monarch: the graphics processor is lost", "The graphics chip stopped. The next start uses the other video driver."},
+    {"monarch: the own video driver does not start", "Monarch's own video driver does not start; the one of the phone is used."},
+    {" draws nothing, the game goes on", "The video driver refuses some shaders: parts of the picture are missing."},
+    {"monarch: the driver refuses pipeline", nullptr},  // another form of the shader may do
+    {"monarch: the video driver says", nullptr},
+    {" has not been recompiled", "The game asks for a library that Monarch has not translated."},
+    {" has no native version", "The game asks for a function that Monarch does not have."},
+    {", and Monarch does not know where to get it", "The game needs a library that Monarch cannot find."},
+    {"monarch: it was not translated", "A part of the game could not be translated."},
+    {"before, translating it now", nullptr},
+    {"monarch: system call ", "The game asks Android for something that Monarch does not know."},
+    {"monarch: X11 request ", "The game asks its window for something that Monarch does not know."},
+    {"monarch: Android does not give a place on the screen", "Android does not give the game a place on the screen."},
+    {"monarch: no pictures of ", "The video driver gives no pictures for the screen."},
+    {"monarch: signal ", "The game crashed."},
+    {kFailed, "Monarch could not go on."},
+};
+bool hasFaults(const std::string& log) {
+  return std::any_of(std::begin(kFaults), std::end(kFaults), [&](const Fault& f) { return log.find(f.sign) != log.npos; });
+}
+std::string wordsAbout(const std::string& log) {
+  std::string text;
+  for (auto& f : kFaults) if (f.words && log.find(f.sign) != log.npos) text += std::string("\n- ") + f.words;
+  return text;
 }
 
 // What the game prints goes to a file that a PC can fetch: adb pull <logs>/log.txt.
@@ -137,8 +170,10 @@ struct {
   std::string outbox, consent;
   std::string broken;  // without a server: the log to share
   bool isGame = false;
-  std::atomic<char> always = '?';  // 'y', 'n': what the player has said about logs of games that break off
+  std::atomic<char> always = '?';  // 'y', 'n': what the player has said about logs of games with errors
   std::atomic<bool> unasked = true;  // one question for each new log is enough
+  std::atomic<int> run = 0;          // of games
+  std::atomic<int> told = -1;        // the last run whose faults have been sent
 } g;
 
 // Windows are the business of the main thread.
@@ -355,7 +390,7 @@ class Outbox {
     std::string problem;
     for (auto& path : all) {
       const std::string name = path.stem().string(), kind = name.substr(name.find('-') + 1);
-      if (kind == "crash" && g.always != 'y') continue;
+      if (kind != "manual" && g.always != 'y') continue;
       const std::string body = textOf(path);
       if (body.empty()) continue;
       Answer answer{};
@@ -392,14 +427,14 @@ class Outbox {
 void decide(char always) {
   g.always = always;
   std::ofstream(g.consent) << always;
-  if (always == 'n') g_outbox.drop("crash");
+  if (always == 'n') g_outbox.drop("crash"), g_outbox.drop("problem");
   else g_outbox.send();
 }
 
 void askForConsent(JNIEnv* e) {
   g_questions.ask(e, "Send this log?",
-                  "The game broke off. Its log tells the developers of Monarch why: it names the game, the graphics driver and the errors of Monarch and Android, "
-                  "not your Steam ID or mail address.\n\nShall Monarch send such logs by itself? The key Log of the keyboard changes that later.",
+                  "The game had errors:" + wordsAbout(textOf(g.folder + "/game/log.txt")) + "\n\nIts log tells the developers of Monarch why. It names the game, the graphics driver and the errors of Monarch and Android, "
+                  "not your Steam ID or mail address.\n\nShall Monarch send such logs by itself, also while a game goes on in spite of errors? The key Log of the keyboard changes that later.",
                   {{"Always send", [] { decide('y'); }}, {"Never", [] { decide('n'); }}});
 }
 
@@ -415,15 +450,24 @@ std::string surroundings() {
 
 void keep(const char* kind, const std::string& text) try {
   g_outbox.add(kind, text);
-  if (!strcmp(kind, "crash")) g.unasked = true;
+  if (strcmp(kind, "manual")) g.unasked = true;
 } catch (std::exception& e) {
   fprintf(stderr, "monarch: %s\n", e.what());
 }
 
 // Sends what waits, or asks whether that may be.
 void sendAll() {
-  if (g.always == '?' && g_outbox.has("crash") && g.unasked.exchange(false)) g_main.run(askForConsent);
+  if (g.always == '?' && (g_outbox.has("crash") || g_outbox.has("problem")) && g.unasked.exchange(false)) g_main.run(askForConsent);
   if (g_outbox.has("")) g_outbox.send();
+}
+
+// The log of a game that goes on, or that has ended well, in spite of faults. Once for each run.
+void sendIfFaulty(int run) {
+  if (g.server.empty() || g.always == 'n' || g.told == run) return;
+  const std::string text = textOf(g.folder + "/game/log.txt");
+  if (!text.starts_with(kBuild) || !hasFaults(text) || text.find(kSent) != text.npos) return;
+  g.told = run;
+  keep("problem", kBuild + lastOf(forSending(text.substr(strlen(kBuild))), kMost) + surroundings());
 }
 
 // Not the main thread.
@@ -477,6 +521,7 @@ bool shareBrokenLog() {
 }
 
 void offerLog() {
+  const std::string faults = wordsAbout(textOf(g.folder + "/game/log.txt"));
   auto game = [] { return kBuild + ("monarch: the last game:\n" + lastOf(forSending(textOf(g.folder + "/game/log.txt")), kMost)); };
   auto rest = [] { return "monarch: Steam:\n" + lastOf(forSending(textOf(g.folder + "/log.txt")), kMost) + surroundings(); };
   auto pass = [=] { share("Send the log?", game(), rest()); };
@@ -484,7 +529,7 @@ void offerLog() {
   const bool always = g.always == 'y';
   JNIEnv* e = g.activity->env;
   if (e->PushLocalFrame(64)) return;
-  g_questions.ask(e, "The log of the last game", always ? "If a game breaks off, Monarch sends its log to the developers by itself." : "Monarch does not send logs by itself.",
+  g_questions.ask(e, "The log of the last game", (faults.empty() ? "Monarch has not noticed errors." : "Errors of the last game:" + faults) + "\n\n" + (always ? "Monarch sends logs with errors to the developers by itself." : "Monarch does not send logs by itself."),
                   {{"Send now", [=] { std::thread([=] {
                      keep("manual", game() + rest());
                      g_outbox.send();
@@ -495,10 +540,33 @@ void offerLog() {
   e->PopLocalFrame(nullptr);
 }
 
+bool gameBroke() { return !brokenLog(g.folder + "/game/log.txt").empty(); }
+
+void watchGameLog() {
+  const std::string path = g.folder + "/game/log.txt";
+  std::thread([path, run = ++g.run] {
+    // Most errors come together. A game that runs may last for hours, and then Android may end it without a word.
+    for (int seconds = 0; seconds < kSecondsAfterFault;) {
+      sleep(1);
+      if (g.run != run) return;
+      std::error_code error;
+      if (seconds || (fs::file_size(path, error) && !error && hasFaults(textOf(path)))) seconds++;
+      else for (int i = 0; i < 9 && g.run == run; i++) sleep(1);
+    }
+    if (g.run != run) return;
+    sendIfFaulty(run);
+    if (g.always == 'y') g_outbox.send();  // the question waits until the game has ended
+  }).detach();
+}
+
 void sendGameLog() {
+  const int run = g.run++;  // the watch is over
   sleep(1);  // the last words of the process and what Android says about its end
-  sendIfBroken(g.folder + "/game/log.txt");
+  const std::string path = g.folder + "/game/log.txt", text = textOf(path);
+  if (brokenLog(path).empty()) sendIfFaulty(run);
+  else sendIfBroken(path);
   sendAll();
+  if (g.always != '?' && !wordsAbout(text).empty()) say("The game had errors. The key Log shows them.");
 }
 
 void sendOwnLog() {

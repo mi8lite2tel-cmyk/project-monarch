@@ -8,7 +8,7 @@ ln -s "$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/sysroot/usr/include)
 # One file with all of the classes, because they are so short.
 awk '/^\/\/ file /{f="java/" $3; p=f; sub("/[^/]*$", "", p); system("mkdir -p " p); next} f{print > f}' "$here/android.java"
 "${JAVA_HOME:?}/bin/javac" -d classes $(find java -name '*.java') "$root/android/java/org/projectmonarch/Choice.java"
-"${CXX:-clang++-20}" -std=c++20 -O1 -g -Wall -Wextra -Werror -include "$here/../app/ndk_on_linux.h" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -idirafter include \
+"${CXX:-clang++-20}" -std=c++20 -O1 -g -Wall -Wextra -Werror -DMONARCH_SECONDS_AFTER_FAULT=2 -include "$here/../app/ndk_on_linux.h" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -idirafter include \
   "$here/logs.cpp" "$root/android/logs.cpp" "$root/android/web.cpp" -L"$JAVA_HOME/lib/server" -Wl,-rpath,"$JAVA_HOME/lib/server" -ljvm -lz -o logs
 cat > server.py <<'END2'
 import gzip, http.server, os
@@ -48,8 +48,21 @@ grep -q 'player <Steam ID> <Steam ID>\] <address> GLIBC_2.31 file@2.0' server/0-
 grep -q 'how the app ended: \[a crash\]' server/0-crash || fail 'the log does not have the words of Android'
 [ "$(grep -c 'Send this log' data/log.txt)" = 1 ] || fail 'the player is asked twice'
 start still; arrived 1 crash  # once is enough
-printf 'monarch: build unknown\nmonarch: visible\nmonarch: the game ended with code 0\n' > data/next.txt
-start game still; arrived 1 crash
+well='monarch: build unknown\nmonarch: visible\n'
+faulty="monarch: build unknown\nmonarch: visible\nmonarch: pipeline 1-2 draws nothing, the game goes on\n"
+printf "$well" > data/next.txt; start still play still end still; arrived 1 crash
+if grep -q 'had errors' data/log.txt; then fail 'errors of a game without any'; fi
+# Games that go on in spite of errors.
+printf "$faulty" > data/next.txt; start still play 'expect with the developers' end still; arrived 2 problem  # while it runs
+printf "$faulty" > data/next.txt; start still play 'expect with the developers' end 'expect The game had errors' still; arrived 3 problem  # once for each run
+printf "$faulty" > data/next.txt; start still play end 'expect with the developers'; arrived 4 problem  # too short for the watch
+start log 'expect refuses some shaders'
+mv data/send-logs said; printf "$faulty" > data/next.txt
+start still play still still still; arrived 4 problem
+if grep -q 'Send this log' data/log.txt; then fail 'a question in the middle of a game'; fi
+start 'expect Send this log?' 'expect refuses some shaders' 'press -2' still; arrived 4 problem
+[ -z "$(ls data/unsent)" ] || fail 'a log was left that the player does not want to send'
+mv said data/send-logs; rm server/*-problem
 printf "$broken" > data/next.txt; echo 503 > answer
 start game 'expect will try again'
 if grep -q "$(cat port)" data/log.txt; then fail 'the log has the address of the server'; fi
@@ -68,4 +81,4 @@ start game still; arrived 4 manual  # the player does not want it
 start log 'expect does not send logs by itself' 'press -1' 'expect with the developers'; arrived 5 manual
 rm data/assets/logs; printf "$broken" > data/log.txt
 start share 'expect starts an app' still; arrived 5 manual
-echo 'logs: they go to the server once the player agrees, wait if it does not answer, and do not say whose they are'
+echo 'logs: they go to the server once the player agrees, also while a game goes on with errors, wait if it does not answer, and do not say whose they are'

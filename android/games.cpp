@@ -74,11 +74,24 @@ int g_waiting = -1;      // the connection of monarch-host, for the process of t
 std::string g_request;   // what it said
 bool g_playing = false;  // one game at a time
 int g_open = -1;         // wakes the main thread
-void (*g_ended)() = nullptr;
+GameEvents g_events;
 
 void answer(int host, int32_t code) {
   give(host, &code, sizeof code);
   close(host);
+}
+
+// Shows the window of the game that waits.
+void openWindow(int host) {
+  const uint64_t one = 1;
+  if (write(g_open, &one, sizeof one) < 0) fprintf(stderr, "monarch: cannot open the game's window\n");
+  // If Android does not open the window, Steam must not wait for ever.
+  sleep(30);
+  std::lock_guard lock(g_busy);
+  if (g_waiting != host) return;
+  fprintf(stderr, "monarch: the game's window did not open\n");
+  answer(std::exchange(g_waiting, -1), 1);
+  g_playing = false;
 }
 
 // A program that Steam wants to start.
@@ -100,15 +113,7 @@ void fromSteam(int host) {
     g_waiting = host;
     g_request = std::string(reinterpret_cast<char*>(&r), sizeof r) + texts;
   }
-  const uint64_t one = 1;
-  if (write(g_open, &one, sizeof one) < 0) fprintf(stderr, "monarch: cannot open the game's window\n");
-  // If Android does not open the window, Steam must not wait for ever.
-  sleep(30);
-  std::lock_guard lock(g_busy);
-  if (g_waiting != host) return;
-  fprintf(stderr, "monarch: the game's window did not open\n");
-  answer(std::exchange(g_waiting, -1), 1);
-  g_playing = false;
+  openWindow(host);
 }
 
 // The process for the game is there.
@@ -119,25 +124,36 @@ void fromGame(int game) {
   lock.unlock();
   if (host < 0) { close(game); return; }
   int32_t code = 139;  // as after a crash
+  bool byItself = false;
+  if (g_events.started) g_events.started();
   if (give(game, request.data(), request.size())) {
     pollfd both[] = {{game, POLLIN, 0}, {host, POLLIN, 0}};
     while (poll(both, 2, -1) < 0 && errno == EINTR) {}
-    if (both[0].revents) receive(game, &code, sizeof code);
+    if (both[0].revents) receive(game, &code, sizeof code), byItself = !both[1].revents;
     // Otherwise Steam has ended the program that stands for the game. The end of this connection tells it.
   }
   close(game);
-  answer(host, code);
   fprintf(stderr, "monarch: the game ended with code %d\n", code);
+  if (byItself && g_events.again && g_events.again(code)) {
+    if (g_events.ended) g_events.ended();  // before the next process writes its log over this one
+    fprintf(stderr, "monarch: the game starts once more\n");
+    lock.lock();
+    g_waiting = host;
+    g_request = request;
+    lock.unlock();
+    return openWindow(host);
+  }
+  answer(host, code);
   lock.lock();
   g_playing = false;
   lock.unlock();
-  if (g_ended) g_ended();
+  if (g_events.ended) g_events.ended();
 }
 
 }  // namespace
 
-void attachGames(ANativeActivity* activity, ALooper* looper, void (*ended)()) {
-  g_ended = ended;
+void attachGames(ANativeActivity* activity, ALooper* looper, GameEvents events) {
+  g_events = events;
   g_open = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   ALooper_addFd(looper, g_open, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, [](int fd, int, void* data) {
     uint64_t n;

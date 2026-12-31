@@ -470,6 +470,14 @@ void Choice::notOwn() {
   own_ = shown_ = false;
   write("other", "began");
 }
+void Choice::lost() { shown_ = true, write(own_ ? "own" : "other", "lost"); }
+bool otherDriverMayHelp(const std::string& file, int code) {
+  std::string driver, result, version;
+  if (std::ifstream in(file); !(in >> driver >> result && std::getline(in >> std::ws, version))) return false;
+  if (driver != "own" || !(result == "lost" || (result == "began" && code))) return false;
+  std::ofstream(file) << "own failed " << version << '\n';
+  return true;
+}
 void Choice::write(const char* driver, const char* result) const {
   const std::string next = file_ + ".new";
   std::ofstream(next) << driver << ' ' << result << ' ' << version_ << '\n';

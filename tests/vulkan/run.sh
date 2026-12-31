@@ -24,6 +24,12 @@ for kind in comp vert frag; do
   glslangValidator -V --vn "pipelines_$kind" -o "$kind.h" "$here/pipelines.$kind" > glslang.txt || { cat glslang.txt; exit 1; }
   cat "$kind.h" >> pipelines.h
 done
+for kind in vert frag; do
+  glslangValidator -V --vn "layers_$kind" -o "$kind.h" "$here/layers.$kind" > glslang.txt || { cat glslang.txt; exit 1; }
+  cat "$kind.h" >> pipelines.h
+done
+spirv-as --target-env vulkan1.0 "$here/layers.geom.spvasm" -o layers.geom.spv; spirv-val --target-env vulkan1.1 layers.geom.spv
+{ echo 'const uint32_t layers_geom[] = {'; od -An -v -tx4 layers.geom.spv | sed 's/ *\([0-9a-f]\{8\}\)/0x\1,/g'; echo '};'; } >> pipelines.h
 gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/pipelines.c" -o pipelines-x86
 gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/formats.c" -o formats-x86 -lm
 gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/textures.c" -o textures-x86 -lm
@@ -74,15 +80,27 @@ aarch64-linux-gnu-gcc -O2 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Iincl
 for name in vert frag; do glslangValidator -V -o "$name.spv" "$here/pipelines.$name" > glslang.txt; done
 ./repair link vert.spv frag.spv linked.spv; spirv-val --target-env vulkan1.1 linked.spv
 for kind in 0 4 5; do ./repair empty $kind empty.spv; spirv-val --target-env vulkan1.1 empty.spv; done
-refused() {  # <what the driver does not like> <what comes out> <what the log says>
-  STRICT=$1 REAL_VULKAN=$real LD_LIBRARY_PATH=$PWD/strict "$qemu" -E LD_LIBRARY_PATH="$PWD/strict" ./monarch-run modules ./pipelines-x86 > pipelines.txt 2> notes.txt || { cat pipelines.txt notes.txt; exit 1; }
+for at in - 1; do ./repair geometry $at layers.geom.spv geometry.spv; spirv-val --target-env vulkan1.1 geometry.spv; done
+glslangValidator -V -o layers.frag.spv "$here/layers.frag" > glslang.txt
+./repair layer 1 layers.frag.spv layered.spv; spirv-val --target-env vulkan1.1 layered.spv
+refused() {  # <what the driver does not like> <what comes out> <what the log says> [<argument>]
+  STRICT=$1 REAL_VULKAN=$real LD_LIBRARY_PATH=$PWD/strict "$qemu" -E LD_LIBRARY_PATH="$PWD/strict" ./monarch-run modules ./pipelines-x86 $4 > pipelines.txt 2> notes.txt || { cat pipelines.txt notes.txt; exit 1; }
   grep -qx "$2" pipelines.txt || { echo "$1: $(cat pipelines.txt), not $2"; cat notes.txt; exit 1; }
   [ -z "$3" ] || grep -q "$3" notes.txt || { echo "$1: the log does not say: $3"; cat notes.txt; exit 1; }
 }
 real=$(find -L "${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}" -name libvulkan.so.1 2> /dev/null | head -n 1)
-refused nothing "color 255 102 0, number 42" ""
-refused inputs "color 255 102 0, number 42" ""
-refused names "color 255 102 0, number 42" "the driver takes it without names"
-refused pixel "color 0 0 255, number 42" "the vertex shader alone works, with an empty pixel shader works"
-refused compute "color 255 102 0, number 0" "computes nothing, the game goes on"
+refused nothing "color 255 102 0, number 42" "" ""
+refused inputs "color 255 102 0, number 42" "" ""
+refused names "color 255 102 0, number 42" "the driver takes it without names" ""
+refused pixel "color 0 0 255, number 42" "the vertex shader alone works, with an empty pixel shader works" ""
+refused compute "color 255 102 0, number 0" "computes nothing, the game goes on" ""
+refused nothing "layers 51 102 153" "" layers
+refused arrays "layers 51 102 153" "the driver takes it with a plain geometry shader$" layers
+refused layers "layers 51 102 153" "that hands on the layer" layers
+refused pixel "layers 255 255 255" "with an empty pixel shader works, without a pixel shader works, without the geometry shader fails" layers
 echo "vulkan: a driver that refuses pipelines does not stop the game"
+
+# A graphics processor that stops, and what the log says about it.
+STRICT=stops REAL_VULKAN=$real "$qemu" -E MONARCH_VULKAN_WATCH=1 -E LD_LIBRARY_PATH="$PWD/strict" ./monarch-run modules ./pipelines-x86 > pipelines.txt 2> notes.txt && { echo 'the graphics processor did not stop'; exit 1; }
+grep -q 'the graphics processor is lost, says vkQueueSubmit' notes.txt && grep -q 'command buffer 1: 5 commands, 4 have ended, 5 have begun: Dispatch([0-9a-f]*)$' notes.txt || { cat pipelines.txt notes.txt; exit 1; }
+echo "vulkan: the log says at which command the graphics processor stopped"

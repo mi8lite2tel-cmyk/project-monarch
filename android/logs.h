@@ -1,6 +1,6 @@
 // The logs of the app. Each process writes one, where a PC can fetch it: adb pull <logs>/log.txt.
 // If the app knows a server (`logs` among its assets, see build.sh), the log of a game that breaks off
-// goes there by itself, after the player has said yes once. Without a server, and if the player
+// or has errors goes there by itself, after the player has said yes once. Without a server, and if the player
 // wants, another app of the phone passes it on.
 #pragma once
 
@@ -26,6 +26,8 @@ bool shareBrokenLog();
 void offerLog();
 
 // For any thread but the main one, they take their time. Nothing happens if all went well or no server is known.
+void watchGameLog();  // a game starts; does not take time. If it has errors, its log is sent while it runs.
+bool gameBroke();    // the last one could not go on, failed or broke off while it was visible
 void sendGameLog();  // the process of the game has ended
 void sendOwnLog();   // this process cannot go on
 

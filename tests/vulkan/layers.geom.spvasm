@@ -1,0 +1,67 @@
+; What the compiler of Microsoft makes of a geometry shader for layers: arrays without a block, read whole.
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Geometry %main "main_00000001_abcdef01" %place %position %layer %placeOut %positionOut %layerOut
+               OpExecutionMode %main OutputVertices 3
+               OpExecutionMode %main Invocations 1
+               OpExecutionMode %main Triangles
+               OpExecutionMode %main OutputTriangleStrip
+               OpName %place "in.var.TEXCOORD0"
+               OpDecorate %position BuiltIn Position
+               OpDecorate %positionOut BuiltIn Position
+               OpDecorate %layerOut BuiltIn Layer
+               OpDecorate %place Location 0
+               OpDecorate %layer Location 1
+               OpDecorate %placeOut Location 0
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+         %v2 = OpTypeVector %float 2
+       %uint = OpTypeInt 32 0
+     %uint_3 = OpConstant %uint 3
+      %v2_3 = OpTypeArray %v2 %uint_3
+      %v4_3 = OpTypeArray %v4 %uint_3
+    %uint_33 = OpTypeArray %uint %uint_3
+      %pv2_3 = OpTypePointer Input %v2_3
+      %pv4_3 = OpTypePointer Input %v4_3
+      %pui_3 = OpTypePointer Input %uint_33
+        %ov2 = OpTypePointer Output %v2
+        %ov4 = OpTypePointer Output %v4
+        %oui = OpTypePointer Output %uint
+       %void = OpTypeVoid
+       %func = OpTypeFunction %void
+      %place = OpVariable %pv2_3 Input
+   %position = OpVariable %pv4_3 Input
+      %layer = OpVariable %pui_3 Input
+   %placeOut = OpVariable %ov2 Output
+%positionOut = OpVariable %ov4 Output
+   %layerOut = OpVariable %oui Output
+       %main = OpFunction %void None %func
+          %l = OpLabel
+         %p = OpLoad %v2_3 %place
+         %q = OpLoad %v4_3 %position
+         %r = OpLoad %uint_33 %layer
+        %p0 = OpCompositeExtract %v2 %p 0
+        %q0 = OpCompositeExtract %v4 %q 0
+        %r0 = OpCompositeExtract %uint %r 0
+        %p1 = OpCompositeExtract %v2 %p 1
+        %x1 = OpCompositeExtract %float %q 1 0
+        %q1 = OpCompositeExtract %v4 %q 1
+        %y1 = OpCompositeInsert %v4 %x1 %q1 0
+        %r1 = OpCompositeExtract %uint %r 1
+        %p2 = OpCompositeExtract %v2 %p 2
+        %q2 = OpCompositeExtract %v4 %q 2
+        %r2 = OpCompositeExtract %uint %r 2
+               OpStore %placeOut %p0
+               OpStore %positionOut %q0
+               OpStore %layerOut %r0
+               OpEmitVertex
+               OpStore %placeOut %p1
+               OpStore %positionOut %y1
+               OpStore %layerOut %r1
+               OpEmitVertex
+               OpStore %placeOut %p2
+               OpStore %positionOut %q2
+               OpStore %layerOut %r2
+               OpEmitVertex
+               OpReturn
+               OpFunctionEnd

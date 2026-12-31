@@ -3,6 +3,7 @@
 //
 // - Before the driver sees them, the vertex shader writes all that the pixel shader reads (shaders.cpp).
 // - If the driver refuses, it gets the same in other words: without names, notes on precision and so on.
+// - A geometry shader is written once more, as another compiler would (shaders.cpp).
 // - If nothing helps, the game gets a pipeline that draws nothing. It goes on, and the log says which
 //   shaders it was, what surrounded them and which half the driver does not want.
 #include <algorithm>
@@ -29,6 +30,8 @@ using Known = std::shared_ptr<const Shader>;
 std::mutex g_busy;
 std::unordered_map<uint64_t, Known> g_shaders;
 std::unordered_map<uint64_t, std::string> g_passes;  // what render passes look like, for the log
+std::unordered_map<uint64_t, std::string> g_names;   // of pipelines
+thread_local std::string t_name;                     // of the one that was made last
 std::atomic<uint64_t> g_making = 0;                  // the shaders of the pipeline that is being made
 
 uint64_t key(auto handle) { return reinterpret_cast<uint64_t>(handle); }
@@ -107,6 +110,42 @@ template <class Create> VkResult otherWords(VkDevice device, const std::vector<V
     if (r) continue;
     g_helped = which;
     fprintf(stderr, "monarch: pipeline %s: the driver takes it %s\n", name.c_str(), v.name);
+    return r;
+  }
+  return r;
+}
+
+// The same with the geometry shader in another form, from the smallest change to the largest.
+template <class Create> VkResult otherGeometry(VkDevice device, const std::vector<VkPipelineShaderStageCreateInfo>& stages, const std::string& name, Create create) {
+  constexpr uint32_t kAll = kNames | kPrecision | kExactness | kStraight;
+  static constexpr struct { const char* name; uint32_t without; bool plain, hand; } kForms[] = {
+      {"with a plain geometry shader", 0, true, false}, {"with a plain geometry shader and without all notes", kAll, true, false},
+      {"with a plain geometry shader that hands on the layer", kAll, true, true}, {"without noperspective", kNames | kStraight, false, false}};
+  static std::atomic<size_t> helped = 0;
+  uint32_t location = 0;  // for the layer
+  for (auto& s : stages) if (s.stage != VK_SHADER_STAGE_VERTEX_BIT) if (const Known k = shaderOf(s.module)) location = std::max(location, freeLocation(k->code));
+  VkResult r = VK_ERROR_UNKNOWN;
+  const size_t first = helped;
+  for (size_t n = 0; n < std::size(kForms); n++) {
+    const size_t which = (first + n) % std::size(kForms);
+    const auto& form = kForms[which];
+    auto changed = stages;
+    Modules modules;
+    bool same = false;
+    if (!change(device, changed.data(), uint32_t(changed.size()), modules, [&](const Shader& s, VkPipelineShaderStageCreateInfo& stage) {
+          std::vector<uint32_t> code = without(form.without, s.code);
+          if (stage.stage == VK_SHADER_STAGE_GEOMETRY_BIT && form.plain) {
+            code = plainGeometry(code, form.hand ? location : ~0u);
+            same |= code.empty();
+            stage.pName = "main";
+          }
+          if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT && form.hand) code = withLayerFrom(location, code), same |= code.empty();
+          return code;
+        }) || same) continue;
+    r = create(changed);
+    if (r) continue;
+    helped = which;
+    fprintf(stderr, "monarch: pipeline %s: the driver takes it %s\n", name.c_str(), form.name);
     return r;
   }
   return r;
@@ -201,6 +240,7 @@ VkResult makeGraphics(VkDevice device, VkPipelineCache cache, VkGraphicsPipeline
   std::vector<VkPipelineShaderStageCreateInfo> stages(info.pStages, info.pStages + info.stageCount);
   info.pStages = stages.data();
   std::string name;
+  bool geometry = false;
   Known before, pixel;
   size_t place = 0;
   uint64_t making = 0;
@@ -211,8 +251,10 @@ VkResult makeGraphics(VkDevice device, VkPipelineCache cache, VkGraphicsPipeline
     making = making << 32 | s->name;
     if (stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) before = s, place = i;
     if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) pixel = s;
+    geometry |= stages[i].stage == VK_SHADER_STAGE_GEOMETRY_BIT;
   }
   g_making = making;
+  t_name = name;
   Modules modules;
   std::vector<uint32_t> complete;
   if (before && pixel && stages.size() == 2) complete = withOutputsFor(pixel->code, before->code);
@@ -240,10 +282,12 @@ VkResult makeGraphics(VkDevice device, VkPipelineCache cache, VkGraphicsPipeline
     std::lock_guard lock(g_busy);
     g_shaders[key(stages[place].module)] = std::make_shared<Shader>(Shader{before->name, complete, before->original.empty() ? before->code : before->original});
   }
-  again = otherWords(device, stages, name, [&](auto& changed) {
+  auto withStages = [&](auto& changed) {
     bare.pStages = changed.data();
     return create(bare, VK_NULL_HANDLE);
-  });
+  };
+  if (geometry) again = otherGeometry(device, stages, name, withStages);
+  if (again) again = otherWords(device, stages, name, withStages);
   if (!complete.empty()) {
     std::lock_guard lock(g_busy);
     g_shaders.erase(key(stages[place].module));
@@ -262,6 +306,23 @@ VkResult makeGraphics(VkDevice device, VkPipelineCache cache, VkGraphicsPipeline
     if (!result) VK(vkDestroyPipeline)(device, *out, nullptr);
     return result == VK_SUCCESS;
   };
+  if (tell && geometry && pixel) {  // which of the three is it?
+    VkGraphicsPipelineCreateInfo part = bare;
+    auto fewer = stages;
+    std::erase_if(fewer, [](auto& s) { return s.stage == VK_SHADER_STAGE_FRAGMENT_BIT; });
+    fewer.push_back(stage(VK_SHADER_STAGE_FRAGMENT_BIT, noPixel.module));
+    part.pStages = fewer.data();
+    const bool emptyPixel = works(part);
+    part.stageCount--;
+    part.pRasterizationState = &nothing;
+    const bool noPixels = works(part);
+    fewer = stages;
+    std::erase_if(fewer, [](auto& s) { return s.stage == VK_SHADER_STAGE_GEOMETRY_BIT; });
+    part.stageCount = uint32_t(fewer.size());
+    part.pStages = fewer.data();
+    part.pRasterizationState = info.pRasterizationState;
+    fprintf(stderr, "monarch: pipeline %s: with an empty pixel shader %s, without a pixel shader %s, without the geometry shader %s\n", name.c_str(), emptyPixel ? "works" : "fails", noPixels ? "works" : "fails", works(part) ? "works" : "fails");
+  }
   if (tell && before && pixel && stages.size() == 2) {
     VkGraphicsPipelineCreateInfo half = bare;
     std::vector<VkPipelineShaderStageCreateInfo> withEmpty{stages[place], stage(VK_SHADER_STAGE_FRAGMENT_BIT, noPixel.module)};
@@ -298,6 +359,7 @@ VkResult makeCompute(VkDevice device, VkPipelineCache cache, VkComputePipelineCr
   if (!shader) return create(info, cache);
   const std::string name = hex(shader->name);
   g_making = shader->name;
+  t_name = name;
   const VkResult r = create(info, cache);
   if (!refused(r)) return g_making = 0, r ? void() : accepted(name), r;
   fprintf(stderr, "monarch: the driver refuses pipeline %s with %d: compute%s\n", name.c_str(), int(r), info.stage.pSpecializationInfo ? " with constants" : "");
@@ -329,6 +391,10 @@ template <class Info, class Make> uint64_t makeAll(const uint64_t* a, Make make)
     out[i] = VK_NULL_HANDLE;
     const VkResult r = make(reinterpret_cast<VkDevice>(a[0]), reinterpret_cast<VkPipelineCache>(a[1]), info, &out[i]);
     if (r) out[i] = VK_NULL_HANDLE, result = result < 0 ? result : r;
+    else {
+      std::lock_guard lock(g_busy);
+      g_names[key(out[i])] = t_name;
+    }
     if (r && (info.flags & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT)) {
       std::fill(out + i, out + uint32_t(a[2]), VkPipeline(VK_NULL_HANDLE));
       break;
@@ -338,6 +404,12 @@ template <class Info, class Make> uint64_t makeAll(const uint64_t* a, Make make)
 }
 
 }  // namespace
+
+std::string pipelineName(uint64_t pipeline) {
+  std::lock_guard lock(g_busy);
+  const auto at = g_names.find(pipeline);
+  return at == g_names.end() ? "?" : at->second;
+}
 
 void rememberShader(VkShaderModule module, const uint32_t* code, size_t words, std::vector<uint32_t> repaired) {
   monarch_runtime::g_onFault = onFault;

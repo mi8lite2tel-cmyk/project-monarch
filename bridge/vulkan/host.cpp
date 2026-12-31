@@ -72,7 +72,8 @@ struct Driver {
   std::atomic<VkResult (*)(VkInstance, const NativeSurface*, const VkAllocationCallbacks*, VkSurfaceKHR*)> createSurface = nullptr;
   std::atomic<VkBool32 (*)(VkPhysicalDevice, uint32_t, XcbConnection*, uint32_t)> canPresent = nullptr;
   std::unordered_map<std::string_view, uint32_t> numbers;
-  std::atomic<void (*)()> onFirstPicture = nullptr;
+  std::atomic<void (*)()> onFirstPicture = nullptr, onLost = nullptr;
+  bool watched = getenv("MONARCH_VULKAN_WATCH");  // the driver that the app brings along: what it says goes to the log, and at which command it stops
 
   Driver() {
 #ifdef __ANDROID__
@@ -86,6 +87,8 @@ struct Driver {
       };
       if (choice.own() && !(find = openOwnDriver(own, shown))) choice.notOwn();
       if (!find) onFirstPicture = shown;
+      onLost = [] { choice.lost(); };
+      watched |= find != nullptr;
       fprintf(stderr, "monarch: %s video driver\n", find ? "the own" : "the phone's");
     }
 #endif
@@ -230,6 +233,25 @@ void reportError(uint32_t function, uint64_t result) {
 
 // ---- instances
 
+// What the driver of the app says about its errors goes to the log: nobody else would hear it.
+void listenToDriver(VkInstance instance) {
+  auto make = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(driver().find(instance, "vkCreateDebugUtilsMessengerEXT"));
+  if (!make) return;
+  VkDebugUtilsMessengerCreateInfoEXT info{};
+  info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+  info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+  info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+  info.pfnUserCallback = [](VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) -> VkBool32 {
+    static std::mutex busy;
+    static std::unordered_map<std::string, int> told;
+    std::lock_guard lock(busy);
+    if (const std::string text = data->pMessage ? data->pMessage : ""; told.size() < 40 && ++told[text] <= 2) fprintf(stderr, "monarch: the video driver says: %.300s\n", text.c_str());
+    return VK_FALSE;
+  };
+  VkDebugUtilsMessengerEXT messenger;  // as long as the process
+  make(instance, &info, nullptr, &messenger);
+}
+
 uint64_t createInstance(const uint64_t* a) {
   VkInstanceCreateInfo info = *take<const VkInstanceCreateInfo*>(a[0]);
   Chain chain;
@@ -247,6 +269,7 @@ uint64_t createInstance(const uint64_t* a) {
     }
     extensions.push_back(name.data());
   }
+  if (driver().watched && std::none_of(extensions.begin(), extensions.end(), [](auto* e) { return !strcmp(e, VK_EXT_DEBUG_UTILS_EXTENSION_NAME); })) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
   info.enabledExtensionCount = uint32_t(extensions.size());
   info.ppEnabledExtensionNames = extensions.data();
   const uint64_t changed[] = {number(&info), 0, a[2]};
@@ -257,6 +280,7 @@ uint64_t createInstance(const uint64_t* a) {
     static std::atomic<bool> told = false;
     if (reports() && !told.exchange(true)) reportDevices(made);
     lookForTextures(made);
+    if (driver().watched) listenToDriver(made);
   }
   return result;
 }
@@ -295,6 +319,7 @@ uint64_t createDevice(const uint64_t* a) {
   const bool layer = std::any_of(offered.begin(), offered.end(), [&](auto& e) { return !strcmp(e.extensionName, kLayers); });
   std::vector<const char*> extensions(info.ppEnabledExtensionNames, info.ppEnabledExtensionNames + info.enabledExtensionCount);
   if (layer && std::none_of(extensions.begin(), extensions.end(), [&](auto* e) { return !strcmp(e, kLayers); })) extensions.push_back(kLayers);
+  const bool markers = driver().watched && wantMarkers(offered, extensions);
   info.enabledExtensionCount = uint32_t(extensions.size());
   info.ppEnabledExtensionNames = extensions.data();
 
@@ -302,6 +327,7 @@ uint64_t createDevice(const uint64_t* a) {
   uint64_t result;
   if (!callForTextures(k_vkCreateDevice, changed, result)) result = callDriver(k_vkCreateDevice, driver().functions[k_vkCreateDevice], changed);
   if (reports() && !layer) fprintf(stderr, "monarch: the driver has no way to choose a layer in vertex shaders\n");
+  if (result == VK_SUCCESS && markers) startMarkers(device, *take<VkDevice*>(a[3]));
   if (result == VK_SUCCESS) g_abilities = {bool(has.shaderStorageImageWriteWithoutFormat), bool(has.shaderStorageImageReadWithoutFormat), layer};
   return result;
 }
@@ -640,6 +666,22 @@ uint64_t callForScreen(uint32_t function, PFN_vkVoidFunction f, const uint64_t* 
   return callDriver(function, f, a);
 }
 
+// The graphics processor has stopped.
+void onLost(uint32_t function) {
+  static std::atomic<bool> told = false;
+  if (told.exchange(true)) return;
+  fprintf(stderr, "monarch: the graphics processor is lost, says %s\n", kNames[function]);
+  reportMarkers(kNames);
+  if (auto f = driver().onLost.load()) f();
+}
+bool tellsOfLoss(uint32_t function) {
+  switch (function) {
+    case k_vkQueueSubmit: case k_vkQueueSubmit2: case k_vkQueueSubmit2KHR: case k_vkQueuePresentKHR: case k_vkQueueWaitIdle: case k_vkDeviceWaitIdle: case k_vkWaitForFences: case k_vkGetFenceStatus:
+    case k_vkWaitSemaphores: case k_vkWaitSemaphoresKHR: case k_vkGetEventStatus: case k_vkGetQueryPoolResults: case k_vkAcquireNextImageKHR: case k_vkAcquireNextImage2KHR: return true;
+  }
+  return false;
+}
+
 uint64_t onCall(uint32_t function, const uint64_t* a) {
   auto* outer = std::exchange(t_arguments, a);
   uint64_t result;
@@ -656,8 +698,10 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
     default:
       PFN_vkVoidFunction f = function < kCommands ? driver().functions[function].load(std::memory_order_relaxed) : nullptr;
       if (!f) fail("the driver does not have Vulkan function", function);
-      if (callForTextures(function, a, result) || callForPipelines(function, a, result)) break;
-      result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
+      const uint32_t marker = beginMarker(function, a);
+      if (!callForTextures(function, a, result) && !callForPipelines(function, a, result)) result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
+      if (marker) endMarker(marker, a);
+      if (int32_t(result) == VK_ERROR_DEVICE_LOST && tellsOfLoss(function)) onLost(function);
   }
   if (reports()) reportError(function, result);
   t_arguments = outer;

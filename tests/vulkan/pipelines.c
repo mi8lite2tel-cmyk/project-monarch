@@ -1,5 +1,6 @@
 // Draws one triangle over everything with a pixel shader that reads more than its vertex shader writes,
-// computes one number, and prints both results.
+// computes one number, and prints both results. With an argument it draws to three layers at once, which a
+// geometry shader chooses.
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,7 +42,9 @@ static VkShaderModule module(const uint32_t* code, size_t size) {
   return m;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  (void)argv;
+  const uint32_t layers = argc > 1 ? 3 : 1;
   setvbuf(stdout, NULL, _IONBF, 0);
   PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(dlopen("libvulkan.so.1", RTLD_NOW), "vkGetInstanceProcAddr");
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
@@ -57,7 +60,8 @@ int main(void) {
   vkGetPhysicalDeviceMemoryProperties(gpu, &memories);
   float priority = 1;
   VkDeviceQueueCreateInfo queueInfo = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
-  VkDeviceCreateInfo deviceInfo = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queueInfo};
+  VkPhysicalDeviceFeatures features = {.geometryShader = layers > 1};
+  VkDeviceCreateInfo deviceInfo = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queueInfo, .pEnabledFeatures = &features};
   CHECK(vkCreateDevice(gpu, &deviceInfo, NULL, &device));
   VkQueue queue;
   vkGetDeviceQueue(device, 0, 0, &queue);
@@ -74,14 +78,14 @@ int main(void) {
     CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, (void**)&mapped[i]));
     memset(mapped[i], 0, 4096);
   }
-  VkImageCreateInfo imageInfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {SIZE, SIZE, 1}, .mipLevels = 1, .arrayLayers = 1,
+  VkImageCreateInfo imageInfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {SIZE, SIZE, 1}, .mipLevels = 1, .arrayLayers = layers,
       .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
   VkImage image;
   CHECK(vkCreateImage(device, &imageInfo, NULL, &image));
   VkMemoryRequirements need;
   vkGetImageMemoryRequirements(device, image, &need);
   CHECK(vkBindImageMemory(device, image, allocate(need, 0), 0));
-  VkImageViewCreateInfo viewInfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = imageInfo.format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  VkImageViewCreateInfo viewInfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .format = imageInfo.format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers}};
   VkImageView view;
   CHECK(vkCreateImageView(device, &viewInfo, NULL, &view));
 
@@ -91,7 +95,7 @@ int main(void) {
   VkRenderPassCreateInfo passInfo = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass};
   VkRenderPass pass;
   CHECK(vkCreateRenderPass(device, &passInfo, NULL, &pass));
-  VkFramebufferCreateInfo frameInfo = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 1, .pAttachments = &view, .width = SIZE, .height = SIZE, .layers = 1};
+  VkFramebufferCreateInfo frameInfo = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 1, .pAttachments = &view, .width = SIZE, .height = SIZE, .layers = layers};
   VkFramebuffer frame;
   CHECK(vkCreateFramebuffer(device, &frameInfo, NULL, &frame));
 
@@ -115,7 +119,13 @@ int main(void) {
 
   VkPipelineShaderStageCreateInfo stages[] = {
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module(pipelines_vert, sizeof pipelines_vert), .pName = "main"},
-      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = module(pipelines_frag, sizeof pipelines_frag), .pName = "main"}};
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = module(pipelines_frag, sizeof pipelines_frag), .pName = "main"},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .pName = "main_00000001_abcdef01"}};
+  if (layers > 1) {
+    stages[0].module = module(layers_vert, sizeof layers_vert);
+    stages[1].module = module(layers_frag, sizeof layers_frag);
+    stages[2].module = module(layers_geom, sizeof layers_geom);
+  }
   VkPipelineVertexInputStateCreateInfo input = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
   VkViewport viewport = {0, 0, SIZE, SIZE, 0, 1};
@@ -125,7 +135,7 @@ int main(void) {
   VkPipelineMultisampleStateCreateInfo samples = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
   VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 15};
   VkPipelineColorBlendStateCreateInfo blends = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &blend};
-  VkGraphicsPipelineCreateInfo graphicsInfo = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
+  VkGraphicsPipelineCreateInfo graphicsInfo = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = layers > 1 ? 3 : 2, .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
       .pViewportState = &viewports, .pRasterizationState = &raster, .pMultisampleState = &samples, .pColorBlendState = &blends, .layout = layout, .renderPass = pass, .basePipelineIndex = -1};
   VkPipeline graphics, compute;
   CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &graphicsInfo, NULL, &graphics));
@@ -145,9 +155,9 @@ int main(void) {
   VkRenderPassBeginInfo passBegin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = frame, .renderArea = scissor, .clearValueCount = 1, .pClearValues = &blue};
   vkCmdBeginRenderPass(c, &passBegin, VK_SUBPASS_CONTENTS_INLINE);
   vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics);
-  vkCmdDraw(c, 3, 1, 0, 0);
+  vkCmdDraw(c, 3, layers, 0, 0);
   vkCmdEndRenderPass(c);
-  VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {SIZE, SIZE, 1}};
+  VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}, .imageExtent = {SIZE, SIZE, 1}};
   vkCmdCopyImageToBuffer(c, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffers[0], 1, &copy);
   vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, compute);
   vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
@@ -156,6 +166,7 @@ int main(void) {
   VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c};
   CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
   CHECK(vkDeviceWaitIdle(device));
+  if (layers > 1) return printf("layers %d %d %d\n", mapped[0][2], mapped[0][SIZE * SIZE * 4 + 2], mapped[0][SIZE * SIZE * 8 + 2]), 0;
   printf("color %d %d %d, number %d\n", mapped[0][0], mapped[0][1], mapped[0][2], mapped[1][4]);
   return 0;
 }

@@ -1,5 +1,5 @@
 // One start of the app, as far as its logs go. Usage: logs <data folder> <step>...
-// game: a game has ended and next.txt is its log. log: the key Log. share: the window is there. press <button>. expect <text>: waits
+// game: a game has ended and next.txt is its log. play: a game has started and next.txt is its log so far. end: it has ended well. log: the key Log. share: the window is there. press <button>. expect <text>: waits
 // until the app has said it. still: nothing more happens for a while.
 #include "../../android/logs.h"
 
@@ -63,7 +63,15 @@ int main(int argc, char** argv) {
   monarch_app::beginLog(&a, nullptr, folder, false);
   for (int i = 2; i < argc; i++) {
     const std::string step = argv[i];
-    if (step == "game") {
+    if (step == "play") {
+      rename((folder + "/next.txt").c_str(), (folder + "/game/log.txt").c_str());
+      monarch_app::watchGameLog();
+    }
+    else if (step == "end") {
+      std::ofstream(folder + "/game/log.txt", std::ios::app) << monarch_app::kEnded << "0\n";
+      std::thread(monarch_app::sendGameLog).detach();
+    }
+    else if (step == "game") {
       rename((folder + "/next.txt").c_str(), (folder + "/game/log.txt").c_str());
       std::thread(monarch_app::sendGameLog).detach();
     }

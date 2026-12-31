@@ -125,7 +125,7 @@ tests/android/install.sh build/monarchc translator check /usr/bin/true   # makes
 MONARCHC=build/monarchc android/openttd.sh libmonarchc.so app openttd.apk
 ```
 
-What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.txt`. With `MONARCH_LOG_URL=https://...` the app sends the log of a game that broke off to a [log server](logserver), after the player has agreed once, and without Steam IDs and mail addresses. The key Log of the app's keyboard sends one by hand, shares it as a file, or turns the sending off.
+What the game prints ends up in `Android/data/org.projectmonarch.game/files/log.txt`. With `MONARCH_LOG_URL=https://...` the app sends the log of a game that broke off or had errors to a [log server](logserver), after the player has agreed once, and without Steam IDs and mail addresses. The key Log of the app's keyboard shows the errors of the last game, sends its log by hand, shares it as a file, or turns the sending off.
 
 Steam's own client for ARM64 is an ordinary Linux program. `monarch-host` runs such programs inside an app: it loads them itself, moves their file names into the folder of the app and replaces what Android forbids. The test starts a real ARM64 kernel in QEMU with the limits of an Android app. It needs `qemu-system-arm`, `cpio`, a kernel image and a static `busybox` for ARM64, both from Ubuntu's packages:
 
@@ -134,13 +134,13 @@ CXX=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 TEST_KERNEL=/path/to/vmlinuz TEST_BUSYBOX=/path/to/busybox tests/host/run.sh host-test
 ```
 
-The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs, starts and signs in. Steam starts Brick Rigs with Monarch as its compatibility tool. The game opens in a window and a process of its own. Before the first start the app translates it. Libraries that a game lacks are loaded from Ubuntu 20.04. On the phone the game gets past Steam's check and loads Vulkan; a picture of it has not been seen yet:
+The app can also be the Steam client. Its files may not be passed on, so the app loads them from Valve's server when it starts for the first time (580 MB; it needs 2.7 GB of free space). On a Xiaomi Mi 11 Ultra it installs, starts and signs in. Steam starts Brick Rigs with Monarch as its compatibility tool. The game opens in a window and a process of its own. Before the first start the app translates it. Libraries that a game lacks are loaded from Ubuntu 20.04. On the phone the game gets past Steam's check and shows the interface of a level; the 3D scene is still black:
 
 ```sh
 MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/steam.sh libmonarchc.so steam-app monarch-steam.apk
 ```
 
-With `GPU_DRIVER=libmonarch-gpu.so` the app brings its own video driver for phones with an Adreno 6xx or 7xx, and goes back to the one of the phone if that shows nothing. It is Turnip, built from the source of [Mesa](https://mesa3d.org) 26.0.3:
+With `GPU_DRIVER=libmonarch-gpu.so` the app brings its own video driver for phones with an Adreno 6xx or 7xx, and goes back to the one of the phone if that shows nothing or the graphics processor stops. It is Turnip, built from the source of [Mesa](https://mesa3d.org) 26.0.3:
 
 ```sh
 ANDROID_NDK=/path/to/ndk android/gpu/build.sh mesa-26.0.3 work libmonarch-gpu.so

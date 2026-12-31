@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace monarch_vulkan {
@@ -49,5 +50,16 @@ bool callForTextures(uint32_t function, const uint64_t* arguments, uint64_t& res
 // `repaired` is empty if the driver got the shader as it was.
 void rememberShader(VkShaderModule, const uint32_t* code, size_t words, std::vector<uint32_t> repaired);
 bool callForPipelines(uint32_t function, const uint64_t* arguments, uint64_t& result);
+std::string pipelineName(uint64_t pipeline);  // made of its shaders, as in the log
+
+// ---- markers.cpp: at which command the graphics processor stopped
+
+// Asks for the extension that they need; false if there is none.
+bool wantMarkers(const std::vector<VkExtensionProperties>& offered, std::vector<const char*>& extensions);
+void startMarkers(VkPhysicalDevice, VkDevice);
+// Around each call. If the first does not give 0, the second is due after the call.
+uint32_t beginMarker(uint32_t function, const uint64_t* arguments);
+void endMarker(uint32_t slot, const uint64_t* arguments);
+void reportMarkers(const char* const* names);  // of functions, by their numbers
 
 }  // namespace monarch_vulkan

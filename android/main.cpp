@@ -34,6 +34,9 @@
 #include <vector>
 
 #include "../bridge/sound/ring.h"
+#ifdef MONARCH_VULKAN
+#include "../bridge/vulkan/own_driver.h"
+#endif
 #include "../bridge/gamepad/gamepad.h"
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
@@ -507,6 +510,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   monarch_app::beginLog(activity, ALooper_forThread(), logs, g_isGame);
   reportAborts();
   static const pid_t self = getpid();
+  static const std::string driverNotes = activity->internalDataPath + std::string("/video-driver");  // see bridge/vulkan/own_driver.h
   monarch_runtime::g_onExit = [](int code) {
     if (getpid() != self) return;  // a child of the game, for example one that showed an error window
     fprintf(stderr, "%s%d\n", monarch_app::kEnded, code);
@@ -520,12 +524,22 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
 #endif
     setenv("MONARCH_VULKAN_REPORT", "1", 1);
     if (const char* folder = getenv("MONARCH_LIBRARIES")) setenv("MONARCH_DRIVER", (folder + std::string("/libmonarch-gpu.so")).c_str(), 1);  // see gpu/
-    setenv("MONARCH_DRIVER_NOTES", (activity->internalDataPath + std::string("/video-driver")).c_str(), 1);
+    setenv("MONARCH_DRIVER_NOTES", driverNotes.c_str(), 1);
     setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);  // it keeps what it has compiled for the next start
     setenv("MESA_SHADER_CACHE_DIR", activity->internalDataPath, 1);
     setenv("MONARCH_DRIVER_VERSION", monarch_app::build(), 1);
   }
   g_hands.attach(ALooper_forThread());
   monarch_app::attachProgress(activity, ALooper_forThread());
-  if (!g_isGame) monarch_app::attachGames(activity, ALooper_forThread(), monarch_app::sendGameLog);
+  if (!g_isGame) monarch_app::attachGames(activity, ALooper_forThread(), {
+    .started = monarch_app::watchGameLog,
+    .again = [](int code) {
+#ifdef MONARCH_VULKAN
+      return monarch_app::gameBroke() && monarch_vulkan::otherDriverMayHelp(driverNotes, code);
+#else
+      return (void)code, false;
+#endif
+    },
+    .ended = monarch_app::sendGameLog,
+  });
 }

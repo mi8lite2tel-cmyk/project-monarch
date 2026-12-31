@@ -122,6 +122,18 @@ void choices() {
     c.shown();
   }
   expect(!start("4 (d)", false), "so the other one stays");
+  expect(!otherDriverMayHelp(file, 139), "the other one was it already");
+  {
+    Choice c(file, "5 (e)");
+    c.shown();
+    expect(!otherDriverMayHelp(file, 139), "pictures came: the driver is not to blame");
+    c.lost();
+    c.shown();
+  }
+  expect(otherDriverMayHelp(file, 139) && !otherDriverMayHelp(file, 139), "the graphics processor was lost: once more, but only once");
+  expect(!start("5 (e)", true) && !start("5 (e)", false), "with the other one, from now on");
+  expect(start("6 (f)", false) && !otherDriverMayHelp(file, 0) && otherDriverMayHelp(file, 139), "it broke off without a picture");
+  expect(!start("6 (f)", false), "then the other one as well");
 }
 
 }  // namespace

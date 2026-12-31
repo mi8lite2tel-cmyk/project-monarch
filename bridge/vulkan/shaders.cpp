@@ -282,6 +282,7 @@ std::vector<uint32_t> without(uint32_t parts, const std::vector<uint32_t>& code)
     if (i.op == kDecorate && i.count == 2) {
       const uint32_t what = i.operand[1];
       if ((parts & kPrecision) && what == 0) return;                   // RelaxedPrecision
+      if ((parts & kStraight) && what == 13) return;
       if ((parts & kExactness) && (what == 18 || what == 42)) return;  // Invariant, NoContraction
     }
     if ((parts & kPrecision) && i.op == kMemberDecorate && i.count == 3 && i.operand[2] == 0) return;
@@ -309,6 +310,155 @@ std::vector<uint32_t> emptyShader(uint32_t model) {
   add(kReturn, {});
   add(kFunctionEnd, {});
   return code;
+}
+
+uint32_t freeLocation(const std::vector<uint32_t>& code) {
+  uint32_t next = 0;
+  each(code.data(), code.size(), [&](const Instruction& i) { if (i.op == kDecorate && i.count >= 3 && i.operand[1] == kLocation) next = std::max(next, i.operand[2] + 1); });
+  return next;
+}
+
+std::vector<uint32_t> withLayerFrom(uint32_t location, const std::vector<uint32_t>& pixel) {
+  if (pixel.size() < 5) return {};
+  std::vector<uint32_t> out(pixel.begin(), pixel.begin() + 5);
+  bool found = false;
+  each(pixel.data(), pixel.size(), [&](const Instruction& i) {
+    if (i.op == kCapability && i.operand[0] == 2) return;  // Geometry: only for the layer
+    const size_t start = out.size() + 1;
+    out.insert(out.end(), i.operand - 1, i.operand + i.count);
+    if (i.op == kDecorate && i.count >= 3 && i.operand[1] == kBuiltIn && i.operand[2] == kLayer) out[start + 1] = kLocation, out[start + 2] = location, found = true;
+  });
+  return found ? out : std::vector<uint32_t>{};
+}
+
+std::vector<uint32_t> plainGeometry(const std::vector<uint32_t>& code, uint32_t layerAt) {
+  enum : uint32_t { kPosition = 0, kExtract = 81, kConstruct = 80, kBitcast = 124, kLoad = 61, kAccessChain = 65, kEmit = 218, kEndPrimitive = 219, kGeometry = 3, kBlock = 2, kFlat = 14 };
+  struct Input { uint32_t array, element, count; };  // types
+  std::unordered_map<uint32_t, std::vector<uint32_t>> types;
+  std::unordered_map<uint32_t, uint32_t> constants, builtIn;
+  std::unordered_map<uint32_t, Input> inputs, loaded;  // by variable; by the value of the whole array
+  std::unordered_map<uint32_t, uint32_t> variableOf;
+  uint32_t vec4 = 0, uint = 0, sint = 0, position = 0, positionOut = 0, layer = 0, entry = 0, corners = 0;
+  bool plain = code.size() > 5, inside = false;
+  plain &= each(code.data(), code.size(), [&](const Instruction& i) {
+    auto* a = i.operand;
+    if (i.op == kEntryPoint && i.count >= 2) entry = a[1], plain &= a[0] == kGeometry;
+    else if (i.op == kDecorate && i.count >= 3 && a[1] == kBuiltIn) builtIn[a[0]] = a[2];
+    else if (i.op == kMemberDecorate && i.count >= 3 && a[2] == kBuiltIn) plain = false;  // has its blocks
+    else if (i.op >= kTypeVoid && i.op <= 39 && i.count) {
+      std::vector<uint32_t> what(a + 1, a + i.count);
+      if (i.op == kTypeInt && i.count >= 3 && a[1] == 32) (a[2] ? sint : uint) = a[0];
+      if (i.op == kTypeVector && i.count >= 3 && a[2] == 4 && types[a[1]] == std::vector<uint32_t>{kTypeFloat, 32}) vec4 = a[0];
+      what.insert(what.begin(), i.op);
+      types[a[0]] = std::move(what);
+    } else if (i.op == kConstant && i.count >= 3) constants[a[1]] = a[2];
+    else if (i.op == kVariable && i.count >= 3) {
+      const auto& pointer = types[a[0]];
+      const uint32_t type = pointer.size() == 3 ? pointer[2] : 0;
+      if (a[2] == kInput) {
+        const auto& t = types[type];
+        const uint32_t count = t.size() == 3 && t[0] == kTypeArray && constants.count(t[2]) ? constants[t[2]] : 0;
+        if (!count || count > 6) return void(plain = false);
+        inputs[a[1]] = {type, t[1], count};
+        corners = count;
+        if (const auto b = builtIn.find(a[1]); b != builtIn.end()) plain &= b->second == kPosition, position = a[1];
+      } else if (a[2] == kOutput) {
+        if (const auto b = builtIn.find(a[1]); b != builtIn.end()) b->second == kPosition ? positionOut = a[1] : b->second == kLayer ? layer = a[1] : (plain = false, 0u);
+      }
+    } else if (i.op == kFunction) inside = true;
+    else if (!inside) return;
+    else if (i.op == kLoad && i.count >= 3) {
+      if (const auto in = inputs.find(a[2]); in != inputs.end()) loaded[a[1]] = in->second, variableOf[a[1]] = a[2];
+    } else if (i.op == kExtract && i.count >= 4 && loaded.count(a[2])) plain &= a[3] < loaded[a[2]].count;
+    else if (i.op == kStore && i.count >= 2) plain &= !loaded.count(a[1]);
+    else  // any other use of what gets another shape
+      for (uint32_t k = 0; k < (i.op == kExtract ? 3 : i.count); k++) plain &= !loaded.count(a[k]) && !inputs.count(a[k]) && a[k] != positionOut && a[k] != layer;
+  });
+  if (!plain || !position || !positionOut || !vec4 || !entry || (layerAt != ~0u && !layer)) return {};
+
+  uint32_t bound = code[3];
+  std::vector<uint32_t> out(code.begin(), code.begin() + 5), declarations;
+  auto add = [](std::vector<uint32_t>& to, uint32_t op, std::initializer_list<uint32_t> operands) {
+    to.push_back(uint32_t(operands.size() + 1) << 16 | op);
+    to.insert(to.end(), operands);
+  };
+  if (!uint) add(declarations, kTypeInt, {uint = bound++, 32, 0});
+  if (!sint) add(declarations, kTypeInt, {sint = bound++, 32, 1});
+  std::vector<uint32_t> numbers;
+  for (uint32_t k = 0; k < corners; k++) add(declarations, kConstant, {sint, numbers.emplace_back(bound++), k});
+  const uint32_t length = bound++, blockIn = bound++, blockOut = bound++, blocks = bound++, pointerIn = bound++, pointerOut = bound++;
+  add(declarations, kConstant, {uint, length, corners});
+  add(declarations, kTypeStruct, {blockIn, vec4});
+  add(declarations, kTypeStruct, {blockOut, vec4});
+  add(declarations, kTypeArray, {blocks, blockIn, length});
+  add(declarations, kTypePointer, {pointerIn, kInput, blocks});
+  add(declarations, kTypePointer, {pointerOut, kOutput, blockOut});
+  // A type may stand there only once, except for pointers and structs.
+  std::unordered_map<uint32_t, uint32_t> pointers;
+  for (auto& [variable, in] : inputs) if (!pointers.count(in.element)) add(declarations, kTypePointer, {pointers[in.element] = bound++, kInput, in.element});
+  const uint32_t vec4Out = bound++, sintOut = bound++, uintOut = bound++, handed = layerAt != ~0u ? bound++ : 0;
+  add(declarations, kTypePointer, {vec4Out, kOutput, vec4});
+  add(declarations, kTypePointer, {sintOut, kOutput, sint});
+  add(declarations, kTypePointer, {uintOut, kOutput, uint});
+  add(declarations, kVariable, {pointerIn, position, kInput});
+  add(declarations, kVariable, {pointerOut, positionOut, kOutput});
+  if (layer) add(declarations, kVariable, {sintOut, layer, kOutput});
+  if (handed) add(declarations, kVariable, {uintOut, handed, kOutput});
+
+  bool noted = false, declared = false;
+  each(code.data(), code.size(), [&](const Instruction& i) {
+    auto* a = i.operand;
+    if (i.op == kName || i.op == kMemberName || i.op == kLine || i.op == kNoLine) return;
+    if (!noted && i.op >= kTypeVoid && i.op <= kFunction && i.op != kDecorate) {
+      noted = true;
+      for (uint32_t block : {blockIn, blockOut}) add(out, kDecorate, {block, kBlock}), add(out, kMemberDecorate, {block, 0, kBuiltIn, kPosition});
+      if (handed) add(out, kDecorate, {handed, kFlat}), add(out, kDecorate, {handed, kLocation, layerAt});
+    }
+    if (!declared && i.op == kFunction) out.insert(out.end(), declarations.begin(), declarations.end()), declared = true;
+    if (i.op == kDecorate && i.count >= 2 && (a[0] == position || a[0] == positionOut)) return;
+    if (i.op == kVariable && i.count >= 3 && (a[1] == position || a[1] == positionOut || a[1] == layer)) return;
+    if (i.op == kEntryPoint) {
+      uint32_t name = 2;
+      while (name < i.count && a[name] >> 24) name++;  // up to the word with the last byte
+      out.push_back(0);
+      const size_t start = out.size() - 1;
+      out.insert(out.end(), {kGeometry, entry, 0x6e69616d, 0});  // "main"
+      out.insert(out.end(), a + std::min(name + 1, i.count), a + i.count);
+      if (handed) out.push_back(handed);
+      out[start] = uint32_t(out.size() - start) << 16 | kEntryPoint;
+      return;
+    }
+    if (i.op == kLoad && i.count >= 3 && loaded.count(a[1])) return;
+    if (i.op == kExtract && i.count >= 4 && loaded.count(a[2])) {
+      const Input& in = loaded[a[2]];
+      const uint32_t at = bound++, variable = variableOf[a[2]], whole = i.count > 4 ? bound++ : a[1];
+      if (variable == position) add(out, kAccessChain, {pointers[in.element], at, variable, numbers[a[3]], numbers[0]});
+      else add(out, kAccessChain, {pointers[in.element], at, variable, numbers[a[3]]});
+      add(out, kLoad, {in.element, whole, at});
+      if (i.count > 4) {
+        out.push_back((i.count) << 16 | kExtract);
+        out.insert(out.end(), {a[0], a[1], whole});
+        out.insert(out.end(), a + 4, a + i.count);
+      }
+      return;
+    }
+    if (i.op == kStore && i.count >= 2 && a[0] == positionOut) {
+      const uint32_t at = bound++;
+      add(out, kAccessChain, {vec4Out, at, positionOut, numbers[0]});
+      return add(out, kStore, {at, a[1]});
+    }
+    if (i.op == kStore && i.count >= 2 && a[0] == layer) {
+      const uint32_t asInt = bound++;
+      add(out, kBitcast, {sint, asInt, a[1]});
+      add(out, kStore, {layer, asInt});
+      if (handed) add(out, kStore, {handed, a[1]});
+      return;
+    }
+    if (i.op == kReturn) add(out, kEndPrimitive, {});
+    out.insert(out.end(), a - 1, a + i.count);
+  });
+  out[3] = bound;
+  return out;
 }
 
 }  // namespace monarch_vulkan

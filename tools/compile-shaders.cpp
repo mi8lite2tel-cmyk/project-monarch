@@ -3,7 +3,8 @@
 // on a PC what the driver for an Adreno does with the shaders of a game:
 //   g++ -std=c++20 -O2 compile-shaders.cpp ../bridge/vulkan/shaders.cpp -ldl -o compile-shaders
 //   FD_GPU_ID=660 LD_PRELOAD=.../libfreedreno_noop_drm_shim.so compile-shaders .../libvulkan_freedreno.so <folder>
-// Pixel shaders get the vertex shader of the folder that writes most of what they read.
+// Pixel shaders get the vertex shader of the folder that writes most of what they read. Geometry shaders get
+// one as well, and all pixel shaders that read the layer and nothing that they do not write.
 #include <dlfcn.h>
 
 #define VK_NO_PROTOTYPES
@@ -38,11 +39,12 @@ struct Shader {
   std::map<std::pair<uint32_t, uint32_t>, VkDescriptorSetLayoutBinding> bindings;  // set, binding
   std::set<uint32_t> inputs, outputs;  // locations
   std::map<uint32_t, VkFormat> attributes;
+  bool readsLayer = false;
 };
 
 // What a pipeline has to know about a shader. Every shader gets a set of its own, `set`.
 Shader look(const std::string& name, std::vector<uint32_t> code, uint32_t set) {
-  Shader s{name, std::move(code), ~0u, {}, {}, {}, {}, {}};
+  Shader s{name, std::move(code), ~0u, {}, {}, {}, {}, {}, false};
   struct Type { uint32_t op; std::vector<uint32_t> a; };
   std::map<uint32_t, Type> types;
   std::map<uint32_t, uint32_t> constants, sets, bindings, locations;
@@ -56,6 +58,7 @@ Shader look(const std::string& name, std::vector<uint32_t> code, uint32_t set) {
     if (op == 71 && a[1] == 34) sets[a[0]] = a[2], a[2] = set;
     if (op == 71 && a[1] == 33) bindings[a[0]] = a[2];
     if (op == 71 && a[1] == 30) locations[a[0]] = a[2];
+    if (op == 71 && a[1] == 11 && a[2] == 9) s.readsLayer = s.model == 4;
     if (op == 71 && a[1] == 3) storageBlocks.insert(a[0]);
     if (op >= 19 && op <= 39) types[a[0]] = {op, {a + 1, a + n}};
     if (op == 43) constants[a[1]] = a[2];
@@ -65,6 +68,7 @@ Shader look(const std::string& name, std::vector<uint32_t> code, uint32_t set) {
     uint32_t type = types[v.type].a[1], count = 1;
     if (v.storage == 1 || v.storage == 3) {
       if (!locations.count(v.id)) continue;
+      if (s.model == 3 && v.storage == 1) type = types[type].a[0];  // one for each corner
       while (types[type].op == 28) count *= constants[types[type].a[1]], type = types[type].a[0];
       const uint32_t width = types[type].op == 23 ? types[type].a[1] : 1, scalar = types[type].op == 23 ? types[type].a[0] : type;
       for (uint32_t k = 0; k < count; k++) {
@@ -89,10 +93,10 @@ Shader look(const std::string& name, std::vector<uint32_t> code, uint32_t set) {
   return s;
 }
 
-VkPipelineLayout layoutOf(std::initializer_list<const Shader*> shaders, std::vector<VkDescriptorSetLayout>& sets) {
+VkPipelineLayout layoutOf(const std::vector<const Shader*>& shaders, std::vector<VkDescriptorSetLayout>& sets) {
   for (auto* s : shaders) {
     std::vector<VkDescriptorSetLayoutBinding> all;
-    for (auto& [at, b] : s->bindings) all.push_back(b);
+    if (s) for (auto& [at, b] : s->bindings) all.push_back(b);
     const VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, uint32_t(all.size()), all.data()};
     check(VK(vkCreateDescriptorSetLayout)(g_device, &info, nullptr, &sets.emplace_back()), "vkCreateDescriptorSetLayout");
   }
@@ -129,9 +133,12 @@ VkRenderPass passWith(uint32_t colors) {
   return made[colors];
 }
 
-VkResult compile(const Shader& vertex, const Shader* pixel) {
+VkResult compile(const Shader& vertex, const Shader* pixel, const Shader* geometry = nullptr) {
   std::vector<VkDescriptorSetLayout> sets;
-  VkPipelineLayout layout = pixel ? layoutOf({&vertex, pixel}, sets) : layoutOf({&vertex}, sets);
+  std::vector<const Shader*> all{&vertex};
+  if (pixel || geometry) all.push_back(pixel);  // each stage has its set, also one that is not there
+  if (geometry) all.push_back(geometry);
+  VkPipelineLayout layout = layoutOf(all, sets);
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkResult r;
   std::vector<VkPipelineShaderStageCreateInfo> stages;
@@ -142,6 +149,7 @@ VkResult compile(const Shader& vertex, const Shader* pixel) {
   } else {
     stages.push_back(stage(vertex, VK_SHADER_STAGE_VERTEX_BIT));
     if (pixel) stages.push_back(stage(*pixel, VK_SHADER_STAGE_FRAGMENT_BIT));
+    if (geometry) stages.push_back(stage(*geometry, VK_SHADER_STAGE_GEOMETRY_BIT));
     std::vector<VkVertexInputAttributeDescription> attributes;
     for (auto& [location, format] : vertex.attributes) if (vertex.inputs.count(location)) attributes.push_back({location, 0, format, 0});
     const VkVertexInputBindingDescription buffer{0, 64, VK_VERTEX_INPUT_RATE_VERTEX};
@@ -204,7 +212,7 @@ int main(int argc, char** argv) {
   check(VK(vkCreateDevice)(gpu, &device, nullptr, &g_device), "vkCreateDevice");
 
   const monarch_vulkan::ShaderAbilities can{bool(features.shaderStorageImageWriteWithoutFormat), bool(features.shaderStorageImageReadWithoutFormat), layer};
-  std::vector<Shader> vertex, pixel, compute;
+  std::vector<Shader> vertex, pixel, compute, geometry;
   std::vector<std::filesystem::path> files;
   for (auto& f : std::filesystem::directory_iterator(argv[2])) files.push_back(f.path());
   std::sort(files.begin(), files.end());
@@ -216,15 +224,17 @@ int main(int argc, char** argv) {
     if (auto repaired = monarch_vulkan::repairShader(code.data(), words, can); !repaired.empty()) code = std::move(repaired);
     Shader s = look(f.filename(), code, 0);
     if (s.model == 4) s = look(f.filename(), std::move(code), 1);
-    if (s.model == 0) vertex.push_back(std::move(s));
+    if (s.model == 3) s = look(f.filename(), std::move(code), 2);
+    if (s.model == 3) geometry.push_back(std::move(s));
+    else if (s.model == 0) vertex.push_back(std::move(s));
     else if (s.model == 4) pixel.push_back(std::move(s));
     else if (s.model == 5) compute.push_back(std::move(s));
   }
-  printf("%zu vertex, %zu pixel and %zu compute shaders\n", vertex.size(), pixel.size(), compute.size());
+  printf("%zu vertex, %zu geometry, %zu pixel and %zu compute shaders\n", vertex.size(), geometry.size(), pixel.size(), compute.size());
 
   int refused = 0;
-  auto test = [&](const Shader& first, const Shader* second) {
-    if (const VkResult r = compile(first, second)) refused++, printf("refused with %d: %s %s\n", int(r), first.name.c_str(), second ? second->name.c_str() : "");
+  auto test = [&](const Shader& first, const Shader* second, const Shader* between = nullptr) {
+    if (const VkResult r = compile(first, second, between)) refused++, printf("refused with %d: %s %s %s\n", int(r), first.name.c_str(), between ? between->name.c_str() : "", second ? second->name.c_str() : "");
     fflush(stdout);
   };
   const auto began = std::chrono::steady_clock::now();
@@ -237,6 +247,15 @@ int main(int argc, char** argv) {
     if (auto linked = monarch_vulkan::withOutputsFor(s.code, before.code); !linked.empty()) before.code = std::move(linked);
     test(before, &s);
   }
+  int triples = 0;
+  for (auto& g : geometry) {
+    auto missing = [&](const Shader& v) { return std::count_if(g.inputs.begin(), g.inputs.end(), [&](uint32_t l) { return !v.outputs.count(l) || v.attributes.at(l) != g.attributes.at(l); }); };
+    if (vertex.empty()) break;
+    const Shader& before = *std::min_element(vertex.begin(), vertex.end(), [&](auto& a, auto& b) { return std::pair(missing(a), a.outputs.size()) < std::pair(missing(b), b.outputs.size()); });
+    test(before, nullptr, &g), triples++;
+    for (auto& s : pixel) if (s.readsLayer && std::includes(g.outputs.begin(), g.outputs.end(), s.inputs.begin(), s.inputs.end())) test(before, &s, &g), triples++;
+  }
+  printf("%d pipelines with a geometry shader\n", triples);
   printf("%d refused, %.0f s\n", refused, std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
   return refused != 0;
 }
