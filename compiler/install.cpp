@@ -202,12 +202,17 @@ std::string readFile(const std::string& path) {
   return {std::istreambuf_iterator<char>(in), {}};
 }
 
-// Another compiler makes other code, so what an older one left is of no use.
+// Another compiler makes other code, so what an older one left is of no use. android/translator.sh
+// gives the hash of the sources that decide about the code: other changes cost no translation.
 std::string compilerVersion() {
+#ifdef MONARCH_TRANSLATION
+  return MONARCH_TRANSLATION;
+#else
   Dl_info self{};
   std::error_code no;
   const bool known = dladdr(reinterpret_cast<void*>(&compilerVersion), &self) && self.dli_fname && fs::exists(self.dli_fname, no);
   return hex(hashOfFile(known ? self.dli_fname : "/proc/self/exe"));
+#endif
 }
 
 }  // namespace

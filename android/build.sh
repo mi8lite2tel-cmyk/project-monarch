@@ -57,7 +57,7 @@ javac -nowarn --release 8 -classpath "${ANDROID_JAR:-/usr/lib/android-sdk/platfo
 (cd "$work/classes" && dalvik-exchange --dex --min-sdk-version=26 --output="$work/apk/classes.dex" org/projectmonarch/*.class)
 
 cp "$root/assets/icon.png" "$work/res/mipmap/icon.png"
-sed "s|versionCode=\"1\"|versionCode=\"$number\"|; s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|; s|debuggable=\"false\"|debuggable=\"$debuggable\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
+sed "s|versionCode=\"1\"|versionCode=\"$number\"|; s|package=\"[^\"]*\"|package=\"${PACKAGE:-org.projectmonarch.game}\"|; s|authorities=\"[^\"]*\"|authorities=\"${PACKAGE:-org.projectmonarch.game}.log\"|; s|label=\"[^\"]*\"|label=\"${LABEL:-Monarch}\"|; s|debuggable=\"false\"|debuggable=\"$debuggable\"|" "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
 aapt package -f -M "$work/AndroidManifest.xml" -S "$work/res" -I "${ANDROID_JAR:-/usr/share/android-framework-res/framework-res.apk}" -F "$work/app.zip"
 (cd "$work/apk" && zip -qr ../app.zip lib assets classes.dex)
 rm -f "$apk"; zipalign -p 4 "$work/app.zip" "$apk"

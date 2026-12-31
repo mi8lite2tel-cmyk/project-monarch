@@ -186,38 +186,100 @@ uint64_t addressIn(const Function& f, const Jumps& jumpsTo, uint64_t at, ZydisRe
   return 0;
 }
 
+// Without optimisation compilers scale the index of a table with an instruction
+// of its own: lea rdx, [rax*4]. Finds that one for a load from [rdx + rax].
+struct ScaledIndex { ZydisRegister index; unsigned scale; int64_t disp; uint64_t at; };
+std::optional<ScaledIndex> scaledIndex(const Function& f, std::map<uint64_t, Insn>::const_iterator it, ZydisRegister reg) {
+  const int wanted = gprIndex(reg);
+  for (int n = 0; wanted >= 0 && n < 8 && it != f.insns.begin(); n++) {
+    auto& i = (--it)->second;
+    if (endsPath(i) || i.d.mnemonic == ZYDIS_MNEMONIC_CALL) return {};
+    if (!i.d.operand_count || i.op[0].type != ZYDIS_OPERAND_TYPE_REGISTER || gprIndex(i.op[0].reg.value) != wanted || !(i.op[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+    auto& o = i.op[1];
+    if (i.d.mnemonic == ZYDIS_MNEMONIC_LEA && o.mem.base == ZYDIS_REGISTER_NONE && o.mem.index != ZYDIS_REGISTER_NONE && o.mem.scale >= 4)
+      return ScaledIndex{o.mem.index, o.mem.scale, o.mem.disp.value, i.addr};
+    if (i.d.mnemonic == ZYDIS_MNEMONIC_SHL && o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && (o.imm.value.u == 2 || o.imm.value.u == 3))
+      return ScaledIndex{reg, 1u << o.imm.value.u, 0, i.addr};
+    return {};
+  }
+  return {};
+}
+
+// Functions with a variable number of arguments, made by GCC before 4.4, jump into
+// a row of eight instructions of four bytes that save xmm7 to xmm0: to its end minus al * 4.
+std::vector<uint64_t> savedVectors(const ElfImage& img, const Function& f, const Jumps& jumpsTo, std::map<uint64_t, Insn>::const_iterator it, const Insn& sub) {
+  if (sub.op[1].type != ZYDIS_OPERAND_TYPE_REGISTER) return {};
+  auto scaled = scaledIndex(f, it, sub.op[1].reg.value);
+  const uint64_t end = addressIn(f, jumpsTo, sub.addr, sub.op[0].reg.value);
+  if (!scaled || scaled->scale != 4 || !end || !img.isCode(end)) return {};
+  std::vector<uint64_t> out{end};
+  Insn i;
+  for (uint64_t a = end - 4; out.size() < 9 && a > sub.addr && decode(img, a, end, i) && i.d.length == 4 && i.d.mnemonic == ZYDIS_MNEMONIC_MOVAPS; a -= 4) out.push_back(a);
+  return out;
+}
+
 // Finds the jump table behind `jmp reg` or `jmp [table + index*8]`.
 // Compilers emit a bound check (cmp; ja), the address of the table, a load
 // scaled by 4 (offsets relative to the table) or 8 (addresses), and the jump.
 // The list has to be complete: a function with a contract trusts it.
 // All code that leads to the jump has to be known by now.
 std::vector<uint64_t> readJumpTable(const ElfImage& img, const Function& f, const Jumps& jumpsTo, const Insn& jmp) {
-  const Operand::Memory* load = nullptr;
-  auto before = f.insns.find(jmp.addr);
+  std::optional<Operand::Memory> load;
   bool relative = false;
-  auto it = before;
+  auto it = f.insns.find(jmp.addr);
+  uint64_t indexAt = jmp.addr;  // the index is in its register before this instruction
   if (jmp.op[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
-    load = &jmp.op[0].mem;
+    load = jmp.op[0].mem;
   } else {
     // Only a load that ends up in the jump counts: a call of a virtual function
     // may follow a switch by a few instructions.
     std::set<int> from{gprIndex(jmp.op[0].reg.value)};  // registers the target is made of here
-    for (int n = 0; n < 24 && !from.empty() && it != f.insns.begin(); n++) {
+    std::optional<Operand::Memory> slot;                // a place on the stack that it is made of
+    auto isSlot = [](const Operand& o, const Operand::Memory& m) {
+      return o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == m.base && o.mem.index == m.index && o.mem.disp.value == m.disp.value;
+    };
+    for (int n = 0; n < 24 && (!from.empty() || slot) && it != f.insns.begin(); n++) {
       --it;
       auto& i = it->second;
       if (endsPath(i)) break;
       if (i.d.mnemonic == ZYDIS_MNEMONIC_CALL) for (int r : {0, 1, 2, 6, 7, 8, 9, 10, 11}) from.erase(r);
       int to = i.op[0].type == ZYDIS_OPERAND_TYPE_REGISTER ? gprIndex(i.op[0].reg.value) : -1;
+      if (i.d.mnemonic == ZYDIS_MNEMONIC_MOV && slot && isSlot(i.op[0], *slot)) {
+        slot.reset();
+        if (i.op[1].type == ZYDIS_OPERAND_TYPE_REGISTER) from.insert(gprIndex(i.op[1].reg.value));
+        continue;
+      }
       if (!from.count(to) || !(i.op[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
       auto& o = i.op[1];
+      if (i.d.mnemonic == ZYDIS_MNEMONIC_LEA && o.mem.base != ZYDIS_REGISTER_NONE && o.mem.index != ZYDIS_REGISTER_NONE && o.mem.scale == 1 && !o.mem.disp.value) {  // an addition
+        from.erase(to);
+        from.insert(gprIndex(o.mem.base));
+        from.insert(gprIndex(o.mem.index));
+        continue;
+      }
+      if (i.d.mnemonic == ZYDIS_MNEMONIC_SUB) return savedVectors(img, f, jumpsTo, it, i);
       bool mov = i.d.mnemonic == ZYDIS_MNEMONIC_MOVSXD || i.d.mnemonic == ZYDIS_MNEMONIC_MOV;
       if (mov && o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.index != ZYDIS_REGISTER_NONE && o.mem.scale >= 4) {
-        load = &o.mem;
+        load = o.mem;
         relative = o.mem.scale == 4;
+        indexAt = i.addr;
         break;
+      }
+      if (mov && o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.index != ZYDIS_REGISTER_NONE && o.mem.scale == 1) {
+        for (auto [index, table] : {std::pair{o.mem.base, o.mem.index}, std::pair{o.mem.index, o.mem.base}})
+          if (auto scaled = scaledIndex(f, it, index); scaled && !load) {
+            load = o.mem;
+            load->base = table;
+            load->index = scaled->index;
+            load->disp.value += scaled->disp;
+            relative = scaled->scale == 4;
+            indexAt = scaled->at;
+          }
+        if (load) break;
       }
       if (i.d.mnemonic != ZYDIS_MNEMONIC_ADD) from.erase(to);
       if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) from.insert(gprIndex(o.reg.value));
+      else if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && (o.mem.base == ZYDIS_REGISTER_RSP || o.mem.base == ZYDIS_REGISTER_RBP) && o.mem.index == ZYDIS_REGISTER_NONE) slot = o.mem;
     }
   }
   if (!load || load->index == ZYDIS_REGISTER_NONE) return {};
@@ -228,10 +290,11 @@ std::vector<uint64_t> readJumpTable(const ElfImage& img, const Function& f, cons
     table += base;
   }
   if (!table) return {};
-  uint64_t count = indexBound(f, jumpsTo, it->first, load->index);
+  uint64_t count = indexBound(f, jumpsTo, indexAt, load->index);
   bool bounded = count && count <= 4096;
   std::vector<uint64_t> out;
-  const Range* fr = img.unwindRange(jmp.addr);
+  const Range* unwind = img.unwindRange(jmp.addr);
+  const Range own = unwind ? *unwind : Range{f.entry, img.functionRange(jmp.addr).end};  // some compilers leave out the unwind table
   for (uint64_t k = 0; k < (bounded ? count : 1024); k++) {
     uint64_t t = 0;
     // Compilers drop the range check when every value has a case. Such a table
@@ -246,7 +309,7 @@ std::vector<uint64_t> readJumpTable(const ElfImage& img, const Function& f, cons
       if (!img.read(table + 8 * k, t)) break;
       for (auto& r : img.relocations) if (r.offset == table + 8 * k) t = r.addend;
     }
-    bool ok = bounded ? img.isCode(t) : fr && fr->contains(t);
+    bool ok = bounded ? img.isCode(t) : own.contains(t);
     if (!ok) break;
     if (std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
   }

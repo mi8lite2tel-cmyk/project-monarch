@@ -59,6 +59,11 @@ bool isX11Surface(std::string_view extension) { return extension == "VK_KHR_xlib
 // Ways past the X server. With the one inside monarch-run every surface is made by this bridge.
 bool isOtherSurface(std::string_view extension) { return extension == "VK_EXT_headless_surface" || extension == "VK_KHR_display" || extension == "VK_KHR_wayland_surface"; }
 
+// The only functions there are before an instance. Android writes a line about an error for each other one.
+bool isGlobal(std::string_view name) {
+  return name == "vkCreateInstance" || name == "vkGetInstanceProcAddr" || name.starts_with("vkEnumerateInstance");
+}
+
 struct Driver {
   PFN_vkGetInstanceProcAddr find = nullptr;
   std::atomic<PFN_vkVoidFunction> functions[kCommands] = {};
@@ -77,7 +82,7 @@ struct Driver {
 
   // The functions the loader gives for one instance work for all, but which exist depends on its extensions.
   void learn(VkInstance instance) {
-    for (uint32_t i = 0; i < kCommands; i++) if (auto f = find(instance, kNames[i])) functions[i] = f;
+    for (uint32_t i = 0; i < kCommands; i++) if (instance || isGlobal(kNames[i])) if (auto f = find(instance, kNames[i])) functions[i] = f;
     if (!instance) return;
     if (auto f = find(instance, kCreateSurface)) createSurface = reinterpret_cast<decltype(createSurface.load())>(f);
     if (auto f = find(instance, "vkGetPhysicalDeviceXcbPresentationSupportKHR")) canPresent = reinterpret_cast<decltype(canPresent.load())>(f);
@@ -215,7 +220,7 @@ uint64_t findFunction(uint32_t finder, const uint64_t* a) {
     for (auto& [window, number] : kWindows) if (window == name) return d.createSurface.load() ? number : kNotFound;
   }
   uint32_t n = d.number(name);
-  if (n == kNotFound) return n;
+  if (n == kNotFound || (finder == k_vkGetInstanceProcAddr && !a[0] && !isGlobal(name))) return kNotFound;
   PFN_vkVoidFunction f;
   if (finder == k_vkGetInstanceProcAddr) f = d.find(take<VkInstance>(a[0]), name);
   else f = reinterpret_cast<PFN_vkGetDeviceProcAddr>(d.functions[k_vkGetDeviceProcAddr].load())(take<VkDevice>(a[0]), name);

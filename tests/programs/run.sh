@@ -17,16 +17,17 @@ for v in 1 2; do  # aligned to 2 MB like the libraries of old linkers, which the
   mkdir "version$v"
   gcc -O2 -fPIC -shared -Wl,-z,max-page-size=0x200000 -DVERSION=$v "$here/library.c" -o "version$v/liblibrary.so"
 done
+gcc -O2 "$here/tables.c" "$here/tables.S" -o tables
 gcc -O2 "$here/libraries.c" -o libraries -Lversion1 -llibrary
 gcc -O2 -Wall -Wextra "$here/folders.c" -o folders
 "$here/../common/build-runner.sh" monarch-run
-LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries tails-gcc tails-fixed tails-clang folders version2/liblibrary.so > recompile.log
+LD_LIBRARY_PATH=version1 "$here/../../tools/recompile.py" "$monarchc" modules exceptions threads system libraries tails-gcc tails-fixed tails-clang tables folders version2/liblibrary.so > recompile.log
 mkdir -p root/moved; cp version2/liblibrary.so root/moved  # the ARM run finds it through MONARCH_ROOT
 failed=0
 # Only `watch`, written in assembly for this, may be left without a contract.
 slow=$("$monarchc" exceptions --program | awk '/^functions/ {all = $2 + 0} /^contracts/ {print all - $2 - $5}')
 [ "$slow" = 1 ] || { echo "exceptions: $slow functions without a contract instead of 1"; failed=1; }
-for p in exceptions threads system libraries tails-gcc tails-fixed tails-clang; do
+for p in exceptions threads system libraries tails-gcc tails-fixed tails-clang tables; do
   code=0; LD_LIBRARY_PATH=version2 timeout 60 "./$p" < /dev/null > "$p.expected" 2> /dev/null || code=$?
   arm=0; LD_LIBRARY_PATH=/moved MONARCH_ROOT="$PWD/root" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules "./$p" < /dev/null > "$p.actual" 2> "$p.errors" || arm=$?
   if [ "$code" = "$arm" ] && cmp -s "$p.expected" "$p.actual"; then
