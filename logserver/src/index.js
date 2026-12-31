@@ -1,5 +1,19 @@
 // Takes logs from the Monarch app and gives them only to who has READ_KEY. README.md has the API,
 // public/ the page that shows them.
+import html from "../public/index.html";
+import css from "../public/page.css";
+import page from "../public/page.js";
+import problems from "../public/problems.js";
+
+// The page travels inside the Worker: uploading assets apart needs a second kind of token.
+const kPage = {
+  "/": [html, "text/html"], "/page.css": [css, "text/css"],
+  "/page.js": [page, "text/javascript"], "/problems.js": [problems, "text/javascript"],
+};
+const kPageRules = {
+  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-cache",
+};
 const kMost = 4 << 20;  // bytes of one log as sent
 const kDays = 30;
 const kStart = "monarch: build ";  // the first line of each log
@@ -95,6 +109,8 @@ async function give(env, id) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const file = Object.hasOwn(kPage, url.pathname) && request.method === "GET" && kPage[url.pathname];
+    if (file) return new Response(file[0], { headers: { "content-type": `${file[1]}; charset=utf-8`, ...kPageRules } });
     const match = url.pathname.match(/^\/v1\/logs(?:\/([\w-]{1,80}))?$/);
     if (!match) return refuse(404, "nothing here");
     const id = match[1];

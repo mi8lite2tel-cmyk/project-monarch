@@ -77,6 +77,7 @@ test("nobody can guess the key fast", async () => {
 test("the page comes with its rules", async () => {
   const page = await ask("/");
   assert.equal(page.status, 200);
+  for (const [path, start] of [["/page.js", "import {"], ["/problems.js", "// Finds"], ["/page.css", ":root"]]) assert.ok((await (await ask(path)).text()).startsWith(start), path);
   assert.match(page.headers.get("content-security-policy"), /default-src 'none'/);
   assert.equal((await send(log, { "x-monarch-kind": "problem" })).status, 201);
 });
