@@ -9,6 +9,7 @@
 # makes modules/ on the phone when it starts for the first time, of what `start` names. The keystore, password "android", is made if
 # it does not exist. Android only updates an app that is signed with the same one.
 # UPDATES=<https://.../> is where the app looks for newer versions of itself, made by publish.sh. Without it, nowhere.
+# MONARCH_LOG_URL=<https://...> is the server that takes logs (logserver/). Without it players pass them on with other apps.
 # PACKAGE and LABEL are the names of the app for Android and for the player.
 # LOW=1 keeps the addresses free that programs without -pie need (low/). Android offers that only to debuggable apps.
 # Needs ImageMagick with DejaVu Sans, a JDK, dalvik-exchange, libandroid-23-java, aapt, zipalign, apksigner and android-framework-res, all packages of Ubuntu.
@@ -42,6 +43,7 @@ echo '{ global: ANativeActivity_onCreate; local: *; };' > "$work/shown"
 if [ -n "${UPDATES:-}" ]; then
   { echo "$UPDATES"; keytool -exportcert -rfc -keystore "$keys" -storepass android -alias monarch 2> /dev/null | openssl x509 -noout -modulus | sed 's/^Modulus=//'; } > "$work/apk/assets/update"
 fi
+[ -z "${MONARCH_LOG_URL:-}" ] || echo "$MONARCH_LOG_URL" > "$work/apk/assets/logs"
 
 if [ -n "${TRANSLATOR:-}" ]; then
   cp "$TRANSLATOR" "$work/apk/lib/arm64-v8a/libmonarchc.so"

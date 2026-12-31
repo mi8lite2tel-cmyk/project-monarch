@@ -74,6 +74,7 @@ int g_waiting = -1;      // the connection of monarch-host, for the process of t
 std::string g_request;   // what it said
 bool g_playing = false;  // one game at a time
 int g_open = -1;         // wakes the main thread
+void (*g_ended)() = nullptr;
 
 void answer(int host, int32_t code) {
   give(host, &code, sizeof code);
@@ -129,11 +130,14 @@ void fromGame(int game) {
   fprintf(stderr, "monarch: the game ended with code %d\n", code);
   lock.lock();
   g_playing = false;
+  lock.unlock();
+  if (g_ended) g_ended();
 }
 
 }  // namespace
 
-void attachGames(ANativeActivity* activity, ALooper* looper) {
+void attachGames(ANativeActivity* activity, ALooper* looper, void (*ended)()) {
+  g_ended = ended;
   g_open = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   ALooper_addFd(looper, g_open, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, [](int fd, int, void* data) {
     uint64_t n;

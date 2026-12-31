@@ -15,8 +15,9 @@ struct Game {
   std::vector<std::string> arguments, environment;
 };
 
-// The process of Steam, on its main thread: opens the window of a game that Steam starts.
-void attachGames(ANativeActivity*, ALooper*);
+// The process of Steam, on its main thread: opens the window of a game that Steam starts. `ended` is called
+// in a thread of its own after the end of each game.
+void attachGames(ANativeActivity*, ALooper*, void (*ended)());
 // From now on games may come. `root` is the folder of the client.
 void acceptGames(const std::string& root);
 
