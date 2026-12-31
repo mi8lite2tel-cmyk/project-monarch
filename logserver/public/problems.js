@@ -15,6 +15,8 @@ const kVulkan = {
 const kRules = [
   [/^monarch: cannot go on: (.*)/, 2, "Monarch не смог продолжить", "Причина написана в самой строке."],
   [/^monarch: (signal \d+), /, 2, "Игра вылетела", "Код игры или Monarch обратился туда, куда нельзя, или игра остановила себя сама."],
+  [/^Signal (\d+) caught/, 2, "Игра вылетела", "Код игры или Monarch обратился туда, куда нельзя, или игра остановила себя сама."],
+  [/^(?:LowLevelFatalError|Fatal error)/, 2, "Игра сама остановилась из-за ошибки", "Причина обычно в соседней строке лога."],
   [/^monarch: the game needs (.*), and Monarch does not know/, 2, "Не хватает библиотеки", "Игре нужен файл, который Monarch не умеет скачать сам."],
   [/^monarch: (?:the game's window did not open|cannot open the game's window|no pictures of .*)/, 2, "Окно игры не открылось", "Картинки не будет."],
   [/^monarch: the own video driver does not start: (.*)/, 1, "Свой видеодрайвер не запустился", "В этом случае работает заводской."],
@@ -37,10 +39,9 @@ export function problemsOf(text) {
     found.set(title, one);
   };
   for (const line of text.split("\n")) {
-    if (!line.startsWith("monarch: ")) continue;
     const ended = line.match(/^monarch: the game ended with code (\d+)/);
     if (ended && ended[1] !== "0") add(2, "Игра закрылась с ошибкой", "Игра сама сообщила, что что-то не так.", ended[1], line);
-    const vulkan = line.match(/^monarch: (vk\w+) says (-?\d+)/);
+    const vulkan = line.match(/^monarch: (vk\w+) says (-?\d+)/) ?? line.match(/(vk\w+)\(.*\) failed, VkResult=(-?\d+)/);  // the second is Unreal Engine
     if (vulkan) add(...(kVulkan[vulkan[2]] ?? [1, "Видеодрайвер вернул ошибку", "Номер ошибки есть в строке."]), `${vulkan[1]} ${vulkan[2]}`, line);
     for (const [pattern, level, title, what] of kRules) {
       const match = line.match(pattern);
@@ -61,6 +62,6 @@ export function summaryOf(text, kind) {
   return {
     game: path.match(/\/common\/([^/]+)/)?.[1] ?? path.split("/").pop(),
     driver,
-    ending: code === "0" ? "закрылась нормально" : code ? `закрылась с кодом ${code}` : kind === "crash" ? "оборвалась" : "",
+    ending: code === "0" ? "закрылась нормально" : code ? `закрылась с кодом ${code}` : kind === "crash" || /^(monarch: signal|Signal) \d+/m.test(part) ? "оборвалась" : "",
   };
 }

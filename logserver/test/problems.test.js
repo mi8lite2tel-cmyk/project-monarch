@@ -21,6 +21,9 @@ test("each kind of problem is there once, the worst first", () => {
   assert.equal(problemsOf(log + "monarch: signal 11, address 0x0\n")[0].title, "Игра вылетела");
   assert.equal(problemsOf("monarch: vkQueueSubmit says -4\n")[0].level, 2);
   assert.equal(problemsOf("monarch: vkQueueSubmit says -77\n")[0].level, 1);
+  const unreal = "LowLevelFatalError [File:Unknown] [Line: 958] \nVulkanRHI::vkDeviceWaitIdle(Device) failed, VkResult=-4\nSignal 11 caught.\n";
+  assert.equal(problemsOf(unreal).filter((p) => p.level === 2).length, 3);
+  assert.equal(summaryOf(unreal, "manual").ending, "оборвалась");
   assert.deepEqual(problemsOf("monarch: build 85\nmonarch: the game ended with code 0\n"), []);
 });
 
