@@ -1,0 +1,17 @@
+{
+  "name": "monarch-logs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "READ_KEY": { "description": "A long random password. Only who has it can read and delete logs." }
+    }
+  }
+}
