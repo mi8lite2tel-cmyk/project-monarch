@@ -18,6 +18,7 @@
 
 #include "../runtime/file_hash.h"
 #include "busy.h"
+#include "parallel.h"
 
 LLD_HAS_DRIVER(elf)
 
@@ -222,6 +223,20 @@ std::vector<std::string> filesOf(const std::vector<std::string>& programs, const
   Files files = collect(programs, root);
   for (size_t i : files.order) out.push_back(files.all[i].path);
   return out;
+}
+
+void installPiece(const std::string& file, uint64_t address, const InstallOptions& o) {
+  const std::string target = o.modules + "/" + hex(hashOfFile(file)), library = target + ".more-" + hex(address) + ".so", parts = target + ".more.parts";
+  fs::remove_all(parts);
+  BuildOptions b = o.build;
+  b.program = true;
+  b.check = b.lift.lines = false;
+  b.outputDir = parts;
+  if (fs::exists(target + ".misaligned")) readMisaligned(target + ".misaligned", b.lift);
+  parallel(1, 1, [&](size_t) { translatePiece(ElfImage(file), b, address, target + ".draft/analysis"); });  // for its large stack
+  link(parts, o.builtins, library + ".new");
+  fs::rename(library + ".new", library);
+  fs::remove_all(parts);
 }
 
 InstallReport install(const std::vector<std::string>& programs, const InstallOptions& o) {

@@ -24,6 +24,8 @@ static int usage() {
         "                [--draft] <program>...\n"
         "Translates programs with all their libraries, as the phone does. After a draft ran, the next call\n"
         "translates the functions again in which it spent its time. --ready has files that were made before.\n"
+        "       monarchc --install MODULES --builtins LIBRARY --more ADDRESS [--target TRIPLE] <file>\n"
+        "Adds code of one file that the first run did not find.\n"
 #endif
         , stderr);
   return 2;
@@ -35,6 +37,7 @@ int main(int argc, char** argv) try {
   BuildOptions o;
 #ifdef MONARCH_INSTALL
   InstallOptions install;
+  uint64_t more = 0;
 #endif
   bool printHash = false;
   for (int i = 1; i < argc; i++) {
@@ -60,6 +63,7 @@ int main(int argc, char** argv) try {
     else if (a == "--root") install.root = value();
     else if (a == "--ready") install.ready = value();
     else if (a == "--builtins") install.builtins = value();
+    else if (a == "--more") more = std::stoull(value(), nullptr, 16);
 #endif
     else if (a[0] == '-') return usage();
     else inputs.push_back(a);
@@ -67,6 +71,7 @@ int main(int argc, char** argv) try {
 #ifdef MONARCH_INSTALL
   if (!install.modules.empty() && !inputs.empty()) {
     install.build = o;
+    if (more) return installPiece(inputs[0], more, install), 0;
     std::mutex busy;
     int shown = -1;
     install.progress = [&](const std::string& file, double done) {

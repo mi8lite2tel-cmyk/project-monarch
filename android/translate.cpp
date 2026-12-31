@@ -12,6 +12,7 @@
 
 #include "../compiler/busy.h"
 #include "../compiler/shared.h"
+#include "../runtime/internal.h"
 #include "progress.h"
 
 namespace {
@@ -25,7 +26,28 @@ std::string readFile(const std::string& path) {
 
 constexpr char kAgain[] = "Making the parts of the game faster that it uses most.";
 
+// Much larger than all the rest of the app, so it is only there when something has to be translated.
+void* translator(const char* function) {
+  const char* update = getenv("MONARCH_UPDATE");  // see start/start.cpp
+  const std::string newer = std::string(update ? update : "") + "/lib/libmonarchc.so";
+  void* library = dlopen(access(newer.c_str(), R_OK) ? "libmonarchc.so" : newer.c_str(), RTLD_NOW | RTLD_LOCAL);
+  return library ? dlsym(library, function) : nullptr;
+}
+
+std::string g_game;
+
 }  // namespace
+
+void monarch_app::translateWhatIsMissing(const std::string& game) {
+  g_game = game;
+  monarch_runtime::g_translate = [](const std::string& file, uint64_t address) {
+    static auto* const run = reinterpret_cast<decltype(&monarch_translate_piece)>(translator("monarch_translate_piece"));
+    char why[512] = "";
+    if (run && run(file.c_str(), address, (g_game + "/modules").c_str(), (g_game + "/builtins.a").c_str(), why, sizeof why)) return true;
+    fprintf(stderr, "monarch: it was not translated: %s\n", run ? why : dlerror());
+    return false;
+  };
+}
 
 void monarch_app::translate(const std::vector<std::string>& programs, const std::string& game, const std::string& version, const std::string& mark) {
   // Looking whether every file is still the same would take a second of each start.
@@ -34,10 +56,7 @@ void monarch_app::translate(const std::vector<std::string>& programs, const std:
   if (again && !monarch::hasBusyFunctions(game + "/modules")) return;
   beginProgress("Preparing the game");
   tellProgress(again ? kAgain : "Translating the game for this phone. This is done only once.", -1);
-  const char* update = getenv("MONARCH_UPDATE");  // see start/start.cpp
-  const std::string newer = std::string(update ? update : "") + "/lib/libmonarchc.so";
-  void* library = dlopen(access(newer.c_str(), R_OK) ? "libmonarchc.so" : newer.c_str(), RTLD_NOW | RTLD_LOCAL);
-  auto* run = library ? reinterpret_cast<decltype(&monarch_translate)>(dlsym(library, "monarch_translate")) : nullptr;
+  auto* run = reinterpret_cast<decltype(&monarch_translate)>(translator("monarch_translate"));
   if (!run) throw std::runtime_error(dlerror());
   const std::string root = game + "/root", modules = game + "/modules", libraries = game + "/ready", builtins = game + "/builtins.a";
   std::vector<const char*> names;

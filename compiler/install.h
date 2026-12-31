@@ -32,6 +32,9 @@ struct InstallReport {
 // after those it needs.
 std::vector<std::string> filesOf(const std::vector<std::string>& programs, const std::string& root);
 
+// Translates the code at `address` of one file, which install() did not find, into <hash>.more-<address>.so.
+void installPiece(const std::string& file, uint64_t address, const InstallOptions&);
+
 InstallReport install(const std::vector<std::string>& programs, const InstallOptions&);
 
 }  // namespace monarch

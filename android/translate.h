@@ -12,4 +12,7 @@ namespace monarch_app {
 // `mark` is the name of a file for it in the folder of the translated files.
 void translate(const std::vector<std::string>& programs, const std::string& game, const std::string& version, const std::string& mark = "translated");
 
+// From now on code that the game reaches and that nobody had found is translated at that moment.
+void translateWhatIsMissing(const std::string& game);
+
 }  // namespace monarch_app

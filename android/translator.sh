@@ -32,7 +32,7 @@ cd "$work/objects"
 version=$(cd "$root" && cat compiler/elf_image.* compiler/cfg.* compiler/contracts.* compiler/special.* compiler/lift.* compiler/saved.* compiler/parallel.* compiler/emit.* compiler/draft.* compiler/tpde.patch runtime/file_hash.h runtime/guest_state.h "$here/translator.sh" | sha256sum | cut -c1-16)
 for f in elf_image cfg contracts special lift saved parallel emit draft busy install shared main; do echo $f; done | xargs -P "$(nproc)" -I{} "$bin/$target-clang++" -c -std=c++20 -O2 -fPIC -fno-rtti -Wall -Wextra -Werror \
   -DMONARCH_TRANSLATION="\"$version\"" -fvisibility=hidden -DMONARCH_INSTALL -DMONARCH_DRAFT -DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD -isystem "$zydis/include" -isystem "$work/include" $headers "$root/compiler/{}.cpp"
-echo '{ global: monarch_translate; local: *; };' > names
+echo '{ global: monarch_translate; monarch_translate_piece; local: *; };' > names
 mv main.o "$work"  # for tests/android/install.sh
 "$bin/$target-clang++" -shared -static-libstdc++ ./*.o -o "$out" -Wl,--start-group "$work"/llvm/lib/*.a -Wl,--end-group \
   -Wl,--version-script=names -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s -llog -lm -ldl

@@ -10,6 +10,7 @@
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/ReplaceConstant.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -250,7 +251,9 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
   image->setAlignment(Align(kPage));
 
   auto* type = StructType::get(c, {i32, i32, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, i64});
+  auto* used = m.getNamedGlobal("monarch_module");  // by functions in the same object, see translatePiece
   auto* module = new GlobalVariable(m, type, false, GlobalValue::ExternalLinkage, nullptr, "monarch_module");
+  if (used) used->replaceAllUsesWith(module), used->eraseFromParent(), module->setName("monarch_module");
   module->setVisibility(GlobalValue::HiddenVisibility);
 
   std::vector<Constant*> relocations, imports;
@@ -304,6 +307,28 @@ void emitData(Module& m, const ElfImage& img, const std::vector<uint64_t>& funct
       table(importType, imports), b.getInt64(imports.size()), offers, b.getInt64(offered.size()), offsets, counts, b.getInt64(counted.size()), b.getInt64(0)}));
   // The only symbol a shared module exports.
   if (program) new GlobalVariable(m, ptr, true, GlobalValue::ExternalLinkage, module, "monarch_export");
+}
+
+// The parts of a file that were translated later do not lie next to its image. The runtime
+// writes its address into their MonarchModule before it calls them.
+void loadImageAddress(Module& m) {
+  auto* image = m.getNamedGlobal("__monarch_image");
+  if (!image) return;
+  convertUsersOfConstantsToInstructions({image});
+  for (auto& f : m) {
+    if (f.isDeclaration()) continue;
+    Instruction* load = nullptr;
+    image->replaceUsesWithIf(PoisonValue::get(image->getType()), [&](Use& u) {
+      auto* user = dyn_cast<Instruction>(u.getUser());
+      if (!user || user->getFunction() != &f) return false;
+      if (!load) {
+        IRBuilder<> b(&f.getEntryBlock(), f.getEntryBlock().begin());
+        load = b.CreateLoad(b.getPtrTy(), b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), moduleSymbol(m), offsetof(MonarchModule, base)));
+      }
+      u.set(load);
+      return false;
+    });
+  }
 }
 
 // ---- contracts of functions that other files call
@@ -535,6 +560,54 @@ void refine(const ElfImage& img, const BuildOptions& o, const std::vector<uint64
     }
     if (o.progress) o.progress(double(++finished) / double(chunks));
   });
+}
+
+void translatePiece(const ElfImage& img, const BuildOptions& o, uint64_t entry, const std::string& analysis) {
+  initialise();
+  if (auto ec = sys::fs::create_directories(o.outputDir)) throw std::runtime_error(ec.message());
+  const bool analysed = sys::fs::exists(analysis);
+  Contracts contracts = analysed ? loadContracts(analysis) : Contracts();
+  auto hasEntry = [&](uint64_t a) {
+    auto k = contracts.functions.find(a);
+    return k != contracts.functions.end() && (k->second.addressTaken || (!k->second.proven && k->second.called));
+  };
+  constexpr size_t kMost = 64;  // others are found when they are called
+  std::map<uint64_t, Function> all;
+  std::vector<uint64_t> list{entry};
+  for (size_t n = 0; n < list.size(); n++) {
+    auto parts = contracts.joined.find(list[n]);
+    Function& f = all[list[n]] = buildCfg(img, list[n], parts == contracts.joined.end() ? std::set<uint64_t>() : parts->second);
+    if (n == 0 && !f.error.empty()) throw std::runtime_error(f.error);
+    for (uint64_t t : f.callees) if (list.size() < kMost && img.isCode(t) && !hasEntry(t) && std::find(list.begin(), list.end(), t) == list.end()) list.push_back(t);
+  }
+  std::sort(list.begin(), list.end());
+  if (!analysed) contracts.specials = findSpecials(img, all);
+  contracts.functions.clear();  // all calls go through GuestState
+  contracts.slots.clear();
+
+  LLVMContext c;
+  Module m("monarch", c);
+  LiftStats ignored;
+  for (uint64_t a : list) emitFunction(m, img, a, all.at(a), contracts, o.lift, ignored);
+  for (auto& fn : m) {
+    unsigned long long a;
+    if (!fn.isDeclaration() || sscanf(fn.getName().str().c_str(), "monarch_fn_%llx", &a) != 1) continue;
+    fn.setLinkage(GlobalValue::InternalLinkage);
+    fn.setVisibility(GlobalValue::DefaultVisibility);
+    IRBuilder<> b(BasicBlock::Create(c, "", &fn));
+    Value* to = img.fixed() ? (Value*)b.getInt64(a) : b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), imageSymbol(m), a), b.getInt64Ty());
+    b.CreateCall(m.getOrInsertFunction("monarch_dispatch", FunctionType::get(b.getVoidTy(), {b.getPtrTy(), b.getInt64Ty()}, false)), {fn.getArg(0), to})->setTailCall();
+    b.CreateRetVoid();
+  }
+  loadImageAddress(m);
+  if (auto* image = m.getNamedGlobal("__monarch_image")) image->eraseFromParent();
+  emitData(m, img, list, {}, contracts, true);
+  auto* image = m.getNamedGlobal("__monarch_image");
+  image->replaceAllUsesWith(ConstantPointerNull::get(image->getType()));
+  image->eraseFromParent();
+  auto& tm = targetOf(o);
+  prepare(m, tm, o);
+  compile(m, tm, o.outputDir + "/piece.o", o);
 }
 
 }  // namespace monarch

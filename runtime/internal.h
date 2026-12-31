@@ -44,6 +44,9 @@ MonarchModule* findModule(uint64_t address);
 void setModuleDirectory(const std::string&, const std::string& ready = {});  // ready: files that came with the app
 const std::string& moduleDirectory();
 MonarchModule* moduleForFile(int fd, const char* name);  // null: this file was not recompiled
+// Called when the program jumps to code of `file` that was not translated: makes <hash>.more-<address>.so in the
+// module directory. False if it cannot. Null: the program ends there.
+extern bool (*g_translate)(const std::string& file, uint64_t address);
 // Adds what the functions of drafts have executed so far to <hash>.counts beside each module,
 // for busyFunctions() in compiler/install.cpp. Without a draft there is nothing to write.
 void writeCounts();

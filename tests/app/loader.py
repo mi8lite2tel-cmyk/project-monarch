@@ -53,8 +53,8 @@ allowed = {"libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so", "libz
 for f in [core, start, *translator]:
     if others := set(re.findall(r"\(NEEDED\).*\[(.*)\]", run("readelf", "-dW", f))) - allowed:
         bad[f].append("asks for " + ", ".join(sorted(others)))
-if translator and names("--defined-only", translator[0]) != {"monarch_translate"}:
-    bad[translator[0]].append("shows more or less than its one function")
+if translator and names("--defined-only", translator[0]) != {"monarch_translate", "monarch_translate_piece"}:
+    bad[translator[0]].append("shows more or less than its two functions")
 if names("--defined-only", start) != {"ANativeActivity_onCreate"}:
     bad[start].append("shows more or less than its one function")
 for f, why in bad.items():

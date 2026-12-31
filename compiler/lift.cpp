@@ -209,6 +209,7 @@ class Lifter {
   void call(const Insn& i);
   void leaveTo(uint64_t target);
   void leaveIndirect(Value* target);
+  void leaveIntoUnknown(Value* target);
   FunctionCallee external(const char* name, ArrayRef<Type*> args, Type* result = nullptr) {
     return m.getOrInsertFunction(name, FunctionType::get(result ? result : b.getVoidTy(), args, false));
   }
@@ -971,10 +972,36 @@ void Lifter::leaveTo(uint64_t target) {
 }
 
 void Lifter::leaveIndirect(Value* target) {
-  if (own) { callUnknown(target, {}, nullptr, in->slot()); leave(); return; }
+  if (own) {
+    auto& o = in->op[0];
+    if (f.openJumps.count(in->addr)) return leaveIntoUnknown(target);
+    // This may be a switch that nobody recognised, and then registers without a place in the convention still matter.
+    if (o.type == ZYDIS_OPERAND_TYPE_REGISTER || o.mem.index != ZYDIS_REGISTER_NONE) spill(gprBit(11) | kVectorRegs);
+    callUnknown(target, {}, nullptr, in->slot());
+    leave();
+    return;
+  }
   spill();
   b.CreateCall(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target})->setTailCall();
   b.CreateRetVoid();
+}
+
+// The way on from a switch whose list was not complete. The code there belongs to this function: it needs all
+// registers and the stack, and ends with the `ret` of this function. It takes the registers off the stack that
+// this function was to save, but saves without a use were left out. A caller without a contract may still have
+// its own values of them in GuestState, so these come back afterwards.
+void Lifter::leaveIntoUnknown(Value* target) {
+  SmallVector<std::pair<Value*, Value*>, 6> kept;
+  for (int r : kKept) {
+    Value* at = field(offsetof(GuestState, gpr) + 8 * r);
+    kept.push_back({at, b.CreateLoad(iN(64), at)});
+  }
+  spill();
+  callOut(external("monarch_dispatch", {b.getPtrTy(), iN(64)}), {state, target});
+  forget(kAllRegs);
+  reload((kReturnRegs | own->out) & ~gprBit(G_RSP));
+  for (auto& [at, value] : kept) b.CreateStore(value, at);
+  leave();
 }
 
 // Back to a caller that knows nothing: it finds the registers in GuestState,

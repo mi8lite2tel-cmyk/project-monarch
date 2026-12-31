@@ -1,10 +1,12 @@
 // Core of the runtime: finds the ARM code for an x86 address, repairs misaligned
 // accesses and reports faults. System calls are in syscalls.cpp, exceptions in
 // unwind.cpp, the start of a whole program in program.cpp.
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -36,15 +38,22 @@ namespace {
 struct Loaded {
   MonarchModule* module;
   std::vector<int32_t> table;  // one cell per 16 bytes of image: distance from the module to the function, 0: none
+  std::vector<MonarchModule*> pieces;  // of the same file, translated when something jumped there
 
   bool contains(uint64_t a) const { return a - module->base < module->image_size; }
   int32_t distance(const MonarchFunction& f) const { return int32_t(reinterpret_cast<const char*>(&f.entry) + f.entry - reinterpret_cast<const char*>(module)); }
-  GuestFunction at(int32_t distance) const { return reinterpret_cast<GuestFunction>(reinterpret_cast<char*>(module) + distance); }
   GuestFunction find(uint64_t offset) const {
-    if (offset % 16 == 0) return table[offset / 16] ? at(table[offset / 16]) : nullptr;
-    auto *first = module->functions, *last = first + module->function_count;
+    if (offset % 16 == 0 && table[offset / 16]) return reinterpret_cast<GuestFunction>(reinterpret_cast<char*>(module) + table[offset / 16]);
+    if (offset % 16) if (auto f = search(module, offset)) return f;
+    for (auto* p : pieces) if (auto f = search(p, offset)) return f;
+    return nullptr;
+  }
+
+ private:
+  static GuestFunction search(const MonarchModule* m, uint64_t offset) {
+    auto *first = m->functions, *last = first + m->function_count;
     auto* f = std::lower_bound(first, last, offset, [](const MonarchFunction& f, uint64_t o) { return f.offset < o; });
-    return f != last && f->offset == offset ? at(distance(*f)) : nullptr;
+    return f != last && f->offset == offset ? reinterpret_cast<GuestFunction>(reinterpret_cast<uint64_t>(&f->entry) + uint64_t(int64_t(f->entry))) : nullptr;
   }
 };
 
@@ -68,15 +77,16 @@ struct DispatchCache {
   struct { uint64_t target; GuestFunction fn; } line[kLines];
 };
 
+GuestFunction translateNow(uint64_t target);
+
 __attribute__((noinline)) void dispatchSlowly(GuestState* s, uint64_t target) {
   GuestFunction fn = nullptr;
+  bool missing = false;
   {
     std::shared_lock lock(g_lock);
-    if (const Loaded* l = lookup(target)) {
-      fn = l->find(target - l->module->base);
-      if (!fn) fail("jump to unknown code", target);
-    }
+    if (const Loaded* l = lookup(target)) missing = !(fn = l->find(target - l->module->base));
   }
+  if (missing && !(fn = translateNow(target))) fail("jump to unknown code", target);
   if (fn) {
     if (!s->dispatch_cache) s->dispatch_cache = reinterpret_cast<uint64_t>(calloc(1, sizeof(DispatchCache)));
     if (auto* cache = reinterpret_cast<DispatchCache*>(s->dispatch_cache)) {
@@ -139,8 +149,96 @@ void fail(const char* what, uint64_t a) {
   abort();
 }
 
+// ---- code that nobody had found before the program ran
+//
+// It lies in files of its own, <hash>.more-<address>.so, which stay for the next start.
+
+static std::string g_directory = ".";
+static std::string g_ready;
+static std::mutex g_filesMutex;
+static std::map<std::pair<dev_t, ino_t>, MonarchModule*> g_files;
+static std::map<const MonarchModule*, std::string> g_x86Files;
+bool (*g_translate)(const std::string&, uint64_t) = nullptr;
+
+static MonarchModule* openTranslated(const std::string& path, uint64_t hash, const char* name) {
+  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!library) { fprintf(stderr, "monarch: %s: %s\n", name, dlerror()); return nullptr; }
+  auto** symbol = static_cast<MonarchModule**>(dlsym(library, "monarch_export"));
+  if (symbol && (*symbol)->abi == MONARCH_ABI && (*symbol)->file_hash == hash && (*symbol)->needs_file) return *symbol;
+  fprintf(stderr, "monarch: %s was made by another version of monarchc\n", path.c_str());
+  return nullptr;
+}
+
+static std::string pieceName(uint64_t hash, const char* rest) {
+  char s[32];
+  snprintf(s, sizeof s, "%016llx.more-", (unsigned long long)hash);
+  return s + std::string(rest);
+}
+
+static std::vector<MonarchModule*> piecesOf(const MonarchModule* m) {
+  std::vector<MonarchModule*> found;
+  DIR* all = m->needs_file ? opendir(g_directory.c_str()) : nullptr;
+  if (!all) return found;
+  const std::string start = pieceName(m->file_hash, "");
+  while (const dirent* e = readdir(all)) {
+    const std::string name = e->d_name;
+    if (!name.starts_with(start) || !name.ends_with(".so")) continue;
+    if (auto* p = openTranslated(g_directory + "/" + name, m->file_hash, name.c_str())) p->base = m->base, found.push_back(p);
+  }
+  closedir(all);
+  return found;
+}
+
+}  // namespace monarch_runtime
+
+namespace {
+
+// Null: it does not work. The other threads go on meanwhile, unless they need the same.
+GuestFunction translateNow(uint64_t target) {
+  static std::mutex one;
+  std::lock_guard alone(one);
+  Loaded* l;
+  uint64_t offset;
+  {
+    std::shared_lock lock(g_lock);
+    l = const_cast<Loaded*>(lookup(target));
+    offset = target - l->module->base;
+    if (auto fn = l->find(offset)) return fn;  // another thread was faster
+  }
+  std::string file;
+  {
+    std::lock_guard lock(g_filesMutex);
+    if (auto f = g_x86Files.find(l->module); f != g_x86Files.end()) file = f->second;
+  }
+  if (!g_translate || file.empty()) return nullptr;
+  timespec from, to;
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  const uint64_t address = l->module->image_base + offset;
+  fprintf(stderr, "monarch: nothing had led to the code at image+0x%llx of %s before, translating it now\n", (unsigned long long)offset, file.c_str());
+  sigset_t all, before;  // the threads of the compiler are not for signals of the program
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, &before);
+  const bool good = g_translate(file, address);
+  pthread_sigmask(SIG_SETMASK, &before, nullptr);
+  if (!good) return nullptr;
+  char name[24];
+  snprintf(name, sizeof name, "%016llx.so", (unsigned long long)address);
+  auto* piece = openTranslated(g_directory + "/" + pieceName(l->module->file_hash, name), l->module->file_hash, file.c_str());
+  if (!piece) return nullptr;
+  piece->base = l->module->base;
+  clock_gettime(CLOCK_MONOTONIC, &to);
+  fprintf(stderr, "monarch: %llu functions after %.1f s\n", (unsigned long long)piece->function_count, double(to.tv_sec - from.tv_sec) + double(to.tv_nsec - from.tv_nsec) / 1e9);
+  std::unique_lock lock(g_lock);
+  l->pieces.push_back(piece);
+  return l->find(offset);
+}
+
+}  // namespace
+
+namespace monarch_runtime {
+
 void addModule(MonarchModule* m) {
-  auto* l = new Loaded{m, std::vector<int32_t>(m->image_size / 16 + 1)};
+  auto* l = new Loaded{m, std::vector<int32_t>(m->image_size / 16 + 1), piecesOf(m)};
   for (uint64_t i = 0; i < m->function_count; i++)
     if (auto& f = m->functions[i]; f.offset % 16 == 0) l->table[f.offset / 16] = l->distance(f);
   std::unique_lock lock(g_lock);
@@ -157,13 +255,8 @@ MonarchModule* findModule(uint64_t a) {
 
 // ---- recompiled files on disk
 
-static std::string g_directory = ".";
-static std::string g_ready;
 void setModuleDirectory(const std::string& d, const std::string& ready) { g_directory = d, g_ready = ready; }
 const std::string& moduleDirectory() { return g_directory; }
-
-static std::mutex g_filesMutex;
-static std::map<std::pair<dev_t, ino_t>, MonarchModule*> g_files;
 
 MonarchModule* moduleForFile(int fd, const char* name) {
   std::lock_guard lock(g_filesMutex);
@@ -180,14 +273,11 @@ MonarchModule* moduleForFile(int fd, const char* name) {
   std::string path = g_directory + file;
   // The translator only links those that a program names. Others are opened by name while it runs.
   if (access(path.c_str(), R_OK) && (g_ready.empty() || access((path = g_ready + file).c_str(), R_OK))) return nullptr;
-  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (!library) { fprintf(stderr, "monarch: %s: %s\n", name, dlerror()); return nullptr; }
-  auto** symbol = static_cast<MonarchModule**>(dlsym(library, "monarch_export"));
-  if (!symbol || (*symbol)->abi != MONARCH_ABI || (*symbol)->file_hash != hash || !(*symbol)->needs_file) {
-    fprintf(stderr, "monarch: %s was made by another version of monarchc\n", path.c_str());
-    return nullptr;
-  }
-  return m = *symbol;
+  m = openTranslated(path, hash, name);
+  char link[32], real[PATH_MAX];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  if (const ssize_t n = m ? readlink(link, real, sizeof real) : -1; n > 0) g_x86Files[m] = std::string(real, size_t(n));
+  return m;
 }
 
 // A child after fork() would count the work of its parent again.

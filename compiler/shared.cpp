@@ -25,3 +25,17 @@ extern "C" __attribute__((visibility("default"))) bool monarch_translate(monarch
   snprintf(t->result, sizeof t->result, "%s", e.what());
   return false;
 }
+
+extern "C" __attribute__((visibility("default"))) bool monarch_translate_piece(const char* file, uint64_t address, const char* modules, const char* builtins, char* why, size_t size) try {
+  monarch::InstallOptions o;
+  o.build.triple = "aarch64-linux-android30";
+  o.modules = modules;
+  o.builtins = builtins;
+  monarch::installPiece(file, address, o);
+  llvm::sys::unregisterHandlers();
+  return true;
+} catch (const std::exception& e) {
+  llvm::sys::unregisterHandlers();
+  snprintf(why, size, "%s", e.what());
+  return false;
+}
