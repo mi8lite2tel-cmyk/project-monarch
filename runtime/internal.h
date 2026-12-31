@@ -108,6 +108,7 @@ extern const Device* g_gamepad;
 uint64_t callProgram(uint64_t function, uint64_t stack, int argc, const uint64_t* argv);
 
 // ---- programs
+extern void (*g_onFault)();  // called while a fault is reported; null: not wanted
 extern void (*g_onExit)(int code);  // called before the program ends the process; null: not wanted
 extern void (*g_onMissingLibrary)(const char* name);  // its loader found this one nowhere; null: not wanted
 struct Program {

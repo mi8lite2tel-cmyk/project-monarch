@@ -14,4 +14,15 @@ struct alignas(4) ShaderAbilities {  // fits into an atomic
 // The shader with its words changed, or nothing if it may stay as it is.
 std::vector<uint32_t> repairShader(const uint32_t* code, size_t words, const ShaderAbilities& can);
 
+// The shader before the pixel shader, with an output more for each input of the pixel shader that nothing
+// is written to. Or nothing if it has all of them. Such an input has no defined value; now it is 0.
+std::vector<uint32_t> withOutputsFor(const std::vector<uint32_t>& pixel, const std::vector<uint32_t>& before);
+
+// Without parts that a driver may stumble over.
+enum Parts : uint32_t { kNames = 1, kPrecision = 2, kExactness = 4 };
+std::vector<uint32_t> without(uint32_t parts, const std::vector<uint32_t>& code);
+
+// A shader that does nothing: 0 vertex, 4 fragment, 5 compute, as SPIR-V counts them.
+std::vector<uint32_t> emptyShader(uint32_t model);
+
 }  // namespace monarch_vulkan

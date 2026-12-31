@@ -19,6 +19,12 @@ for kind in comp vert frag; do
 done
 glslangValidator -V --vn shader_textures -o textures.h "$here/textures.comp" > glslang.txt || { cat glslang.txt; exit 1; }
 glslangValidator -V -D -e main -S comp -fhlsl_functionality1 --vn shader_formats -o formats.h "$here/formats.comp.hlsl" > glslang.txt || { cat glslang.txt; exit 1; }
+rm -f pipelines.h
+for kind in comp vert frag; do
+  glslangValidator -V --vn "pipelines_$kind" -o "$kind.h" "$here/pipelines.$kind" > glslang.txt || { cat glslang.txt; exit 1; }
+  cat "$kind.h" >> pipelines.h
+done
+gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/pipelines.c" -o pipelines-x86
 gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/formats.c" -o formats-x86 -lm
 gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/textures.c" -o textures-x86 -lm
 aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/textures.c" -o textures-arm -lm
@@ -26,7 +32,7 @@ gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/draw.
 aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Wno-missing-field-initializers -I. -Iinclude "$here/draw.c" -o draw-arm -lm
 "$here/../common/build-runner.sh" monarch-run
 "$here/../../bridge/build-guest.sh" modules
-"$here/../../tools/recompile.py" "$monarchc" modules "$PWD/draw-x86" "$PWD/textures-x86" "$PWD/formats-x86" "$PWD/modules/bridge/libvulkan.so.1"
+"$here/../../tools/recompile.py" "$monarchc" modules "$PWD/draw-x86" "$PWD/textures-x86" "$PWD/formats-x86" "$PWD/pipelines-x86" "$PWD/modules/bridge/libvulkan.so.1"
 
 "$qemu" ./draw-arm native.ppm > native.txt 2>&1 || { cat native.txt; exit 1; }
 "$qemu" ./monarch-run modules ./draw-x86 bridge.ppm > bridge.txt 2>&1 || { cat bridge.txt; exit 1; }
@@ -61,3 +67,22 @@ repaired 111 layer.spv "BuiltIn Layer" "GOOGLE"
 repaired 110 layer.spv "_layer Location 1" "BuiltIn Layer\|ViewportIndexLayer"
 "$qemu" ./monarch-run modules ./formats-x86 > formats.txt 2>&1 || { cat formats.txt; exit 1; }
 echo "vulkan: repaired shaders keep to the rules, $(cat formats.txt)"
+
+# A driver that refuses pipelines, and what the bridge makes of it.
+mkdir -p strict
+aarch64-linux-gnu-gcc -O2 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Iinclude "$here/strict.c" -o strict/libvulkan.so.1 -ldl
+for name in vert frag; do glslangValidator -V -o "$name.spv" "$here/pipelines.$name" > glslang.txt; done
+./repair link vert.spv frag.spv linked.spv; spirv-val --target-env vulkan1.1 linked.spv
+for kind in 0 4 5; do ./repair empty $kind empty.spv; spirv-val --target-env vulkan1.1 empty.spv; done
+refused() {  # <what the driver does not like> <what comes out> <what the log says>
+  STRICT=$1 REAL_VULKAN=$real LD_LIBRARY_PATH=$PWD/strict "$qemu" -E LD_LIBRARY_PATH="$PWD/strict" ./monarch-run modules ./pipelines-x86 > pipelines.txt 2> notes.txt || { cat pipelines.txt notes.txt; exit 1; }
+  grep -qx "$2" pipelines.txt || { echo "$1: $(cat pipelines.txt), not $2"; cat notes.txt; exit 1; }
+  [ -z "$3" ] || grep -q "$3" notes.txt || { echo "$1: the log does not say: $3"; cat notes.txt; exit 1; }
+}
+real=$(find -L "${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu}" -name libvulkan.so.1 2> /dev/null | head -n 1)
+refused nothing "color 255 102 0, number 42" ""
+refused inputs "color 255 102 0, number 42" ""
+refused names "color 255 102 0, number 42" "the driver takes it without names"
+refused pixel "color 0 0 255, number 42" "the vertex shader alone works, with an empty pixel shader works"
+refused compute "color 255 102 0, number 0" "computes nothing, the game goes on"
+echo "vulkan: a driver that refuses pipelines does not stop the game"

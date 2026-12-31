@@ -391,6 +391,7 @@ void reportFault(int sig, siginfo_t* info, void* context) {
   auto& m = static_cast<ucontext_t*>(context)->uc_mcontext;
   if (isFault(sig, info)) fprintf(stderr, "monarch: signal %d, address %p\n", sig, info->si_addr);
   else fprintf(stderr, "monarch: signal %d, sent by process %d\n", sig, int(info->si_pid));
+  if (g_onFault) g_onFault();
   showPlace("at", m.pc);
   showPlace("called from", m.regs[30]);
   showCallers(m.regs[29]);

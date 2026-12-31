@@ -1,4 +1,4 @@
-// The drivers of PCs forgive what others may not. Three things that the shaders of
+// The drivers of PCs forgive what others may not. Four things that the shaders of
 // Unreal Engine 4 do:
 //
 // - RWTexture2D<float4> says that the image behind it holds 32-bit numbers. Games put
@@ -9,8 +9,11 @@
 //   to a driver.
 // - A vertex shader chooses the layer without the extension for it. Where the driver
 //   does not have it, everything lands in the first layer, but the game goes on.
+// - A pixel shader reads what the vertex shader before it does not write. Drivers for
+//   Adreno then refuse the whole pipeline with VK_ERROR_UNKNOWN.
 #include "shaders.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <set>
@@ -144,6 +147,168 @@ std::vector<uint32_t> repairShader(const uint32_t* code, size_t words, const Sha
     else if (yieldsImage(i.op)) one(o[0]);
   });
   return out;
+}
+
+namespace {
+
+enum : uint32_t {
+  kSource = 3, kSourceContinued = 2, kSourceExtension = 4, kMemberName = 6, kLine = 8, kMemoryModel = 14, kEntryPoint = 15, kExecutionMode = 16, kTypeVoid = 19, kTypeInt = 21, kTypeFloat = 22, kTypeVector = 23,
+  kConstant = 43, kConstantNull = 46, kFunction = 54, kFunctionEnd = 56, kStore = 62, kMemberDecorate = 72, kLabel = 248, kReturn = 253, kNoLine = 317, kModuleProcessed = 330
+};
+constexpr uint32_t kInput = 1, kOutput = 3, kComponent = 31;
+
+struct Place {  // what one location holds, from `component` on
+  uint32_t component, count;
+  uint32_t kind, isSigned;  // kTypeInt or kTypeFloat, 32 bits
+};
+
+// The inputs or outputs of a shader by their locations. Those of other sizes than 32 bits are left out.
+std::multimap<uint32_t, Place> places(const std::vector<uint32_t>& code, uint32_t storage) {
+  struct Type { uint32_t op, a = 0, b = 0; std::vector<uint32_t> members; };
+  std::unordered_map<uint32_t, Type> types;
+  std::unordered_map<uint32_t, uint32_t> constants, locations, components;
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> memberLocations;
+  std::vector<std::pair<uint32_t, uint32_t>> variables;  // pointer type, id
+  each(code.data(), code.size(), [&](const Instruction& i) {
+    auto* a = i.operand;
+    if (i.op == kDecorate && i.count >= 3 && a[1] == kLocation) locations[a[0]] = a[2];
+    else if (i.op == kDecorate && i.count >= 3 && a[1] == kComponent) components[a[0]] = a[2];
+    else if (i.op == kMemberDecorate && i.count >= 4 && a[2] == kLocation) memberLocations[{a[0], a[1]}] = a[3];
+    else if (i.op == kTypeStruct && i.count) types[a[0]] = {i.op, 0, 0, {a + 1, a + i.count}};
+    else if ((i.op == kTypeInt || i.op == kTypeVector || i.op == kTypeArray || i.op == kTypePointer) && i.count >= 3) types[a[0]] = {i.op, a[1], a[2], {}};
+    else if (i.op == kTypeFloat && i.count >= 2) types[a[0]] = {i.op, a[1], 0, {}};
+    else if (i.op == kConstant && i.count >= 3) constants[a[1]] = a[2];
+    else if (i.op == kVariable && i.count >= 3 && a[2] == storage) variables.emplace_back(a[0], a[1]);
+  });
+  std::multimap<uint32_t, Place> all;
+  auto put = [&](auto& self, uint32_t type, uint32_t location, uint32_t component, int depth) -> uint32_t {  // how many locations it takes
+    const auto at = types.find(type);
+    if (at == types.end() || depth > 4) return 1;
+    const Type& t = at->second;
+    if (t.op == kTypeArray) {
+      const uint32_t n = constants.count(t.b) ? std::min(constants[t.b], 64u) : 0;
+      uint32_t next = location;
+      for (uint32_t k = 0; k < n; k++) next += self(self, t.a, next, component, depth + 1);
+      return next - location;
+    }
+    if (t.op == kTypeStruct) {
+      for (uint32_t m = 0; m < t.members.size(); m++) if (auto l = memberLocations.find({type, m}); l != memberLocations.end()) self(self, t.members[m], l->second, 0, depth + 1);
+      return 0;
+    }
+    const auto element = t.op == kTypeVector ? types.find(t.a) : at;
+    if (element != types.end() && (element->second.op == kTypeInt || element->second.op == kTypeFloat) && element->second.a == 32)
+      all.emplace(location, Place{component, t.op == kTypeVector ? t.b : 1, element->second.op, element->second.b});
+    return 1;
+  };
+  for (auto& [pointer, id] : variables)
+    if (auto p = types.find(pointer); p != types.end() && p->second.op == kTypePointer) {
+      const auto l = locations.find(id);
+      const bool isBlock = types.count(p->second.b) && types[p->second.b].op == kTypeStruct;
+      if (l != locations.end() || isBlock) put(put, p->second.b, l != locations.end() ? l->second : 0, components.count(id) ? components[id] : 0, 0);
+    }
+  return all;
+}
+
+}  // namespace
+
+std::vector<uint32_t> withOutputsFor(const std::vector<uint32_t>& pixel, const std::vector<uint32_t>& before) {
+  std::vector<std::pair<uint32_t, Place>> missing;
+  const auto written = places(before, kOutput);
+  for (auto& input : places(pixel, kInput)) if (!written.count(input.first)) missing.push_back(input);
+  if (missing.empty()) return {};
+
+  // Types of numbers may stand in a shader only once.
+  std::map<std::vector<uint32_t>, uint32_t> types;
+  uint32_t entry = 0;
+  bool whole = each(before.data(), before.size(), [&](const Instruction& i) {
+    if ((i.op == kTypeInt || i.op == kTypeFloat || i.op == kTypeVector || i.op == kTypePointer) && i.count >= 2) {
+      std::vector<uint32_t> what(i.operand, i.operand + i.count);
+      what[0] = i.op;
+      types.emplace(std::move(what), i.operand[0]);
+    }
+    if (i.op == kEntryPoint && i.count >= 2 && !entry) entry = i.operand[1];
+  });
+  if (!whole || !entry) return {};
+  uint32_t bound = before[3];
+  std::vector<uint32_t> notes, declarations, stores, variables;
+  auto add = [](std::vector<uint32_t>& to, uint32_t op, std::initializer_list<uint32_t> operands) {
+    to.push_back(uint32_t(operands.size() + 1) << 16 | op);
+    to.insert(to.end(), operands);
+  };
+  auto type = [&](std::vector<uint32_t> what) {
+    auto [at, isNew] = types.emplace(what, bound);
+    if (isNew) {
+      declarations.push_back(uint32_t(what.size() + 1) << 16 | what[0]);
+      declarations.push_back(bound++);
+      declarations.insert(declarations.end(), what.begin() + 1, what.end());
+    }
+    return at->second;
+  };
+  for (auto& [location, p] : missing) {
+    uint32_t t = p.kind == kTypeInt ? type({kTypeInt, 32, p.isSigned}) : type({kTypeFloat, 32});
+    if (p.count > 1) t = type({kTypeVector, t, p.count});
+    const uint32_t pointer = type({kTypePointer, kOutput, t}), zero = bound++, variable = bound++;
+    add(declarations, kConstantNull, {t, zero});
+    add(declarations, kVariable, {pointer, variable, kOutput});
+    add(notes, kDecorate, {variable, kLocation, location});
+    if (p.component) add(notes, kDecorate, {variable, kComponent, p.component});
+    add(stores, kStore, {variable, zero});
+    variables.push_back(variable);
+  }
+
+  std::vector<uint32_t> out(before.begin(), before.begin() + 5);
+  out[3] = bound;
+  bool noted = false, declared = false, inside = false, stored = false;
+  each(before.data(), before.size(), [&](const Instruction& i) {
+    if (!noted && i.op >= kTypeVoid && i.op <= kFunction) out.insert(out.end(), notes.begin(), notes.end()), noted = true;
+    if (!declared && i.op == kFunction) out.insert(out.end(), declarations.begin(), declarations.end()), declared = true;
+    if (inside && !stored && i.op != kLabel && i.op != kVariable && i.op != kLine && i.op != kNoLine && i.op != kFunctionParameter) out.insert(out.end(), stores.begin(), stores.end()), stored = true;
+    if (i.op == kFunction && i.count >= 2 && i.operand[1] == entry) inside = true;
+    const size_t start = out.size();
+    out.insert(out.end(), i.operand - 1, i.operand + i.count);
+    if (i.op == kEntryPoint && i.operand[1] == entry) {
+      out.insert(out.end(), variables.begin(), variables.end());
+      out[start] += uint32_t(variables.size()) << 16;
+    }
+  });
+  return stored ? out : std::vector<uint32_t>{};
+}
+
+std::vector<uint32_t> without(uint32_t parts, const std::vector<uint32_t>& code) {
+  if (code.size() < 5) return code;
+  std::vector<uint32_t> out(code.begin(), code.begin() + 5);
+  each(code.data(), code.size(), [&](const Instruction& i) {
+    if ((parts & kNames) && (i.op == kName || i.op == kMemberName || (i.op >= kSourceContinued && i.op <= kSourceExtension) || i.op == kLine || i.op == kNoLine || i.op == kModuleProcessed)) return;
+    if (i.op == kDecorate && i.count == 2) {
+      const uint32_t what = i.operand[1];
+      if ((parts & kPrecision) && what == 0) return;                   // RelaxedPrecision
+      if ((parts & kExactness) && (what == 18 || what == 42)) return;  // Invariant, NoContraction
+    }
+    if ((parts & kPrecision) && i.op == kMemberDecorate && i.count == 3 && i.operand[2] == 0) return;
+    if ((parts & kExactness) && i.op == kExecutionMode && i.count >= 2 && i.operand[1] == 9) return;  // EarlyFragmentTests
+    out.insert(out.end(), i.operand - 1, i.operand + i.count);
+  });
+  return out;
+}
+
+std::vector<uint32_t> emptyShader(uint32_t model) {
+  std::vector<uint32_t> code{0x07230203, 0x10000, 0, 5, 0};
+  auto add = [&](uint32_t op, std::initializer_list<uint32_t> operands) {
+    code.push_back(uint32_t(operands.size() + 1) << 16 | op);
+    code.insert(code.end(), operands);
+  };
+  add(kCapability, {1});  // Shader
+  add(kMemoryModel, {0, 1});
+  add(kEntryPoint, {model, 3, 0x6e69616d, 0});  // "main"
+  if (model == 4) add(kExecutionMode, {3, 7});  // OriginUpperLeft
+  if (model == 5) add(kExecutionMode, {3, 17, 1, 1, 1});
+  add(kTypeVoid, {1});
+  add(kTypeFunction, {2, 1});
+  add(kFunction, {1, 3, 0, 2});
+  add(kLabel, {4});
+  add(kReturn, {});
+  add(kFunctionEnd, {});
+  return code;
 }
 
 }  // namespace monarch_vulkan

@@ -44,4 +44,10 @@ void lookForTextures(VkInstance instance);
 // True if the call is done, else it goes on to the driver.
 bool callForTextures(uint32_t function, const uint64_t* arguments, uint64_t& result);
 
+// ---- pipelines.cpp: pipelines that the driver refuses
+
+// `repaired` is empty if the driver got the shader as it was.
+void rememberShader(VkShaderModule, const uint32_t* code, size_t words, std::vector<uint32_t> repaired);
+bool callForPipelines(uint32_t function, const uint64_t* arguments, uint64_t& result);
+
 }  // namespace monarch_vulkan

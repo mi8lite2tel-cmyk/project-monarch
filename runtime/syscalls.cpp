@@ -45,6 +45,7 @@ void writeProfile() {
 Bridge g_bridges[kBridgeCount];
 int (*g_connectToDisplay)() = nullptr;
 const Device* g_gamepad = nullptr;
+void (*g_onFault)() = nullptr;
 void (*g_onExit)(int) = nullptr;
 void (*g_onMissingLibrary)(const char*) = nullptr;
 

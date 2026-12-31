@@ -292,10 +292,14 @@ uint64_t createDevice(const uint64_t* a) {
 
 uint64_t createShader(const uint64_t* a) {
   VkShaderModuleCreateInfo info = *take<const VkShaderModuleCreateInfo*>(a[1]);
-  const auto repaired = repairShader(info.pCode, info.codeSize / 4, g_abilities);
+  const uint32_t* const code = info.pCode;
+  const size_t words = info.codeSize / 4;
+  auto repaired = repairShader(code, words, g_abilities);
   if (!repaired.empty()) info.pCode = repaired.data(), info.codeSize = repaired.size() * 4;
   const uint64_t changed[] = {a[0], number(&info), 0, a[3]};
-  return callDriver(k_vkCreateShaderModule, driver().functions[k_vkCreateShaderModule], changed);
+  const uint64_t result = callDriver(k_vkCreateShaderModule, driver().functions[k_vkCreateShaderModule], changed);
+  if (!result) rememberShader(*take<VkShaderModule*>(a[3]), code, words, std::move(repaired));
+  return result;
 }
 
 uint64_t findFunction(uint32_t finder, const uint64_t* a) {
@@ -635,7 +639,7 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
     default:
       PFN_vkVoidFunction f = function < kCommands ? driver().functions[function].load(std::memory_order_relaxed) : nullptr;
       if (!f) fail("the driver does not have Vulkan function", function);
-      if (callForTextures(function, a, result)) break;
+      if (callForTextures(function, a, result) || callForPipelines(function, a, result)) break;
       result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
   }
   if (reports()) reportError(function, result);
