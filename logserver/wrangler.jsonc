@@ -3,7 +3,7 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
-  "assets": { "directory": "./public" },
+  "rules": [{ "type": "Text", "globs": ["**/public/*"], "fallthrough": false }],
   "kv_namespaces": [{ "binding": "LOGS" }],
   "ratelimits": [{ "name": "LIMIT", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }]
 }
