@@ -102,5 +102,5 @@ echo "vulkan: a driver that refuses pipelines does not stop the game"
 
 # A graphics processor that stops, and what the log says about it.
 STRICT=stops REAL_VULKAN=$real "$qemu" -E MONARCH_VULKAN_WATCH=1 -E LD_LIBRARY_PATH="$PWD/strict" ./monarch-run modules ./pipelines-x86 > pipelines.txt 2> notes.txt && { echo 'the graphics processor did not stop'; exit 1; }
-grep -q 'the graphics processor is lost, says vkQueueSubmit' notes.txt && grep -q 'command buffer 1: 5 commands, 4 have ended, 5 have begun: Dispatch([0-9a-f]*)$' notes.txt || { cat pipelines.txt notes.txt; exit 1; }
+grep -q 'the graphics processor is lost, says vkQueueSubmit' notes.txt && grep -q 'command buffer 1: 5 commands, 4 have ended, 5 have begun: BeginRenderPass Draw([-0-9a-f]*) EndRenderPass CopyImageToBuffer \[ended\] Dispatch([0-9a-f]*)$' notes.txt || { cat pipelines.txt notes.txt; exit 1; }
 echo "vulkan: the log says at which command the graphics processor stopped"

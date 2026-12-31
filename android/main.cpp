@@ -40,10 +40,12 @@
 #include "../bridge/gamepad/gamepad.h"
 #include "../bridge/x11/server.h"
 #include "../runtime/internal.h"
+#include "controls.h"
 #include "games.h"
 #include "java.h"
 #include "keyboard.h"
 #include "logs.h"
+#include "overlay.h"
 #include "progress.h"
 #include "screen.h"
 #include "steam.h"
@@ -75,9 +77,30 @@ class Hands {
       uint64_t n;
       if (read(fd, &n, sizeof n) < 0) return 1;
       static_cast<Hands*>(self)->touch_.tick(now());
+      static_cast<Hands*>(self)->controls_.tick(now());
       static_cast<Hands*>(self)->arm();
       return 1;
     }, this);
+    watch_ = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    ALooper_addFd(looper, watch_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, [](int fd, int, void* self) {
+      uint64_t n;
+      if (read(fd, &n, sizeof n) > 0) static_cast<Hands*>(self)->showControls();
+      return 1;
+    }, this);
+  }
+
+  // For games in which the mouse turns the camera. Main thread.
+  void offerControls(std::vector<monarch_app::Control> controls, std::string words) {
+    controls_.set(std::move(controls));
+    overlay_.setWords(std::move(words));
+    const itimerspec often{{0, 100000000}, {0, 100000000}};
+    timerfd_settime(watch_, 0, &often, nullptr);
+  }
+  void setWindow(ANativeWindow* w) {
+    window_ = w;
+    if (w) return;  // the controls come with the next look at the game
+    controls_.cancel(now());
+    overlay_.set(placed_ = nullptr);
   }
 
   // For programs with text and pages.
@@ -99,8 +122,20 @@ class Hands {
   }
 
  private:
+  // The game decides when it holds the mouse, and the controls come and go with that.
+  void showControls() {
+    if (!controls_.any() || !g_running) return;
+    int width, height;
+    g_surface.nativeSize(width, height);
+    if (placed_ != window_) overlay_.set(placed_ = window_);
+    controls_.size(float(width), float(height));
+    controls_.look(monarch_x11::looksAround(), now());
+    overlay_.show(controls_, width, height);
+    arm();
+  }
   void arm() {
-    const int64_t at = touch_.next();
+    int64_t at = touch_.next();
+    if (const int64_t other = controls_.next(); at < 0 || (other >= 0 && other < at)) at = other;
     itimerspec t{};
     if (at >= 0) t.it_value = {time_t(at / 1000), long(at % 1000) * 1000000 + 1};
     timerfd_settime(timer_, TFD_TIMER_ABSTIME, &t, nullptr);
@@ -203,32 +238,44 @@ class Hands {
     const size_t which = size_t(action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
     const int64_t at = AMotionEvent_getEventTime(e) / 1000000;
     int x, y;
+    int width, height;
+    g_surface.nativeSize(width, height);
+    auto across = [&](size_t i) { return AMotionEvent_getX(e, i) / float(height); };
+    auto from = [&](size_t i) { return AMotionEvent_getY(e, i) / float(height); };
     switch (action & AMOTION_EVENT_ACTION_MASK) {
       case AMOTION_EVENT_ACTION_DOWN: case AMOTION_EVENT_ACTION_POINTER_DOWN:
-        if (typed(AMotionEvent_getPointerId(e, which), place(e, which))) break;
+        if (typed(AMotionEvent_getPointerId(e, which), place(e, which)) || controls_.down(AMotionEvent_getPointerId(e, which), across(which), from(which), at)) break;
         place(e, which, x, y);
         touch_.down(AMotionEvent_getPointerId(e, which), x, y, at);
         break;
       case AMOTION_EVENT_ACTION_MOVE:
         for (size_t i = 0; i < AMotionEvent_getPointerCount(e); i++) {
+          if (controls_.move(AMotionEvent_getPointerId(e, i), across(i), from(i), kTurn, at)) continue;
           place(e, i, x, y);
           touch_.move(AMotionEvent_getPointerId(e, i), x, y, at);
         }
         break;
       case AMOTION_EVENT_ACTION_UP: case AMOTION_EVENT_ACTION_POINTER_UP:
         if (keyboard_.up(AMotionEvent_getPointerId(e, which))) showKeys();
-        else touch_.up(AMotionEvent_getPointerId(e, which), at);
+        else if (!controls_.up(AMotionEvent_getPointerId(e, which), at)) touch_.up(AMotionEvent_getPointerId(e, which), at);
         break;
       case AMOTION_EVENT_ACTION_CANCEL:
         for (size_t i = 0; i < AMotionEvent_getPointerCount(e); i++) if (keyboard_.up(AMotionEvent_getPointerId(e, i))) showKeys();
+        controls_.cancel(at);
         touch_.cancel(at);
         break;
     }
+    showControls();
     return true;
   }
 
   Touch touch_{monarch_x11::send, 12, monarch_x11::looksAround};
   monarch_app::Keyboard keyboard_{monarch_x11::send};
+  static constexpr float kTurn = 1100;  // steps of the mouse for a finger that crosses the height of the screen
+  monarch_app::Controls controls_{monarch_x11::send};
+  monarch_app::Overlay overlay_;
+  ANativeWindow *window_ = nullptr, *placed_ = nullptr;  // the one there is, the one with the controls
+  int watch_ = -1;
   bool open_ = false;  // the keyboard
   bool pages_ = false;
   int timer_ = -1;
@@ -388,6 +435,9 @@ void startGame(const Start& s) {
     }
   }
   monarch_gamepad::plugIn();
+  // A game from Steam always gets them, one with an app of its own if `start` says so.
+  if (g_isGame || std::find(lines.begin(), lines.end(), "controls") != lines.end())
+    g_hands.offerControls(monarch_app::readControls(readAsset(s.assets, "game/controls.txt"), arguments[0]), readAsset(s.assets, "game/controls.gray"));
   g_running = true;
   setenv("MONARCH_ROOT", (game + "/root").c_str(), 1);
   if (chdir(folder.c_str())) throw std::runtime_error("cannot enter " + folder);
@@ -462,9 +512,13 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     g_surface.measured(ANativeWindow_getWidth(w), ANativeWindow_getHeight(w));
     measure(a);
     g_surface.set(w);
+    g_hands.setWindow(w);
     monarch_x11::refresh();
   };
-  on.onNativeWindowDestroyed = [](ANativeActivity*, ANativeWindow*) { g_surface.set(nullptr); };
+  on.onNativeWindowDestroyed = [](ANativeActivity*, ANativeWindow*) {
+    g_hands.setWindow(nullptr);
+    g_surface.set(nullptr);
+  };
   on.onPause = [](ANativeActivity*) {
     monarch_pause_sound(true);
     if (g_running) monarch_runtime::writeCounts();  // Android may end the app without another word
@@ -533,11 +587,11 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
   monarch_app::attachProgress(activity, ALooper_forThread());
   if (!g_isGame) monarch_app::attachGames(activity, ALooper_forThread(), {
     .started = monarch_app::watchGameLog,
-    .again = [](int code) {
+    .again = [] {
 #ifdef MONARCH_VULKAN
-      return monarch_app::gameBroke() && monarch_vulkan::otherDriverMayHelp(driverNotes, code);
+      return monarch_vulkan::anotherWayMayHelp(driverNotes, monarch_app::gameBroke());
 #else
-      return (void)code, false;
+      return false;
 #endif
     },
     .ended = monarch_app::sendGameLog,

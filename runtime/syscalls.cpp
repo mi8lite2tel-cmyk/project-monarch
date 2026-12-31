@@ -343,6 +343,9 @@ void onSignal(int sig, siginfo_t* info, void* context) {
     return;
   }
   int saved = errno;
+  // A program that catches its own crash says little about it. Some use faults on purpose, and often: not all of them.
+  static std::atomic<int> told = 0;
+  if (fault && sig != SIGTRAP && told.fetch_add(1, std::memory_order_relaxed) < 3) reportFault(sig, info, context);
   uint64_t top = reinterpret_cast<uint64_t>(t->signalStacks) + kSignalStack * uint64_t(t->signalDepth + 1);
   if (a.flags & kOnStack && !(t->altStack.ss_flags & SS_DISABLE) && t->signalDepth == 0) top = reinterpret_cast<uint64_t>(t->altStack.ss_sp) + t->altStack.ss_size;
   auto* x = reinterpret_cast<X86Context*>((top - sizeof(X86Context) - sizeof(siginfo_t)) & ~uint64_t(63));

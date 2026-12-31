@@ -37,6 +37,7 @@ for p in exceptions threads system libraries tails-gcc tails-fixed tails-clang t
   fi
 done
 [ "$(grep -c 'looked for lib' libraries.errors)" = 1 ] && grep -q 'looked for libnowhere.so.5' libraries.errors || { echo "libraries: no note about the library that is nowhere"; failed=1; }
+[ "$(grep -c 'monarch: signal 11, address 0x8' system.errors)" = 3 ] && grep -q 'called from' system.errors || { echo "system: the log does not say where the program crashed"; failed=1; }
 mkdir -p own/home/steam steam/home/steam
 ./folders "$PWD/own/home/steam" > folders.expected
 MONARCH_STEAM="$PWD/steam" timeout -s KILL 120 "${QEMU:-qemu-aarch64-static}" ./monarch-run modules ./folders /home/steam > folders.actual 2> folders.errors || true

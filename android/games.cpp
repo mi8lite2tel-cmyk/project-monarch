@@ -134,7 +134,7 @@ void fromGame(int game) {
   }
   close(game);
   fprintf(stderr, "monarch: the game ended with code %d\n", code);
-  if (byItself && g_events.again && g_events.again(code)) {
+  if (byItself && g_events.again && g_events.again()) {
     if (g_events.ended) g_events.ended();  // before the next process writes its log over this one
     fprintf(stderr, "monarch: the game starts once more\n");
     lock.lock();

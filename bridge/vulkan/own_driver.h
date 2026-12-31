@@ -40,26 +40,41 @@ using MakeOutput = std::unique_ptr<Output> (*)(void* window, Shown);
 // The functions of `driver` and those for windows. Surfaces are made by vkCreateAndroidSurfaceKHR.
 PFN_vkGetInstanceProcAddr withWindows(PFN_vkGetInstanceProcAddr driver, MakeOutput);
 
-// Which driver is used. A driver that never got a picture on the screen in one run, for whatever reason, is not
-// used in the next one; then it is the turn of the other. One that did stays, until `version` changes.
+// Which driver, and how. If the game breaks off with one way, the next start takes the next one, and the app starts
+// it at once (anotherWayMayHelp). A way with which the game has ended well stays until there is a new version
+// of the app. A file remembers all that. Whether a picture is right nobody can tell: a black one counts too.
+struct Way {
+  bool own;           // the driver that the app brings along
+  const char* debug;  // for TU_DEBUG of Turnip, or null
+  bool layers;        // whether geometry shaders that the driver refuses are written anew
+  const char* name;
+};
+constexpr Way kWays[] = {
+    {true, "sysmem", true, "without tiles"},
+    {true, "sysmem,nolrz,noubwc,flushall,syncdraw", true, "without tiles, step by step"},
+    {false, nullptr, true, "with layers"},
+    {false, nullptr, false, "without layers"},
+};
+constexpr int kFirstOther = 2, kWayCount = 4;
+
 class Choice {
  public:
   Choice(std::string file, std::string version);
-  bool own() const { return own_; }
-  void shown();  // a picture is on the screen
-  void notOwn();  // it did not even start
-  void lost();    // the graphics processor stopped with it: pictures or not, the next time it is not used
+  int number() const { return way_; }
+  const Way& way() const { return kWays[way_]; }
+  void shown();   // a picture is on the screen
+  void notOwn();  // the driver of the app did not even start
+  void lost();    // the graphics processor stopped, pictures or not
 
  private:
-  void write(const char* driver, const char* result) const;
+  void write(const char* result) const;
   const std::string file_, version_;
-  bool own_ = true;
+  int way_ = 0;
   std::atomic<bool> shown_ = false;
 };
 
-// After the end of a program: whether the own driver was to blame and it is worth to start the program again, then
-// with the other driver. True only once.
-bool otherDriverMayHelp(const std::string& file, int code);
+// After the end of a program: whether it is worth to start it again, because it broke off and there is a way that has not been tried.
+bool anotherWayMayHelp(const std::string& file, bool broke);
 
 #ifdef __ANDROID__
 // Null if there is no such driver or it finds no Adreno that it knows. Calls `shown` for its first picture on the screen.

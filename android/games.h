@@ -20,7 +20,7 @@ struct Game {
 // game shall start once more, without a word to Steam, because it ended by itself and the next try has better prospects.
 struct GameEvents {
   void (*started)() = nullptr;
-  bool (*again)(int code) = nullptr;
+  bool (*again)() = nullptr;
   void (*ended)() = nullptr;
 };
 void attachGames(ANativeActivity*, ALooper*, GameEvents);

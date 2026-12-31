@@ -1,0 +1,36 @@
+# Controls on the glass for games in which the mouse turns the camera. `game` begins the ones of a game, by its
+# folder in steamapps/common; those without a name are for all others. Places and sizes are parts of the height of the screen,
+# negative ones count from the right or lower edge.
+# stick <x> <y> <radius>: W, A, S and D
+# button <word> <key of linux/input-event-codes.h, or m1 to m3 for the mouse> <x> <y> <radius>
+game
+stick 0.36 -0.32 0.18
+button Fire m1 -0.36 -0.36 0.10
+button Aim m3 -0.60 -0.18 0.07
+button Space 57 -0.15 -0.21 0.08
+button E 18 -0.15 -0.43 0.07
+button R 19 -0.15 -0.62 0.06
+button F 33 -0.36 -0.58 0.06
+button Ctrl 29 -0.38 -0.13 0.065
+button Shift 42 0.11 -0.62 0.065
+button Esc 1 -0.10 0.09 0.05
+button Tab 15 -0.23 0.09 0.05
+button 1 2 -0.36 0.09 0.05
+button 2 3 -0.49 0.09 0.05
+# Brick Rigs. On foot and in a vehicle the keys mean different things: Jump is the handbrake, Crouch the camera, Use gets out.
+game Brick Rigs
+stick 0.36 -0.32 0.18
+button Fire m1 -0.36 -0.36 0.10
+button Aim m3 -0.60 -0.18 0.07
+button Jump 57 -0.15 -0.21 0.08
+button Use 18 -0.15 -0.43 0.07
+button Reload 19 -0.15 -0.62 0.065
+button F 33 -0.36 -0.58 0.06
+button Item 47 -0.58 -0.42 0.06
+button Crouch 46 -0.38 -0.13 0.065
+button Run 42 0.11 -0.62 0.065
+button Menu 1 -0.10 0.09 0.05
+button Bag 15 -0.23 0.09 0.05
+button Map 50 -0.36 0.09 0.05
+button Car 24 -0.49 0.09 0.05
+button Reset 14 -0.62 0.09 0.05

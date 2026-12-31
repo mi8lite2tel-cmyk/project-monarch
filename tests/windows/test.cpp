@@ -107,33 +107,32 @@ void choices() {
   auto start = [&](const char* version, bool picture) {
     Choice c(file, version);
     if (picture) c.shown();
-    return c.own();
+    return c.number();
   };
-  expect(start("1 (a)", false), "the own driver first");
-  expect(!start("1 (a)", false), "it showed nothing: the other one");
-  expect(start("1 (a)", true), "neither did that: the own one again");
-  expect(start("1 (a)", false), "it stays if it has worked once");
-  expect(start("2 (b)", false) && !start("2 (b)", true) && !start("2 (b)", false), "the other one stays too");
-  expect(start("3 (c)", true), "a new version is a new chance");
-  {
-    Choice c(file, "4 (d)");
-    c.notOwn();
-    expect(!c.own(), "the own one does not start");
-    c.shown();
+  expect(start("1 (a)", false) == 0, "the own driver first");
+  expect(start("1 (a)", false) == 1, "it showed nothing: the next way");
+  expect(start("1 (a)", true) == 2 && start("1 (a)", false) == 2, "it stays if it has worked once");
+  expect(start("2 (b)", true) == 0, "a new version is a new chance");
+  for (int way = 1; way < kWayCount; way++) {
+    expect(anotherWayMayHelp(file, true) && !anotherWayMayHelp(file, true), "it broke off with pictures: once more, but only once");
+    expect(start("2 (b)", true) == way, "the next way");
   }
-  expect(!start("4 (d)", false), "so the other one stays");
-  expect(!otherDriverMayHelp(file, 139), "the other one was it already");
+  expect(!anotherWayMayHelp(file, true) && start("2 (b)", true) == kWayCount - 1, "the last one stays");
+  start("3 (c)", true);
+  expect(!anotherWayMayHelp(file, false) && !anotherWayMayHelp(file, true) && start("3 (c)", false) == 0, "it has ended well once: the way is not to blame");
   {
-    Choice c(file, "5 (e)");
-    c.shown();
-    expect(!otherDriverMayHelp(file, 139), "pictures came: the driver is not to blame");
+    Choice c(file, "3 (c)");
     c.lost();
     c.shown();
   }
-  expect(otherDriverMayHelp(file, 139) && !otherDriverMayHelp(file, 139), "the graphics processor was lost: once more, but only once");
-  expect(!start("5 (e)", true) && !start("5 (e)", false), "with the other one, from now on");
-  expect(start("6 (f)", false) && !otherDriverMayHelp(file, 0) && otherDriverMayHelp(file, 139), "it broke off without a picture");
-  expect(!start("6 (f)", false), "then the other one as well");
+  expect(anotherWayMayHelp(file, true) && start("3 (c)", false) == 1, "unless the graphics processor stops");
+  {
+    Choice c(file, "4 (d)");
+    c.notOwn();
+    expect(!c.way().own, "the own one does not start");
+    c.shown();
+  }
+  expect(start("4 (d)", false) == kFirstOther, "so the other one stays");
 }
 
 }  // namespace

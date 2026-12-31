@@ -95,7 +95,7 @@ std::string brokenLog(const std::string& path) {
 // Faults that a game may survive, or that say why it did not. With words: what the player reads about them.
 struct Fault { const char* sign; const char* words; };
 constexpr Fault kFaults[] = {
-    {"monarch: the graphics processor is lost", "The graphics chip stopped. The next start uses the other video driver."},
+    {"monarch: the graphics processor is lost", "The graphics chip stopped. The next start draws in another way."},
     {"monarch: the own video driver does not start", "Monarch's own video driver does not start; the one of the phone is used."},
     {" draws nothing, the game goes on", "The video driver refuses some shaders: parts of the picture are missing."},
     {"monarch: the driver refuses pipeline", nullptr},  // another form of the shader may do

@@ -23,6 +23,7 @@ work=$(mktemp -d); trap 'rm -r "$work"' EXIT
 
 mkdir -p "$work/apk/lib/arm64-v8a" "$work/apk/assets/game" "$work/res/mipmap"
 "$here/keyboard.py" "$work/apk/assets/game"
+"$here/controls.py" "$work/apk/assets/game"
 CXX=$cxx "$root/host/build.sh" "$work/apk/lib/arm64-v8a/libmonarch-host.so"
 set -- "$here"/*.cpp "$root"/steam/*.cpp "$root"/compiler/busy.cpp "$root"/runtime/*.cpp "$root"/host/paths.cpp "$root"/host/systemv.cpp "$root"/host/connections.cpp "$root"/bridge/x11/*.cpp "$root"/bridge/sound/host.cpp "$root"/bridge/gamepad/gamepad.cpp
 xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}

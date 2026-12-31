@@ -52,6 +52,8 @@ void rememberShader(VkShaderModule, const uint32_t* code, size_t words, std::vec
 bool callForPipelines(uint32_t function, const uint64_t* arguments, uint64_t& result);
 std::string pipelineName(uint64_t pipeline);  // made of its shaders, as in the log
 
+const char* callNow();  // the function of Vulkan that this thread is in, or null
+
 // ---- markers.cpp: at which command the graphics processor stopped
 
 // Asks for the extension that they need; false if there is none.

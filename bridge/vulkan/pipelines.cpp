@@ -50,6 +50,7 @@ std::string hex(uint32_t n) {
 
 // If the driver itself breaks off, the log shall say at which shaders.
 void onFault() {
+  if (const char* name = callNow()) fprintf(stderr, "monarch: in the middle of %s\n", name);
   if (const uint64_t m = g_making) fprintf(stderr, "monarch: the driver was making a pipeline of the shaders %08x %08x\n", uint32_t(m >> 32), uint32_t(m));
 }
 
@@ -286,7 +287,8 @@ VkResult makeGraphics(VkDevice device, VkPipelineCache cache, VkGraphicsPipeline
     bare.pStages = changed.data();
     return create(bare, VK_NULL_HANDLE);
   };
-  if (geometry) again = otherGeometry(device, stages, name, withStages);
+  static const char* const layers = getenv("MONARCH_VULKAN_LAYERS");
+  if (geometry && !(layers && *layers == '0')) again = otherGeometry(device, stages, name, withStages);
   if (again) again = otherWords(device, stages, name, withStages);
   if (!complete.empty()) {
     std::lock_guard lock(g_busy);

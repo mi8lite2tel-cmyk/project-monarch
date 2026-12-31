@@ -459,29 +459,44 @@ PFN_vkGetInstanceProcAddr withWindows(PFN_vkGetInstanceProcAddr driver, MakeOutp
   return instanceFunction;
 }
 
+static void remember(const std::string& file, int way, const char* result, const std::string& version) {
+  const std::string next = file + ".new";
+  std::ofstream(next) << way << ' ' << result << ' ' << version << '\n';
+  rename(next.c_str(), file.c_str());
+}
+static bool remembered(const std::string& file, int& way, std::string& result, std::string& version) {
+  std::ifstream in(file);
+  return in >> way >> result && std::getline(in >> std::ws, version) && way >= 0 && way < kWayCount;
+}
+
 Choice::Choice(std::string file, std::string version) : file_(std::move(file)), version_(std::move(version)) {
-  std::string driver, result, of;
-  if (std::ifstream in(file_); in >> driver >> result && std::getline(in >> std::ws, of) && of == version_) own_ = (driver == "own") == (result == "works");
-  shown_ = result == "works" && of == version_;  // known already
-  if (!shown_) write(own_ ? "own" : "other", "began");
+  int way;
+  std::string result, of;
+  const bool known = remembered(file_, way, result, of) && of == version_, good = known && (result == "works" || result == "good");
+  if (known) way_ = good ? way : (way + 1) % kWayCount;
+  shown_ = good;
+  if (!good) write("began");
 }
-void Choice::shown() { if (!shown_.exchange(true)) write(own_ ? "own" : "other", "works"); }
+void Choice::shown() { if (!shown_.exchange(true)) write("works"); }
 void Choice::notOwn() {
-  own_ = shown_ = false;
-  write("other", "began");
+  way_ = kFirstOther;
+  shown_ = false;
+  write("began");
 }
-void Choice::lost() { shown_ = true, write(own_ ? "own" : "other", "lost"); }
-bool otherDriverMayHelp(const std::string& file, int code) {
-  std::string driver, result, version;
-  if (std::ifstream in(file); !(in >> driver >> result && std::getline(in >> std::ws, version))) return false;
-  if (driver != "own" || !(result == "lost" || (result == "began" && code))) return false;
-  std::ofstream(file) << "own failed " << version << '\n';
+void Choice::lost() { shown_ = true, write("lost"); }
+void Choice::write(const char* result) const { remember(file_, way_, result, version_); }
+
+bool anotherWayMayHelp(const std::string& file, bool broke) {
+  int way;
+  std::string result, version;
+  if (!remembered(file, way, result, version)) return false;
+  if (!broke) {
+    if (result == "works") remember(file, way, "good", version);
+    return false;
+  }
+  if (result == "good" || result == "failed" || way + 1 == kWayCount) return false;
+  remember(file, way, "failed", version);
   return true;
-}
-void Choice::write(const char* driver, const char* result) const {
-  const std::string next = file_ + ".new";
-  std::ofstream(next) << driver << ' ' << result << ' ' << version_ << '\n';
-  rename(next.c_str(), file_.c_str());
 }
 
 }  // namespace monarch_vulkan

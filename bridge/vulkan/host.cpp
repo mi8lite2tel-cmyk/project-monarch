@@ -82,14 +82,16 @@ struct Driver {
     if (own && !access(own, R_OK) && notes && version) {
       static Choice choice(notes, version);
       auto shown = [] {
-        fprintf(stderr, "monarch: the first picture of %s video driver is on the screen\n", choice.own() ? "the own" : "the phone's");
+        fprintf(stderr, "monarch: the first picture of %s video driver is on the screen\n", choice.way().own ? "the own" : "the phone's");
         choice.shown();
       };
-      if (choice.own() && !(find = openOwnDriver(own, shown))) choice.notOwn();
+      if (choice.way().debug) setenv("TU_DEBUG", choice.way().debug, 1);
+      if (choice.way().own && !(find = openOwnDriver(own, shown))) choice.notOwn();
       if (!find) onFirstPicture = shown;
       onLost = [] { choice.lost(); };
       watched |= find != nullptr;
-      fprintf(stderr, "monarch: %s video driver\n", find ? "the own" : "the phone's");
+      setenv("MONARCH_VULKAN_LAYERS", choice.way().layers ? "1" : "0", 1);
+      fprintf(stderr, "monarch: %s video driver\nmonarch: way %d of %d to draw: %s\n", find ? "the own" : "the phone's", choice.number() + 1, kWayCount, choice.way().name);
     }
 #endif
     void* library = find ? nullptr : dlopen("libvulkan.so.1", RTLD_NOW);
@@ -118,6 +120,8 @@ Driver& driver() { static Driver d; return d; }
 
 // ---- functions of the program that the driver calls
 
+constexpr uint32_t kNoFunction = ~0u;
+thread_local uint32_t t_function = kNoFunction;  // that the program is in
 thread_local const uint64_t* t_arguments;  // of the call the program is in: its stack is free below
 
 struct Callback { uint64_t function; void* data; };
@@ -682,8 +686,11 @@ bool tellsOfLoss(uint32_t function) {
   return false;
 }
 
+const char* nameNow() { return t_function < kCommands ? kNames[t_function] : nullptr; }
+
 uint64_t onCall(uint32_t function, const uint64_t* a) {
   auto* outer = std::exchange(t_arguments, a);
+  const uint32_t before = std::exchange(t_function, function);
   uint64_t result;
   switch (function) {
     case k_vkCreateInstance: result = createInstance(a); break;
@@ -705,6 +712,7 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
   }
   if (reports()) reportError(function, result);
   t_arguments = outer;
+  t_function = before;
   return result;
 }
 
@@ -715,6 +723,7 @@ PFN_vkVoidFunction monarch_vulkan::driverFunction(uint32_t number) {
   if (!f) fail("the driver does not have Vulkan function", number);
   return f;
 }
+const char* monarch_vulkan::callNow() { return nameNow(); }
 
 namespace {
 

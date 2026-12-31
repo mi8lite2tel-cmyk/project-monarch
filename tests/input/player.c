@@ -85,7 +85,10 @@ int main(void) {
       case SDL_CONTROLLERBUTTONDOWN: printf("%s down\n", SDL_GameControllerGetStringForButton(e.cbutton.button)); break;
       case SDL_CONTROLLERBUTTONUP: printf("%s up\n", SDL_GameControllerGetStringForButton(e.cbutton.button)); break;
       case SDL_CONTROLLERAXISMOTION: printf("%s %d\n", SDL_GameControllerGetStringForAxis(e.caxis.axis), e.caxis.value); break;
-      case SDL_KEYDOWN: if (e.key.keysym.sym == SDLK_ESCAPE) *nowhere = 1;
+      case SDL_KEYUP: printf("%s up\n", SDL_GetKeyName(e.key.keysym.sym)); break;
+      case SDL_KEYDOWN:
+        if (e.key.keysym.sym == SDLK_ESCAPE) *nowhere = 1;
+        printf("%s down\n", SDL_GetKeyName(e.key.keysym.sym));
     }
     fflush(stdout);
   }

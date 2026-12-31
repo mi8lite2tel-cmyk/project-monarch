@@ -13,7 +13,7 @@ What works today, tested under QEMU:
 - OpenTTD 13.4 and all 75 libraries it loads, C library included, are recompiled from unmodified x86-64 files. After months of game time every savegame is byte-identical to the original's.
 - The recompiled OpenTTD opens its window on a virtual Linux screen through its own SDL2 and X11 libraries, recompiled too. It reacts to the mouse and the keyboard, and seven screenshots taken between clicks match the original's in every pixel.
 - No X server is needed: `monarch-run` has a small one inside. On it OpenTTD gives the same seven screenshots, and SuperTuxKart races with Vulkan. Sound goes through a small ALSA library of our own; a test tone arrives bit by bit.
-- The Android app unpacks the game, shows it on the whole screen and turns fingers into a mouse. On Linux, with a stand-in for the phone, you can start a new game in OpenTTD by tapping.
+- The Android app unpacks the game, shows it on the whole screen and turns fingers into a mouse. While a game from Steam turns its camera with the mouse, there are a stick and buttons on the glass; [`android/controls.txt`](android/controls.txt) says which for each game. On Linux, with a stand-in for the phone, you can start a new game in OpenTTD by tapping.
 - A Vulkan game survives losing its window, which is what Android does to an app the player leaves. It stands still without one and goes on in the next. Tried with `vkcube` and in the middle of a SuperTuxKart race.
 - The game finds an ordinary Xbox 360 gamepad, although Android hides device files from apps, and in a 3D game a finger turns the camera. Tried with a small SDL program, inside the app too. In SuperTuxKart the gamepad works in the menu and drives the kart.
 - A Vulkan bridge hands the calls of a recompiled program to the native ARM64 driver. A test picture matches the one of a native ARM64 program in every pixel, and the ready-made x86-64 program `vkcube` runs in a window.
@@ -140,7 +140,7 @@ The app can also be the Steam client. Its files may not be passed on, so the app
 MONARCHC=build/monarchc ANDROID_NDK=/path/to/ndk KEYSTORE=debug.keystore android/steam.sh libmonarchc.so steam-app monarch-steam.apk
 ```
 
-With `GPU_DRIVER=libmonarch-gpu.so` the app brings its own video driver for phones with an Adreno 6xx or 7xx, and goes back to the one of the phone if that shows nothing or the graphics processor stops. It is Turnip, built from the source of [Mesa](https://mesa3d.org) 26.0.3:
+With `GPU_DRIVER=libmonarch-gpu.so` the app brings its own video driver for phones with an Adreno 6xx or 7xx, and tries other ways to draw, at last with the one of the phone, if the game breaks off. It is Turnip, built from the source of [Mesa](https://mesa3d.org) 26.0.3:
 
 ```sh
 ANDROID_NDK=/path/to/ndk android/gpu/build.sh mesa-26.0.3 work libmonarch-gpu.so

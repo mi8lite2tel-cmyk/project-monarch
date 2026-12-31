@@ -122,8 +122,10 @@ void reportMarkers(const char* const* names) {
     const uint32_t size = uint32_t(c.all.size()), begun = std::min(uint32_t(g_numbers[c.slot * 2]), size), ended = std::min(uint32_t(g_numbers[c.slot * 2 + 1]), size);
     if (!begun || begun <= ended || ++lines > 12) continue;
     std::string what;
-    const uint32_t from = std::max(ended, begun > 24 ? begun - 24 : 0);
-    for (uint32_t n = from; n < begun; n++) {
+    // Those before may have left something behind that the next one stumbles over.
+    for (uint32_t n = begun > 24 ? begun - 24 : 0; n < std::min(size, begun + 4); n++) {
+      if (n == ended) what += " [ended]";
+      if (n == begun) what += " [begun]";
       what += std::string(" ") + (names[c.all[n].first] + 5);  // without vkCmd
       if (c.all[n].second) what += "(" + pipelineName(c.all[n].second) + ")";
     }

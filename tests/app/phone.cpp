@@ -3,11 +3,13 @@
 // file and fingers come from a pipe (tests/common/screen.py knows both).
 // Usage: phone <folder with assets> <folder for the app> <width> <height> <text at the end of the log>
 #include <android/asset_manager.h>
+#include <android/hardware_buffer.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <android/surface_control.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -132,6 +134,48 @@ int32_t ANativeWindow_unlockAndPost(ANativeWindow* w) {
   __atomic_fetch_add(&w->file[2], 1, __ATOMIC_SEQ_CST);
   w->locked = false;
   return 0;
+}
+
+// ---- layers over the window: what is on them is told, not shown
+
+struct AHardwareBuffer { AHardwareBuffer_Desc is; std::vector<uint32_t> pixels; bool locked; };
+int AHardwareBuffer_allocate(const AHardwareBuffer_Desc* want, AHardwareBuffer** b) {
+  *b = new AHardwareBuffer{*want, {}, false};
+  (*b)->is.stride = want->width + 16;  // as on the phone: a line is longer than the picture is wide
+  (*b)->pixels.resize(size_t((*b)->is.stride) * want->height);
+  return 0;
+}
+void AHardwareBuffer_release(AHardwareBuffer* b) { delete b; }
+void AHardwareBuffer_describe(const AHardwareBuffer* b, AHardwareBuffer_Desc* is) { *is = b->is; }
+int AHardwareBuffer_lock(AHardwareBuffer* b, uint64_t, int32_t, const ARect*, void** at) {
+  if (std::exchange(b->locked, true)) abort();
+  return *at = b->pixels.data(), 0;
+}
+int AHardwareBuffer_unlock(AHardwareBuffer* b, int32_t* done) {
+  if (!std::exchange(b->locked, false)) abort();
+  return *done = -1, 0;
+}
+struct ASurfaceControl { std::string name; int painted; bool shown; ARect at; };
+struct ASurfaceTransaction { std::map<ASurfaceControl*, ASurfaceControl> next; };
+static ASurfaceControl& next(ASurfaceTransaction* t, ASurfaceControl* c) { return t->next.try_emplace(c, *c).first->second; }
+ASurfaceControl* ASurfaceControl_createFromWindow(ANativeWindow*, const char* name) { return new ASurfaceControl{name, 0, false, {}}; }
+void ASurfaceControl_release(ASurfaceControl* c) { delete c; }
+ASurfaceTransaction* ASurfaceTransaction_create() { return new ASurfaceTransaction; }
+void ASurfaceTransaction_delete(ASurfaceTransaction* t) { delete t; }
+void ASurfaceTransaction_reparent(ASurfaceTransaction* t, ASurfaceControl* c, ASurfaceControl* parent) { if (!parent) next(t, c).shown = false; }
+void ASurfaceTransaction_setBuffer(ASurfaceTransaction* t, ASurfaceControl* c, AHardwareBuffer* b, int) {
+  int& painted = next(t, c).painted = 0;
+  for (uint32_t y = 0; y < b->is.height; y++) for (uint32_t x = 0; x < b->is.width; x++) painted += b->pixels[y * b->is.stride + x] >> 24 != 0;
+}
+void ASurfaceTransaction_setBufferTransparency(ASurfaceTransaction*, ASurfaceControl*, ASurfaceTransactionTransparency) {}
+void ASurfaceTransaction_setGeometry(ASurfaceTransaction* t, ASurfaceControl* c, const ARect&, const ARect& to, int32_t) { next(t, c).at = to; }
+void ASurfaceTransaction_setZOrder(ASurfaceTransaction*, ASurfaceControl*, int32_t) {}
+void ASurfaceTransaction_setVisibility(ASurfaceTransaction* t, ASurfaceControl* c, ASurfaceTransactionVisibility v) { next(t, c).shown = v == ASURFACE_TRANSACTION_VISIBILITY_SHOW; }
+void ASurfaceTransaction_apply(ASurfaceTransaction* t) {
+  for (auto& [c, n] : t->next) {
+    *c = n;
+    fprintf(stderr, "layer %s: %s, %s, from %d %d to %d %d\n", n.name.c_str(), n.shown ? "shown" : "hidden", n.painted ? "painted" : "empty", n.at.left, n.at.top, n.at.right, n.at.bottom);
+  }
 }
 
 // ---- files of the app
