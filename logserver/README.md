@@ -32,6 +32,10 @@ Errors are `{"error": "..."}`: 400 not a log, 413 too long, 415 other packing. S
 
 The app must take out what says whose log it is **before** it sends: the server stores what it gets.
 
+## Read without the key
+
+Who can use the Cloudflare account needs no `READ_KEY`: `read.py list`, `read.py get <id>` and `read.py delete <id>` ask Cloudflare's own API. While no `READ_KEY` is set, the server itself gives no logs out.
+
 ## Test
 
 `npm install && npm test` runs the server on this computer.
