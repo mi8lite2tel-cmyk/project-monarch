@@ -1,0 +1,10 @@
+#version 450
+// Writes every pixel of one level of a texture into a buffer.
+layout(local_size_x = 1) in;
+layout(binding = 0) uniform sampler2DArray picture;
+layout(binding = 1) buffer Out { vec4 pixels[]; };
+layout(push_constant) uniform Place { int level, start; };
+void main() {
+  ivec3 at = ivec3(gl_GlobalInvocationID), size = textureSize(picture, level);
+  pixels[start + (at.z * size.y + at.y) * size.x + at.x] = texelFetch(picture, at, level);
+}

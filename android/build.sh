@@ -27,7 +27,7 @@ xml=${VULKAN_XML:-/usr/share/vulkan/registry/vk.xml}
 if [ -e "$xml" ]; then
   "$root/bridge/vulkan/generate.py" "$xml" "$work"
   mkdir "$work/include"; ln -s "${VULKAN_INCLUDE:-/usr/include}"/vulkan "${VULKAN_INCLUDE:-/usr/include}"/vk_video "$work/include"
-  set -- "$@" "$root/bridge/vulkan/host.cpp" -I"$work" -I"$work/include"
+  set -- "$@" "$root"/bridge/vulkan/*.cpp -I"$work" -I"$work/include"
 fi
 # The number grows with every commit; the "+" stands for changes that are in none.
 number=$(git -C "$root" rev-list --count HEAD 2> /dev/null || echo 1)

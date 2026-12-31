@@ -5,8 +5,6 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #endif
-#define VK_NO_PROTOTYPES
-#include <vulkan/vulkan_core.h>
 
 #include <algorithm>
 #include <atomic>
@@ -24,8 +22,10 @@
 
 #include "../../runtime/internal.h"
 #include "../x11/server.h"
+#include "driver.h"
 
 using namespace monarch_runtime;
+using namespace monarch_vulkan;
 
 namespace {
 
@@ -138,6 +138,34 @@ template <class Info> uint64_t createWithCallback(uint32_t function, const uint6
 
 const bool g_report = getenv("MONARCH_VULKAN_REPORT");
 
+// The formats that games for PCs take for granted, and what they do with them.
+void reportFormats(VkPhysicalDevice device) {
+#define FORMAT(name) {#name, VK_FORMAT_##name}
+  struct Name { const char* name; VkFormat format; };
+  static constexpr Name kPictures[] = {FORMAT(R8_UNORM), FORMAT(R8G8_UNORM), FORMAT(R8G8B8A8_UNORM), FORMAT(R8G8B8A8_SRGB), FORMAT(B8G8R8A8_UNORM), FORMAT(B8G8R8A8_SRGB), FORMAT(R16_UNORM), FORMAT(R16G16_UNORM),
+      FORMAT(R16G16B16A16_UNORM), FORMAT(R16_SFLOAT), FORMAT(R16G16_SFLOAT), FORMAT(R16G16B16A16_SFLOAT), FORMAT(B10G11R11_UFLOAT_PACK32), FORMAT(A2B10G10R10_UNORM_PACK32)};
+  static constexpr Name kWritten[] = {FORMAT(R8_UNORM), FORMAT(R8G8_UNORM), FORMAT(R8G8B8A8_UNORM), FORMAT(B8G8R8A8_UNORM), FORMAT(R16_SFLOAT), FORMAT(R16G16_SFLOAT), FORMAT(R16G16B16A16_SFLOAT), FORMAT(R32_SFLOAT),
+      FORMAT(R32G32_SFLOAT), FORMAT(R32G32B32A32_SFLOAT), FORMAT(R16_UINT), FORMAT(R32_UINT), FORMAT(R32G32_UINT), FORMAT(R32G32B32A32_UINT), FORMAT(B10G11R11_UFLOAT_PACK32), FORMAT(A2B10G10R10_UNORM_PACK32)};
+  static constexpr Name kDepth[] = {FORMAT(D16_UNORM), FORMAT(X8_D24_UNORM_PACK32), FORMAT(D32_SFLOAT), FORMAT(D24_UNORM_S8_UINT), FORMAT(D32_SFLOAT_S8_UINT)};
+  static constexpr Name kPacked[] = {FORMAT(BC1_RGBA_UNORM_BLOCK), FORMAT(BC3_UNORM_BLOCK), FORMAT(BC4_UNORM_BLOCK), FORMAT(BC5_UNORM_BLOCK), FORMAT(BC6H_UFLOAT_BLOCK), FORMAT(BC7_UNORM_BLOCK), FORMAT(ETC2_R8G8B8_UNORM_BLOCK),
+      FORMAT(EAC_R11G11_UNORM_BLOCK), FORMAT(ASTC_4x4_UNORM_BLOCK), FORMAT(ASTC_4x4_SFLOAT_BLOCK)};
+#undef FORMAT
+  auto without = [&](const char* what, auto& formats, VkFormatFeatureFlags needed) {
+    fprintf(stderr, "monarch: formats not %s:", what);
+    for (auto& f : formats) {
+      VkFormatProperties p;
+      reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(driverFunction(k_vkGetPhysicalDeviceFormatProperties))(device, f.format, &p);
+      if ((p.optimalTilingFeatures & needed) != needed) fprintf(stderr, " %s", f.name);
+    }
+    fprintf(stderr, "\n");
+  };
+  without("read with a filter", kPictures, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+  without("drawn to", kPictures, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
+  without("written by shaders", kWritten, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+  without("used for depth", kDepth, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+  without("read compressed", kPacked, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+}
+
 void reportDevices(VkInstance instance) {
   auto get = [&](const char* name) { return driver().find(instance, name); };
   VkPhysicalDevice devices[4];
@@ -158,7 +186,16 @@ void reportDevices(VkInstance instance) {
     list(devices[i], nullptr, &n, extensions.data());
     fprintf(stderr, "\nmonarch: it has:");
     for (auto& e : extensions) fprintf(stderr, " %s", e.extensionName);
+    const VkPhysicalDeviceLimits& l = p.limits;
+    fprintf(stderr, "\nmonarch: its limits: %u sets, %u samplers, %u textures and %u images of a stage, %u resources, %u bytes of constants, uniform buffers of %u bytes, storage buffers from every %u bytes\n", l.maxBoundDescriptorSets,
+            l.maxPerStageDescriptorSamplers, l.maxPerStageDescriptorSampledImages, l.maxPerStageDescriptorStorageImages, l.maxPerStageResources, l.maxPushConstantsSize, l.maxUniformBufferRange, unsigned(l.minStorageBufferOffsetAlignment));
+    VkPhysicalDeviceMemoryProperties memory;
+    reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(get("vkGetPhysicalDeviceMemoryProperties"))(devices[i], &memory);
+    fprintf(stderr, "monarch: its memory:");
+    for (uint32_t h = 0; h < memory.memoryHeapCount; h++) fprintf(stderr, " %llu MB", static_cast<unsigned long long>(memory.memoryHeaps[h].size >> 20));
+    for (uint32_t t = 0; t < memory.memoryTypeCount; t++) fprintf(stderr, " %u:%x", memory.memoryTypes[t].heapIndex, memory.memoryTypes[t].propertyFlags);
     fprintf(stderr, "\n");
+    reportFormats(devices[i]);
   }
 }
 
@@ -175,18 +212,11 @@ void reportError(uint32_t function, uint64_t result) {
 
 uint64_t createInstance(const uint64_t* a) {
   VkInstanceCreateInfo info = *take<const VkInstanceCreateInfo*>(a[0]);
-  std::vector<std::unique_ptr<uint64_t[]>> copies;
-  auto* last = reinterpret_cast<VkBaseOutStructure*>(&info);
-  for (auto* p = static_cast<const VkBaseInStructure*>(info.pNext); p; p = p->pNext) {
-    size_t size = chainedSize(p->sType);
-    if (!size) break;  // unknown to this bridge: the rest stays as it is
-    auto* copy = reinterpret_cast<VkBaseOutStructure*>(copies.emplace_back(new uint64_t[(size + 7) / 8]).get());
-    memcpy(copy, p, size);
-    if (p->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT) redirect(*reinterpret_cast<VkDebugUtilsMessengerCreateInfoEXT*>(copy));
-    if (p->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT) redirect(*reinterpret_cast<VkDebugReportCallbackCreateInfoEXT*>(copy));
-    last->pNext = copy;
-    last = copy;
-  }
+  Chain chain;
+  info.pNext = chain.copy(info.pNext, [](VkBaseOutStructure* s) {
+    if (s->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT) redirect(*reinterpret_cast<VkDebugUtilsMessengerCreateInfoEXT*>(s));
+    if (s->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT) redirect(*reinterpret_cast<VkDebugReportCallbackCreateInfoEXT*>(s));
+  });
   std::vector<const char*> extensions;
   bool windows = false;
   for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
@@ -206,6 +236,7 @@ uint64_t createInstance(const uint64_t* a) {
     driver().learn(made);
     static std::atomic<bool> told = false;
     if (g_report && !told.exchange(true)) reportDevices(made);
+    lookForTextures(made);
   }
   return result;
 }
@@ -531,12 +562,23 @@ uint64_t onCall(uint32_t function, const uint64_t* a) {
     default:
       PFN_vkVoidFunction f = function < kCommands ? driver().functions[function].load(std::memory_order_relaxed) : nullptr;
       if (!f) fail("the driver does not have Vulkan function", function);
+      if (callForTextures(function, a, result)) break;
       result = ownScreen() ? callForScreen(function, f, a) : callDriver(function, f, a);
   }
   if (g_report) reportError(function, result);
   t_arguments = outer;
   return result;
 }
+
+}  // namespace
+
+PFN_vkVoidFunction monarch_vulkan::driverFunction(uint32_t number) {
+  PFN_vkVoidFunction f = driver().functions[number].load(std::memory_order_relaxed);
+  if (!f) fail("the driver does not have Vulkan function", number);
+  return f;
+}
+
+namespace {
 
 const bool g_registered = (g_bridges[kVulkanBridge] = onCall, true);
 

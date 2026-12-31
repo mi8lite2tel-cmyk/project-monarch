@@ -5,8 +5,9 @@ Usage: generate.py <vk.xml> <output dir>
 
 commands.guest.inc: every function as x86-64 code. It puts the arguments into an
 array and hands it to the runtime with the number of the function.
+commands.numbers.inc: the numbers of the functions for the ARM64 side.
 commands.host.inc: takes the arguments out again and calls the ARM64 driver.
-Both files must come from the same run: they agree on the numbers of the functions.
+All files must come from the same run: they agree on the numbers of the functions.
 """
 import os
 import sys
@@ -14,6 +15,7 @@ import xml.etree.ElementTree as ElementTree
 import zlib
 
 
+CHANGED = {"VkInstanceCreateInfo", "VkDeviceCreateInfo", "VkImageCreateInfo", "VkPhysicalDeviceImageFormatInfo2"}  # copied by the bridge with all that hangs on them
 BY_HAND = ("vkGetInstanceProcAddr", "vkGetDeviceProcAddr")  # written out in guest.c
 
 
@@ -23,7 +25,7 @@ def usable(element, attribute):
 
 def read(path):
     """[(name, return type, [(declaration, type, name)])] for all functions of vulkan_core.h, and the
-    structures that may hang on VkInstanceCreateInfo: [(name, structure type)], and the names in
+    structures that may hang on those in CHANGED: [(name, structure type)], and the names in
     VkPhysicalDeviceFeatures."""
     root = ElementTree.parse(path).getroot()
     everything = {}
@@ -43,10 +45,10 @@ def read(path):
     for name in names:
         c = everything[name]
         commands.append((name, *(everything[c] if isinstance(c, str) else c)))
-    known = {t.get("name") for g in groups for r in g.findall("require") for t in r.findall("type")}
+    known = {t.get("name") for g in groups for r in g.findall("require") if usable(r, "api") for t in r.findall("type")}
     chained = []
     for t in root.findall("types/type"):
-        if t.get("name") in known and "VkInstanceCreateInfo" in t.get("structextends", "").split(","):
+        if t.get("name") in known and not t.get("alias") and CHANGED & set(t.get("structextends", "").split(",")):
             kind = next(m.get("values") for m in t.findall("member") if m.get("values"))
             chained.append((t.get("name"), kind))
     features = next(t for t in root.findall("types/type") if t.get("name") == "VkPhysicalDeviceFeatures")
@@ -68,16 +70,17 @@ def main():
         guest.append(f"EXPORT {result} VKAPI_CALL {name}({', '.join(d for d, _, _ in arguments)}) {{ {send if result == 'void' else f'return ({result}){send}'}; }}\n")
     guest.append("static const Function functions[COMMANDS] = {\n" + "".join(f"  (Function){n},\n" for n, _, _ in commands) + "};\n")
 
-    host = [note, f"enum : uint32_t {{ kCommands = {len(commands)}, kCheckNumber = {check}u }};\n"]
+    numbers = [note, f"enum : uint32_t {{ kCommands = {len(commands)}, kCheckNumber = {check}u }};\n"]
+    numbers.append("enum : uint32_t {\n" + "".join(f"  k_{n} = {i},\n" for i, (n, _, _) in enumerate(commands)) + "};\n")
+    numbers.append("inline size_t chainedSize(VkStructureType type) {\n  switch (type) {\n" + "".join(f"    case {k}: return sizeof({n});\n" for n, k in chained) + "    default: return 0;\n  }\n}\n")
+    host = [note]
     host.append("const char* const kNames[kCommands] = {\n" + "".join(f'  "{n}",\n' for n, _, _ in commands) + "};\n")
     host.append("const char* const kFeatures[] = {" + ", ".join(f'"{f}"' for f in features) + "};\n")
-    host.append("enum : uint32_t {\n" + "".join(f"  k_{n} = {i},\n" for i, (n, _, _) in enumerate(commands)) + "};\n")
-    host.append("size_t chainedSize(VkStructureType type) {\n  switch (type) {\n" + "".join(f"    case {k}: return sizeof({n});\n" for n, k in chained) + "    default: return 0;\n  }\n}\n")
     host.append("uint64_t callDriver(uint32_t function, PFN_vkVoidFunction f, const uint64_t* a) {\n  switch (function) {\n")
     host.append("".join(f"    case k_{n}: return call(reinterpret_cast<PFN_{n}>(f), a);\n" for n, _, _ in commands) + "    default: return 0;\n  }\n}\n")
 
     os.makedirs(sys.argv[2], exist_ok=True)
-    for name, text in (("commands.guest.inc", guest), ("commands.host.inc", host)):
+    for name, text in (("commands.guest.inc", guest), ("commands.numbers.inc", numbers), ("commands.host.inc", host)):
         with open(os.path.join(sys.argv[2], name), "w") as f:
             f.writelines(text)
 
