@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Ошибки Monarch</title>
+<link rel="stylesheet" href="/page.css">
+<main>
+  <h1>Ошибки Monarch</h1>
+  <form id="enter" hidden>
+    <label for="password">Пароль</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button>Войти</button>
+    <p id="wrong" class="wrong" role="alert"></p>
+  </form>
+  <section id="board" hidden>
+    <p class="bar"><span id="state" role="status"></span> <button id="again">Обновить</button> <button id="leave">Выйти</button></p>
+    <div id="logs"></div>
+  </section>
+</main>
+<script type="module" src="/page.js"></script>
+</html>

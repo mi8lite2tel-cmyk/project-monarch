@@ -56,7 +56,7 @@ test("what is not a log is refused", async () => {
   assert.equal((await send(log, { "content-encoding": "br" })).status, 415);
   assert.equal((await send(log, { "x-monarch-kind": "other" })).status, 400);
   assert.equal((await send(log + "x".repeat(4 << 20))).status, 413);
-  assert.equal((await ask("/")).status, 404);
+  assert.equal((await ask("/other")).status, 404);
   assert.equal((await ask("/v1/logs", { method: "PUT", body: log })).status, 405);
 });
 
@@ -64,4 +64,19 @@ test("one phone cannot flood the server", async () => {
   const codes = [];
   for (let i = 0; i < 12; i++) codes.push((await send(log, { "cf-connecting-ip": "10.1.1.1" })).status);
   assert.deepEqual(codes, [...Array(10).fill(201), 429, 429]);
+});
+
+test("nobody can guess the key fast", async () => {
+  const guess = async (word) => (await ask("/v1/logs", { headers: { authorization: `Bearer ${word}`, "cf-connecting-ip": "10.2.2.2" } })).status;
+  const codes = [];
+  for (let i = 0; i < 12; i++) codes.push(await guess("wrong"));
+  assert.deepEqual(codes, [...Array(10).fill(401), 429, 429]);
+  assert.equal(await guess(key), 200);
+});
+
+test("the page comes with its rules", async () => {
+  const page = await ask("/");
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy"), /default-src 'none'/);
+  assert.equal((await send(log, { "x-monarch-kind": "problem" })).status, 201);
 });
