@@ -6,7 +6,7 @@ const kVulkan = {
   "-1000001004": [0, "Окно игры изменилось", "Так бывает после возврата в игру. Окно создаётся заново."],
   "1000001003": [0, "Окно игры изменилось", "Так бывает после поворота или возврата в игру."],
   "-1000000000": [2, "Видеодрайвер потерял окно игры", "Рисовать больше некуда."],
-  "-4": [2, "Видеодрайвер перестал отвечать", "После этого игра не может рисовать."],
+  "-4": [2, "Видеочип перестал отвечать", "После этого игра не может рисовать. Строки command buffer говорят, чем он был занят."],
   "-1": [1, "Не хватило памяти", "Видеодрайвер не получил обычную память."],
   "-2": [1, "Не хватило видеопамяти", "Видеодрайвер не получил память для картинки."],
 };
@@ -19,6 +19,10 @@ const kRules = [
   [/^(?:LowLevelFatalError|Fatal error)/, 2, "Игра сама остановилась из-за ошибки", "Причина обычно в соседней строке лога."],
   [/^monarch: the game needs (.*), and Monarch does not know/, 2, "Не хватает библиотеки", "Игре нужен файл, который Monarch не умеет скачать сам."],
   [/^monarch: (?:the game's window did not open|cannot open the game's window|no pictures of .*)/, 2, "Окно игры не открылось", "Картинки не будет."],
+  [/^monarch: (?:the graphics processor is lost|command buffer \d+: |the driver has no markers)/, 2, ...kVulkan["-4"].slice(1)],
+  [/^monarch: it was not translated: (.*)/, 1, "Часть игры не удалось перевести", "Причина написана в самой строке."],
+  [/^monarch: the video driver says: (.*)/, 1, "Замечание видеодрайвера", "Драйвер сам написал, что ему не понравилось."],
+  [/^monarch: the game starts once more/, 0, "Игра запущена ещё раз", "После сбоя видеочипа Monarch пробует драйвер телефона."],
   [/^monarch: the own video driver does not start: (.*)/, 1, "Свой видеодрайвер не запустился", "В этом случае работает заводской."],
   [/^monarch: the driver refuses pipeline (\S+) with/, 1, "Видеодрайвер отказался от части графики", "Драйвер телефона не принял способ рисования, который просит игра."],
   [/^monarch: pipeline (\S+) draws nothing/, 1, "Часть картинки не рисуется", "Игра идёт дальше, но какие-то предметы или эффекты не видны."],
@@ -34,11 +38,17 @@ export function problemsOf(text) {
   const add = (level, title, what, name, line) => {
     const one = found.get(title) ?? { level, title, what, names: new Set(), lines: [] };
     one.level = Math.max(one.level, level);
-    one.names.add(name ?? line);
+    if (name) one.names.add(name);
     if (one.lines.length < 20) one.lines.push(line);
     found.set(title, one);
   };
+  const repaired = new Set(Array.from(text.matchAll(/^monarch: pipeline (\S+): the driver takes it/gm), (m) => m[1]));
   for (const line of text.split("\n")) {
+    const refused = line.match(/^monarch: the driver refuses pipeline (\S+) with/)?.[1];
+    if (repaired.has(refused)) {
+      add(0, "Графика исправлена на ходу", "Драйвер отказался, Monarch переделал шейдер, и драйвер его принял.", refused, line);
+      continue;
+    }
     const ended = line.match(/^monarch: the game ended with code (\d+)/);
     if (ended && ended[1] !== "0") add(2, "Игра закрылась с ошибкой", "Игра сама сообщила, что что-то не так.", ended[1], line);
     const vulkan = line.match(/^monarch: (vk\w+) says (-?\d+)/) ?? line.match(/(vk\w+)\(.*\) failed, VkResult=(-?\d+)/);  // the second is Unreal Engine
@@ -48,7 +58,7 @@ export function problemsOf(text) {
       if (match) add(level, title, what, match[1], line);
     }
   }
-  return [...found.values()].map(({ names, ...rest }) => ({ ...rest, cases: names.size })).sort((a, b) => b.level - a.level);
+  return [...found.values()].map(({ names, ...rest }) => ({ ...rest, cases: Math.max(names.size, 1) })).sort((a, b) => b.level - a.level);
 }
 
 /** What the log is about: {game, driver, ending}. */

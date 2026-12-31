@@ -31,3 +31,11 @@ test("the summary names the game and its end", () => {
   assert.deepEqual(summaryOf(log, "manual"), { game: "Brick Rigs", driver: "Adreno (TM) 660", ending: "закрылась нормально" });
   assert.equal(summaryOf("monarch: build 86\n", "crash").ending, "оборвалась");
 });
+
+test("a repaired shader is no fault, a lost graphics chip is one", () => {
+  const refused = "monarch: the driver refuses pipeline a-b-c with -13: x\n";
+  assert.equal(problemsOf(refused)[0].level, 1);
+  assert.deepEqual(problemsOf(refused + "monarch: pipeline a-b-c: the driver takes it with a plain geometry shader\n").map((p) => p.level), [0]);
+  const lost = problemsOf("monarch: the graphics processor is lost, says vkQueueSubmit\nmonarch: command buffer 3: 9 commands, 4 have ended, 5 have begun: draw\nmonarch: vkQueueSubmit says -4\n");
+  assert.deepEqual(lost.map((p) => [p.level, p.lines.length]), [[2, 3]]);
+});
