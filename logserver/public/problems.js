@@ -23,6 +23,7 @@ const kRules = [
   [/^monarch: (?:the graphics processor is lost|command buffer \d+: |the driver has no markers)/, 2, ...kVulkan["-4"].slice(1)],
   [/^monarch: it was not translated: (.*)/, 1, "Часть игры не удалось перевести", "Причина написана в самой строке."],
   [/^monarch: the video driver says: (.*)/, 1, "Замечание видеодрайвера", "Драйвер сам написал, что ему не понравилось."],
+  [/^monarch: (?:9[5-9]|100) of 100 points of the picture are black/, 1, "Экран чёрный", "Игра рисует, но на картинке почти ничего нет. Во время загрузки это нормально."],
   [/^monarch: the game starts once more/, 0, "Игра запущена ещё раз", "После сбоя видеочипа Monarch пробует рисовать другим способом."],
   [/^monarch: in the middle of (\S+)/, 2, "Игра вылетела внутри видеодрайвера", "В строке названа функция Vulkan, во время которой это случилось."],
   [/^monarch: (?:Android gives no place|no memory) for the controls/, 1, "На экране нет кнопок управления", "Android не дал для них места или памяти."],
@@ -78,11 +79,13 @@ export function summaryOf(text, kind) {
   const code = part.match(/^monarch: the game ended with code (\d+)/m)?.[1];
   const way = part.match(/^monarch: way (\d+ of \d+) to draw: (.*)$/m);
   // The newest end stands first. A game that the player has swiped away did not break off.
-  const swiped = /^monarch: how the app ended[^:]*: \[ApplicationExitInfo\([^)]*:game reason=10 [^=]*=21 .*?due to SwipeUpClean/m.test(text) && !/^(monarch: signal|Signal) \d+/m.test(part);
+  const swiped = /^monarch: how the app ended[^:]*: \[ApplicationExitInfo\([^)]*:game reason=10 [^=]*=21 .*?due to SwipeUpClean|^monarch: closed by hand/m.test(text) && !/^(monarch: signal|Signal) \d+/m.test(part);
+  const speeds = Array.from(part.matchAll(/^monarch: ([\d.]+) pictures a second/gm), (m) => Math.round(m[1])).sort((a, b) => a - b);
+  const speed = speeds.length && `обычно ${speeds[speeds.length >> 1]} кадров в секунду`;
   const driver = part.match(/^monarch: Vulkan \S+ on (.*), driver/m)?.[1] ?? "";
   return {
     game: path.match(/\/common\/([^/]+)/)?.[1] ?? path.split("/").pop(),
-    driver: [driver, way && `способ рисования ${way[1].replace("of", "из")} (${kWays[way[2]] ?? way[2]})`].filter(Boolean).join(", "),
+    driver: [driver, way && `способ рисования ${way[1].replace("of", "из")} (${kWays[way[2]] ?? way[2]})`, speed].filter(Boolean).join(", "),
     ending: code === "0" ? "закрылась нормально" : code ? `закрылась с кодом ${code}` : swiped ? "приложение смахнули" : kind === "crash" || /^(monarch: signal|Signal) \d+/m.test(part) ? "оборвалась" : "",
   };
 }

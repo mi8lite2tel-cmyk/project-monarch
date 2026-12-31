@@ -52,3 +52,10 @@ test("a game that was swiped away did not break off", () => {
   assert.equal(summaryOf(end, "crash").ending, "приложение смахнули");
   assert.equal(summaryOf("monarch: signal 11, address 0x3\n" + end, "crash").ending, "оборвалась");
 });
+
+test("speed is no fault, a black screen is one", () => {
+  const run = "monarch: Vulkan 1.3.335 on Turnip, driver 1\nmonarch: 12 pictures a second, the longest took 90 ms\nmonarch: 31 pictures a second, the longest took 90 ms\nmonarch: 30 pictures a second, the longest took 90 ms\nmonarch: 40 of 100 points of the picture are black\nmonarch: closed by hand\n";
+  assert.deepEqual(problemsOf(run), []);
+  assert.deepEqual(summaryOf(run, "problem"), { game: "", driver: "Turnip, обычно 30 кадров в секунду", ending: "приложение смахнули" });
+  assert.equal(problemsOf("monarch: 100 of 100 points of the picture are black\n")[0].level, 1);
+});
