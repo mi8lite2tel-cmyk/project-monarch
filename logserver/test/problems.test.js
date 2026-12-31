@@ -46,3 +46,9 @@ test("the way to draw is no fault, a crash inside the driver is one", () => {
   assert.equal(summaryOf(way, "crash").driver, "Turnip, способ рисования 2 из 4 (без плиток, по шагам)");
   assert.deepEqual(problemsOf("monarch: signal 11, address 0x20\nmonarch: in the middle of vkCmdDraw\n").map((p) => p.level), [2, 2]);
 });
+
+test("a game that was swiped away did not break off", () => {
+  const end = "monarch: how the app ended: [ApplicationExitInfo(timestamp=12/31/26, 7:04PM pid=1 process=a.b:game reason=10 (USER REQUESTED) subreason=21 (FORCE STOP) description=stop a.b due to SwipeUpClean state=empty)\n";
+  assert.equal(summaryOf(end, "crash").ending, "приложение смахнули");
+  assert.equal(summaryOf("monarch: signal 11, address 0x3\n" + end, "crash").ending, "оборвалась");
+});

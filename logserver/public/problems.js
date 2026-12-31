@@ -17,6 +17,7 @@ const kRules = [
   [/^monarch: (signal \d+), /, 2, "Игра вылетела", "Код игры или Monarch обратился туда, куда нельзя, или игра остановила себя сама."],
   [/^Signal (\d+) caught/, 2, "Игра вылетела", "Код игры или Monarch обратился туда, куда нельзя, или игра остановила себя сама."],
   [/^(?:LowLevelFatalError|Fatal error)/, 2, "Игра сама остановилась из-за ошибки", "Причина обычно в соседней строке лога."],
+  [/^GameThread timed out waiting for RenderThread/, 2, "Игра решила, что рисование зависло", "Она ждала картинку 60 секунд и закрыла себя. Так бывает, если её надолго свернули."],
   [/^monarch: the game needs (.*), and Monarch does not know/, 2, "Не хватает библиотеки", "Игре нужен файл, который Monarch не умеет скачать сам."],
   [/^monarch: (?:the game's window did not open|cannot open the game's window|no pictures of .*)/, 2, "Окно игры не открылось", "Картинки не будет."],
   [/^monarch: (?:the graphics processor is lost|command buffer \d+: |the driver has no markers)/, 2, ...kVulkan["-4"].slice(1)],
@@ -76,10 +77,12 @@ export function summaryOf(text, kind) {
   const path = part.match(/^monarch: the game is (.*)$/m)?.[1] ?? "";
   const code = part.match(/^monarch: the game ended with code (\d+)/m)?.[1];
   const way = part.match(/^monarch: way (\d+ of \d+) to draw: (.*)$/m);
+  // The newest end stands first. A game that the player has swiped away did not break off.
+  const swiped = /^monarch: how the app ended[^:]*: \[ApplicationExitInfo\([^)]*:game reason=10 [^=]*=21 .*?due to SwipeUpClean/m.test(text) && !/^(monarch: signal|Signal) \d+/m.test(part);
   const driver = part.match(/^monarch: Vulkan \S+ on (.*), driver/m)?.[1] ?? "";
   return {
     game: path.match(/\/common\/([^/]+)/)?.[1] ?? path.split("/").pop(),
     driver: [driver, way && `способ рисования ${way[1].replace("of", "из")} (${kWays[way[2]] ?? way[2]})`].filter(Boolean).join(", "),
-    ending: code === "0" ? "закрылась нормально" : code ? `закрылась с кодом ${code}` : kind === "crash" || /^(monarch: signal|Signal) \d+/m.test(part) ? "оборвалась" : "",
+    ending: code === "0" ? "закрылась нормально" : code ? `закрылась с кодом ${code}` : swiped ? "приложение смахнули" : kind === "crash" || /^(monarch: signal|Signal) \d+/m.test(part) ? "оборвалась" : "",
   };
 }
